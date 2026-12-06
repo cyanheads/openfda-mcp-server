@@ -6,7 +6,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { OBJECT_ARRAY_PATHS, SINGLE_ENTRY_ARRAYS } from '@/mcp-server/tools/field-catalog.js';
+import {
+  ENDPOINT_SEARCH_ROUTES,
+  isCatalogedNonDateField,
+  OBJECT_ARRAY_PATHS,
+  perRecordIdGuidance,
+  SINGLE_ENTRY_ARRAYS,
+} from '@/mcp-server/tools/field-catalog.js';
 import { codeLiteral, escapeTableCell, singleLine } from '@/mcp-server/tools/format-utils.js';
 import {
   CONJOINED_ARRAY_NOTICE_TOPIC,
@@ -18,7 +24,7 @@ import {
   resolvePageSize,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
-import { type ArrayTieRoute, arrayTieNotice } from '@/mcp-server/tools/search-clauses.js';
+import { arrayTieNotice } from '@/mcp-server/tools/search-clauses.js';
 import {
   assertSearchDelimitersBalanced,
   malformedSearchError,
@@ -57,44 +63,35 @@ const ENDPOINTS = [
   'transparency/crl',
 ] as const;
 
+/** Period rollup intervals supported on date fields. */
+const INTERVALS = ['month', 'quarter', 'year'] as const;
+type CountInterval = (typeof INTERVALS)[number];
+
+/** Calendar `YYYYMMDD` date as openFDA returns it in date-count `{ time, count }` buckets. */
+const YYYYMMDD = /^(\d{4})(\d{2})(\d{2})$/;
+
 /**
- * Where the conjoined-clause notice sends a count whose conjoined clauses fall under one
- * array of objects (`OBJECT_ARRAY_PATHS`): the search tool that stages the
- * endpoint, with the selector input that reaches it where the tool serves
- * several endpoints, whose staged table holds each listed array's top column.
+ * Bucket a `YYYYMMDD` date into its period key (`YYYY`, `YYYYQ1`–`YYYYQ4`, or
+ * `YYYY-MM`), or `undefined` when the string is not a valid calendar date.
  */
-const STAGING_ROUTES: Partial<
-  Record<(typeof ENDPOINTS)[number], Extract<ArrayTieRoute, { kind: 'search_tool' }>>
-> = {
-  'drug/drugsfda': { kind: 'search_tool', tool: 'openfda_search_drug_approvals' },
-  'drug/event': {
-    kind: 'search_tool',
-    tool: 'openfda_search_adverse_events',
-    selector: 'category: "drug"',
-  },
-  'device/event': {
-    kind: 'search_tool',
-    tool: 'openfda_search_adverse_events',
-    selector: 'category: "device"',
-  },
-  'food/event': {
-    kind: 'search_tool',
-    tool: 'openfda_search_adverse_events',
-    selector: 'category: "food"',
-  },
-  'animalandveterinary/event': { kind: 'search_tool', tool: 'openfda_search_animal_events' },
-  'drug/ndc': { kind: 'search_tool', tool: 'openfda_lookup_ndc' },
-  'drug/orangebook': {
-    kind: 'search_tool',
-    tool: 'openfda_search_drug_approvals',
-    selector: 'dataset: "orangebook"',
-  },
-  'cosmetic/event': {
-    kind: 'search_tool',
-    tool: 'openfda_search_adverse_events',
-    selector: 'category: "cosmetic"',
-  },
-};
+function periodKey(time: string, interval: CountInterval): string | undefined {
+  const [, year, monthStr, dayStr] = YYYYMMDD.exec(time) ?? [];
+  if (!year || !monthStr || !dayStr) return undefined;
+  const yearNum = Number(year);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  const parsed = new Date(Date.UTC(yearNum, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== yearNum ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  if (interval === 'year') return year;
+  if (interval === 'month') return `${year}-${monthStr}`;
+  return `${year}Q${Math.ceil(month / 3)}`;
+}
 
 /**
  * The count term list's cap, which is openFDA's own count maximum: openFDA
@@ -122,7 +119,7 @@ const byCountThenTerm = (a: CountTerm, b: CountTerm) =>
 
 export const countValuesTool = tool('openfda_count_values', {
   description:
-    'Aggregate and tally unique values for any field across any openFDA endpoint. Returns ranked term-count pairs sorted by count descending; a date field tallies one term per distinct YYYYMMDD date, ranked the same way. Pair with openfda_search_adverse_events, openfda_search_drug_approvals, openfda_search_device_clearances, openfda_search_recalls, openfda_get_drug_label, or openfda_lookup_ndc when sample records help interpret the aggregates.',
+    'Aggregate and tally unique values for any field across any openFDA endpoint. Returns ranked term-count pairs sorted by count descending; a date field tallies YYYYMMDD dates ranked the same way, or chronologically by period when interval is set. Pair with openfda_search_adverse_events, openfda_search_drug_approvals, openfda_search_device_clearances, openfda_search_recalls, openfda_get_drug_label, or openfda_lookup_ndc when sample records help interpret the aggregates.',
   annotations: { readOnlyHint: true },
 
   input: z.object({
@@ -136,6 +133,12 @@ export const countValuesTool = tool('openfda_count_values', {
       .optional()
       .describe(
         `Filter query to scope the count (e.g. patient.drug.medicinalproduct:"metformin"). Omit to count across every record in the endpoint. ${SEARCH_SYNTAX_NOTE}`,
+      ),
+    interval: z
+      .enum(INTERVALS)
+      .optional()
+      .describe(
+        'Date-field rollup: sum daily buckets by month (YYYY-MM), quarter (YYYYQ1-YYYYQ4), or year (YYYY), ascending (keeps newest limit periods).',
       ),
     limit: pageLimit(
       'count',
@@ -153,12 +156,20 @@ export const countValuesTool = tool('openfda_count_values', {
       .array(
         z
           .object({
-            term: z.string().describe('Field value; on a date field, the date as YYYYMMDD'),
+            term: z
+              .string()
+              .describe('Field value; on a date field, YYYYMMDD or the rolled-up interval period'),
             count: z.number().describe('Number of occurrences'),
           })
           .describe('A single term-count pair'),
       )
-      .describe('Term-count pairs sorted by count descending'),
+      .describe(
+        'Term-count pairs sorted by count descending, or ascending by period with interval',
+      ),
+    interval: z
+      .enum(INTERVALS)
+      .optional()
+      .describe('Period rollup applied when interval was requested; omitted otherwise.'),
   }),
 
   enrichment: {
@@ -174,12 +185,14 @@ export const countValuesTool = tool('openfda_count_values', {
     truncationCeiling: z
       .number()
       .optional()
-      .describe('Count of the lowest-ranked term returned — omitted terms fall at or below it.'),
+      .describe(
+        'Count of the lowest-ranked term returned — omitted terms fall at or below it (absent on interval rollups).',
+      ),
     notice: z
       .string()
       .optional()
       .describe(
-        `Guidance for this tally: why it is empty and how to widen it, how to reach terms past limit, the ${OPENFDA_MAX_COUNT_TERMS}-term maximum, count rows left out, limit clamp, ${CONJOINED_ARRAY_NOTICE_TOPIC}. Absent when nothing needs saying.`,
+        `Guidance for this tally: why it is empty and how to widen it, how to reach terms past limit, the ${OPENFDA_MAX_COUNT_TERMS}-term maximum, count rows left out, limit clamp, per-record ID route, ${CONJOINED_ARRAY_NOTICE_TOPIC}. Absent when nothing needs saying.`,
       ),
   },
 
@@ -203,11 +216,24 @@ export const countValuesTool = tool('openfda_count_values', {
         'Use the countAs expression openfda_describe_fields lists for the field, or a different field when it is null. For a field outside that list, add .exact to tally whole values of an analyzed text field, or drop .exact from an identifier field openFDA already indexes as a keyword.',
       thrownBy: 'service',
     },
+    {
+      reason: 'interval_requires_date_field',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'interval was requested on a field that does not return date buckets.',
+      recovery:
+        'Omit interval to count non-date fields, or pass a date field (openfda_describe_fields marks date fields).',
+    },
   ],
 
   async handler(input, ctx) {
     // Guarded as written, so a position the rejection names counts the caller's characters.
     assertSearchDelimitersBalanced(input.search, ctx);
+    if (input.interval !== undefined && isCatalogedNonDateField(input.endpoint, input.count)) {
+      throw ctx.fail(
+        'interval_requires_date_field',
+        `interval "${input.interval}" requires a date field, but "${input.count}" on ${input.endpoint} does not return date buckets.`,
+      );
+    }
     /**
      * `drug/shortages` reads an eight-digit date on its date fields as epoch
      * milliseconds, so a calendar date there is sent as `YYYY-MM-DD`.
@@ -225,8 +251,8 @@ export const countValuesTool = tool('openfda_count_values', {
      * limit is the only completeness signal: it arrives only when more exist. At
      * the count maximum there is no room for it, and completeness is unknowable.
      * Date buckets are the exception: openFDA ignores `limit` on them and sends
-     * every bucket in ascending date order, so they are ranked here and the cut
-     * is exact.
+     * every bucket in ascending date order, so they are ranked or rolled up here
+     * and the cut is exact.
      */
     const svc = getOpenFdaService();
     const response = await svc.query(
@@ -243,24 +269,61 @@ export const countValuesTool = tool('openfda_count_values', {
       endpoint: input.endpoint,
       count: input.count,
       terms: response.results.length,
+      ...(input.interval !== undefined ? { interval: input.interval } : {}),
     });
 
     const rows = response.results.map((row) => CountRowSchema.safeParse(row).data);
     const dated = rows.some((row) => row !== undefined && 'time' in row);
-    const considered = dated ? rows : rows.slice(0, limit);
-    const tally = considered.flatMap((row) =>
-      row === undefined
-        ? []
-        : [{ term: 'time' in row ? row.time : String(row.term), count: row.count }],
-    );
-    if (dated) tally.sort(byCountThenTerm);
-    const results = tally.slice(0, limit);
-    const moreExist = dated ? tally.length > limit : response.results.length > limit;
+    const interval = input.interval;
 
-    const unreadable = considered.length - tally.length;
+    let tally: CountTerm[];
+    let results: CountTerm[];
+    let moreExist: boolean;
+    let unreadable: number;
+
+    if (interval !== undefined) {
+      if (!dated && rows.some((row) => row !== undefined && 'term' in row)) {
+        throw ctx.fail(
+          'interval_requires_date_field',
+          `interval "${interval}" requires a date field, but "${input.count}" on ${input.endpoint} does not return date buckets.`,
+        );
+      }
+
+      const totals = new Map<string, number>();
+      let validRows = 0;
+      for (const row of rows) {
+        if (row === undefined || !('time' in row)) continue;
+        const period = periodKey(row.time, interval);
+        if (period === undefined) continue;
+        validRows++;
+        totals.set(period, (totals.get(period) ?? 0) + row.count);
+      }
+      tally = [...totals.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([term, count]) => ({ term, count }));
+      moreExist = tally.length > limit;
+      results = moreExist ? tally.slice(-limit) : tally;
+      unreadable = rows.length - validRows;
+    } else {
+      const considered = dated ? rows : rows.slice(0, limit);
+      tally = considered.flatMap((row) =>
+        row === undefined
+          ? []
+          : [{ term: 'time' in row ? row.time : String(row.term), count: row.count }],
+      );
+      if (dated) tally.sort(byCountThenTerm);
+      results = tally.slice(0, limit);
+      moreExist = dated ? tally.length > limit : response.results.length > limit;
+      unreadable = considered.length - tally.length;
+    }
+
     const unreadableNote =
       unreadable > 0
-        ? `openFDA returned ${unreadable} count ${unreadable === 1 ? 'row' : 'rows'} with no value or no numeric count; ${unreadable === 1 ? 'it is' : 'they are'} left out of the tally.`
+        ? `openFDA returned ${unreadable} count ${unreadable === 1 ? 'row' : 'rows'} with ${interval !== undefined ? 'an invalid date' : 'no value'} or no numeric count; ${unreadable === 1 ? 'it is' : 'they are'} left out of the tally.`
+        : undefined;
+    const idNote =
+      results.length > 0
+        ? perRecordIdGuidance(input.endpoint, input.count, { search, markdown: true })
         : undefined;
     /**
      * Conjoined clauses under one array of objects can be met by different
@@ -269,19 +332,25 @@ export const countValuesTool = tool('openfda_count_values', {
      * under one reading is empty under the other.
      */
     const arrays = OBJECT_ARRAY_PATHS[input.endpoint];
-    const route = STAGING_ROUTES[input.endpoint];
+    const searchRoute = ENDPOINT_SEARCH_ROUTES[input.endpoint];
     const tieNote =
-      arrays && route
-        ? arrayTieNotice(search, results.length, arrays, route, SINGLE_ENTRY_ARRAYS[input.endpoint])
+      arrays && searchRoute
+        ? arrayTieNotice(
+            search,
+            results.length,
+            arrays,
+            { kind: 'search_tool', tool: searchRoute.tool, selector: searchRoute.selector },
+            SINGLE_ENTRY_ARRAYS[input.endpoint],
+          )
         : undefined;
     /**
-     * `notice` is last-wins, and the clamp disclosure and the tie note hold on
-     * every branch, so each branch sends its own text joined with the notes that
-     * also apply.
+     * `notice` is last-wins, and the per-record ID, clamp, and tie notes hold on
+     * every branch they apply to, so each branch sends its own text joined with
+     * them.
      */
     const clampNote = pageSizeNotice(size);
     const withNotes = (...texts: (string | undefined)[]) =>
-      [...texts, clampNote, tieNote].filter(Boolean).join(' ');
+      [...texts, idNote, clampNote, tieNote].filter(Boolean).join(' ');
 
     // Caller text in a notice rides as a code literal, so it reads back as sent.
     const field = codeLiteral(input.count);
@@ -305,36 +374,53 @@ export const countValuesTool = tool('openfda_count_values', {
         ),
       );
     } else if (moreExist) {
-      const lowestCount = results.at(-1)?.count;
       const raise = limit < OPENFDA_MAX_COUNT_TERMS;
-      ctx.enrich.truncated({
-        shown: results.length,
-        cap: limit,
-        ...(lowestCount !== undefined ? { ceiling: lowestCount } : {}),
-        guidance: withNotes(
-          dated
-            ? `Showing the ${limit} dates with the most records of the ${tally.length} distinct dates counted. ${raise ? `Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow` : 'Narrow'} search to at most ${limit} dates to list every one.`
-            : `Showing the top ${limit} terms by count; more distinct values exist. Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow with search.`,
-          unreadableNote,
-        ),
-      });
-    } else if (!dated && results.length === OPENFDA_MAX_COUNT_TERMS) {
+      if (interval !== undefined) {
+        const shownLabel = limit === 1 ? interval : `${interval}s`;
+        ctx.enrich.truncated({
+          shown: results.length,
+          cap: limit,
+          guidance: withNotes(
+            `Showing the most recent ${limit} ${shownLabel} of the ${tally.length} ${interval}s counted. ${raise ? `Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow` : 'Narrow'} search to at most ${limit} ${shownLabel} to list every one.`,
+            unreadableNote,
+          ),
+        });
+      } else {
+        const lowestCount = results.at(-1)?.count;
+        ctx.enrich.truncated({
+          shown: results.length,
+          cap: limit,
+          ...(lowestCount !== undefined ? { ceiling: lowestCount } : {}),
+          guidance: withNotes(
+            dated
+              ? `Showing the ${limit} dates with the most records of the ${tally.length} distinct dates counted. ${raise ? `Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow` : 'Narrow'} search to at most ${limit} dates to list every one.`
+              : `Showing the top ${limit} terms by count; more distinct values exist. Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow with search.`,
+            unreadableNote,
+          ),
+        });
+      }
+    } else if (interval === undefined && !dated && results.length === OPENFDA_MAX_COUNT_TERMS) {
       ctx.enrich.notice(
         withNotes(
           `The term list reached openFDA's ${OPENFDA_MAX_COUNT_TERMS}-term maximum for a count, so openFDA cannot show whether more distinct values exist. Narrow with search to rank a smaller population.`,
           unreadableNote,
         ),
       );
-    } else if (unreadableNote || clampNote || tieNote) {
+    } else if (unreadableNote || idNote || clampNote || tieNote) {
       ctx.enrich.notice(withNotes(unreadableNote));
     }
 
-    return { meta: { lastUpdated: response.meta.lastUpdated }, results };
+    return {
+      meta: { lastUpdated: response.meta.lastUpdated },
+      results,
+      ...(interval !== undefined ? { interval } : {}),
+    };
   },
 
   format: (result) => {
     const totalCount = result.results.reduce((sum, r) => sum + r.count, 0);
-    const header = `${singleLine(`**${result.results.length} terms** (total occurrences: ${totalCount}) | Data updated: ${result.meta.lastUpdated}`)}\n`;
+    const intervalTag = result.interval ? ` | Interval: ${result.interval}` : '';
+    const header = `${singleLine(`**${result.results.length} terms** (total occurrences: ${totalCount})${intervalTag} | Data updated: ${result.meta.lastUpdated}`)}\n`;
     if (result.results.length === 0) {
       return [{ type: 'text' as const, text: `${header}\nNo count results.` }];
     }

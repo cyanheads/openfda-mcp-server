@@ -15,7 +15,12 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, type RetryOptions, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
-import { type CountVerdict, countVerdict } from '@/mcp-server/tools/field-catalog.js';
+import {
+  type CountVerdict,
+  countVerdict,
+  perRecordIdGuidance,
+  sortVerdict,
+} from '@/mcp-server/tools/field-catalog.js';
 import { OPENFDA_MAX_SKIP } from '@/mcp-server/tools/schema-utils.js';
 import { decodeEntities } from './html-entities.js';
 import { getMirror, planMirrorLookup, runMirrorLookup } from './mirror/index.js';
@@ -628,8 +633,9 @@ export class OpenFdaService {
     if (!(error instanceof McpError)) throw error;
 
     const data = error.data as { status?: number; body?: string; retryAfter?: string } | undefined;
-    // No HTTP status → timeout / abort / network error from fetchWithTimeout; it is
-    // already classified (ServiceUnavailable / Timeout — retryable). Let it bubble.
+    // No HTTP status → timeout / abort / network error / redirect refusal
+    // (`too_many_redirects`, `invalid_url`) from fetchWithTimeout; it is already
+    // classified. Let it bubble untouched so `withRetry` honors its code.
     if (data?.status === undefined) throw error;
 
     const status = data.status;
@@ -644,7 +650,7 @@ export class OpenFdaService {
         // either 404 — and it fails as written whatever the search matches.
         const verdict = countVerdict(endpoint, params.count);
         if (verdict.kind === 'none' || verdict.kind === 'wrong_form') {
-          throw this.notAggregatableError(endpoint, params.count);
+          throw this.notAggregatableError(endpoint, params.count, 'not_countable', params.search);
         }
         // Only a count query can produce this marker; keyed on `params.count` so
         // the error can always name the expression it is telling the caller to fix.
@@ -713,7 +719,7 @@ export class OpenFdaService {
       // can name the expression it is correcting; checked before the generic
       // marker set, which also matches this exception.
       if (params.count && OPENFDA_NOT_AGGREGATABLE_5XX.test(body)) {
-        throw this.notAggregatableError(endpoint, params.count, 'analyzed_text');
+        throw this.notAggregatableError(endpoint, params.count, 'analyzed_text', params.search);
       }
       // A sort key openFDA refused, ahead of the generic marker set, which matches
       // both exceptions too. Read off the raw capture rather than the parsed
@@ -874,6 +880,7 @@ export class OpenFdaService {
     endpoint: string,
     expression: string,
     cause: 'not_countable' | 'analyzed_text' = 'not_countable',
+    search?: string,
   ): McpError {
     const hasExact = expression.endsWith('.exact');
     const verdict = countVerdict(endpoint, expression);
@@ -883,9 +890,19 @@ export class OpenFdaService {
       const diagnosis = hasExact
         ? '.exact is unsupported on a field openFDA indexes as a keyword'
         : 'it is an analyzed text field';
+      const idGuidance = verdict.uniquePerRecord
+        ? perRecordIdGuidance(endpoint, expression, { search })
+        : undefined;
+      const hint = `Count "${verdict.use}" instead.${idGuidance ? ` ${idGuidance}` : ''}`;
+      const baseField = hasExact ? expression.slice(0, -'.exact'.length) : expression;
+      const existsLiteral = `_exists_:${baseField}`;
+      const options = idGuidance?.includes(existsLiteral)
+        ? { literals: [existsLiteral] }
+        : undefined;
       return validationError(
-        `openFDA cannot aggregate "${expression}" on ${endpoint}: ${diagnosis}. Count "${verdict.use}" instead.`,
-        { ...data, recovery: { hint: `Retry with count "${verdict.use}".` } },
+        `openFDA cannot aggregate "${expression}" on ${endpoint}: ${diagnosis}. ${hint}`,
+        { ...data, recovery: { hint } },
+        options,
       );
     }
 
@@ -930,13 +947,12 @@ export class OpenFdaService {
    * key, the endpoint, and the correction. The correction closes the message and
    * is the recovery hint, so the wire states it once.
    *
-   * The other form is hedged: `.exact` cures analyzed text only where the field
-   * has a keyword subfield, and dropping it cures an `.exact` the index lacks
-   * only where the bare field sorts, so the correction says a field that fails
-   * both ways cannot be sorted. A bare key with no mapping is one the endpoint
-   * lacks, which no form cures. `openfda_describe_fields` lists field paths, not
-   * sortable forms, so it is offered only as the endpoint's field list.
-   * Non-retryable: the same key fails identically every time.
+   * Consults {@link sortVerdict} first so a cataloged field gives a definitive
+   * answer: `wrong_form` names the verified form without hedging, and `none`
+   * states neither form sorts while listing sortable alternatives on the
+   * endpoint. Uncataloged keys — or a recorded-sortable form that failed
+   * upstream after an index remap — keep the hedged fallback without emitting
+   * `.exact.exact`. Non-retryable: the same key fails identically every time.
    */
   private sortRefusalError(endpoint: string, field: string, refusal: SortRefusal): McpError {
     const diagnosis = (
@@ -947,14 +963,39 @@ export class OpenFdaService {
       } satisfies Record<SortRefusal, string>
     )[refusal];
     const hasExact = field.endsWith('.exact');
+    const verdict = sortVerdict(endpoint, field);
+    const data = { reason: 'not_sortable', endpoint, field };
+
+    if (verdict.kind === 'wrong_form') {
+      const hint = `Sort on "${verdict.use}" instead.`;
+      return validationError(`openFDA ${diagnosis}. ${hint}`, {
+        ...data,
+        recovery: { hint },
+      });
+    }
+
+    if (verdict.kind === 'none') {
+      const baseField = hasExact ? field.slice(0, -'.exact'.length) : field;
+      const shown = verdict.alternatives.slice(0, MAX_ALTERNATIVES);
+      const more = verdict.alternatives.length - shown.length;
+      const alternatives =
+        shown.length > 0
+          ? ` Sortable on ${endpoint}: ${shown.join(', ')}${more > 0 ? `, and ${more} more` : ''}.`
+          : '';
+      const hint = `Sort on a different field; openfda_describe_fields for ${endpoint} lists each field's sortAs expression.`;
+      return validationError(
+        `openFDA cannot sort ${endpoint} by "${field}": "${baseField}" has no sortable form — neither the bare field nor .exact sorts.${alternatives} ${hint}`,
+        { ...data, recovery: { hint } },
+      );
+    }
+
+    const describeFields = `Sort on another field; openfda_describe_fields for ${endpoint} lists each field's sortAs expression.`;
     const correction =
-      refusal === 'no_mapping' && !hasExact
-        ? `Sort on another field; openfda_describe_fields for ${endpoint} lists the endpoint's field paths.`
+      (refusal === 'no_mapping' && !hasExact) || (refusal === 'analyzed_text' && hasExact)
+        ? describeFields
         : `Sort on "${hasExact ? field.slice(0, -'.exact'.length) : `${field}.exact`}" instead; a field that fails both ways cannot be sorted, so sort on another field.`;
     return validationError(`openFDA ${diagnosis}. ${correction}`, {
-      reason: 'not_sortable',
-      endpoint,
-      field,
+      ...data,
       recovery: { hint: correction },
     });
   }

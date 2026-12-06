@@ -902,4 +902,335 @@ describe('openfda_count_values', () => {
       });
     });
   });
+
+  // #119 — per-record primary identifier notices on non-empty tallies.
+  describe('per-record primary identifier notices (#119)', () => {
+    const ONE_ROW = { meta: { lastUpdated: '2026-12-06' }, results: [{ term: 'ID-1', count: 1 }] };
+    const EMPTY = { meta: { lastUpdated: '2026-12-06' }, results: [] };
+
+    it.each([
+      ['drug/event', 'safetyreportid.exact', 'openfda_search_adverse_events', 'category: "drug"'],
+      ['drug/label', 'set_id', 'openfda_get_drug_label', '_exists_:set_id'],
+      ['drug/enforcement', 'recall_number.exact', 'openfda_search_recalls', 'category: "drug"'],
+      ['drug/drugsfda', 'application_number', 'openfda_search_drug_approvals', 'limit: 1'],
+      ['food/enforcement', 'recall_number.exact', 'openfda_search_recalls', 'category: "food"'],
+      ['cosmetic/event', 'report_number', 'openfda_search_adverse_events', 'category: "cosmetic"'],
+      [
+        'device/event',
+        'mdr_report_key.exact',
+        'openfda_search_adverse_events',
+        'category: "device"',
+      ],
+      ['device/510k', 'k_number.exact', 'openfda_search_device_clearances', 'pathway: "510k"'],
+      [
+        'device/recall',
+        'product_res_number.exact',
+        'openfda_search_recalls',
+        'category: "device", endpoint: "recall"',
+      ],
+      ['device/enforcement', 'recall_number.exact', 'openfda_search_recalls', 'category: "device"'],
+      [
+        'animalandveterinary/event',
+        'unique_aer_id_number',
+        'openfda_search_animal_events',
+        'limit: 1',
+      ],
+      ['tobacco/problem', 'report_id', 'openfda_search_tobacco_reports', 'limit: 1'],
+      ['other/nsde', 'package_ndc11', 'openfda_lookup_ndc', '_exists_:package_ndc11'],
+    ] as const)(
+      'emits guidance naming %s %s -> %s on both surfaces without CommonMark corruption',
+      async (endpoint, count, expectedTool, expectedFragment) => {
+        mockQuery.mockResolvedValue(ONE_ROW);
+
+        const result = await runToolContract(countValuesTool, { endpoint, count });
+        const structured = result.structuredContent as { notice?: string };
+        expect(structured.notice).toContain(expectedTool);
+        expect(structured.notice).toContain(expectedFragment);
+        expect(structured.notice).toContain('meta.total');
+
+        const trailer = textOf(result.content, result.content.length - 1);
+        expect(trailer).toContain(expectedTool);
+        expect(trailer).toContain('meta.total');
+        // `_exists_:<field>` must stay a code span, never `<em>exists</em>`.
+        const html = renderCommonMark(trailer);
+        expect(html).not.toContain('<em>');
+      },
+    );
+
+    it('emits per-record guidance on other/substance unii without naming a search tool', async () => {
+      mockQuery.mockResolvedValue(ONE_ROW);
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'other/substance',
+        count: 'unii',
+      });
+
+      const notice = String((result.structuredContent as { notice?: string }).notice);
+      expect(notice).toMatch(/identifies individual other\/substance records/i);
+      expect(notice).not.toMatch(/openfda_(search|get|lookup)/);
+      expect(textOf(result.content, result.content.length - 1)).toContain(notice);
+    });
+
+    it('omits per-record ID guidance on empty tallies (no matches and nothingToCount)', async () => {
+      for (const response of [EMPTY, { ...EMPTY, meta: { ...EMPTY.meta, nothingToCount: true } }]) {
+        mockQuery.mockResolvedValue(response);
+        const result = await runToolContract(countValuesTool, {
+          endpoint: 'drug/event',
+          count: 'safetyreportid.exact',
+          search: 'patient.drug.medicinalproduct:"zzz"',
+        });
+        const notice = String((result.structuredContent as { notice?: string }).notice);
+        expect(notice).not.toContain('meta.total');
+        expect(notice).not.toContain('identifies individual');
+      }
+    });
+
+    it('joins per-record ID guidance with truncation, clamp, unreadable-row, and array-tie notices', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-12-06' },
+        results: [
+          { term: '10004506', count: 1 },
+          { term: '10012287', count: 1 },
+        ],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'safetyreportid.exact',
+        search: 'patient.drug.medicinalproduct:"aspirin" AND patient.drug.drugcharacterization:"1"',
+        limit: 1,
+      });
+
+      const structured = result.structuredContent as { truncated?: boolean; notice?: string };
+      expect(structured.truncated).toBe(true);
+      expect(structured.notice).toContain('Showing the top 1 terms by count');
+      expect(structured.notice).toContain(
+        'openfda_search_adverse_events (category: "drug", limit: 1)',
+      );
+      expect(structured.notice).toContain('meta.total');
+      expect(structured.notice).toContain('openFDA matches each clause against the whole record');
+      expect(textOf(result.content, result.content.length - 1)).toContain(structured.notice ?? '');
+    });
+  });
+
+  // #122 — optional interval rollup on date fields.
+  describe('interval date-bucket rollup (#122)', () => {
+    it('declares interval_requires_date_field as a handler-thrown ValidationError', () => {
+      const entry = countValuesTool.errors?.find(
+        (e) => e.reason === 'interval_requires_date_field',
+      );
+      expect(entry).toBeDefined();
+      expect(entry?.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(entry).not.toHaveProperty('thrownBy');
+      expect(entry?.recovery.split(/\s+/).length).toBeGreaterThanOrEqual(5);
+    });
+
+    it('rejects invalid interval values before calling upstream', async () => {
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'device/event',
+        count: 'date_received',
+        interval: 'week' as never,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'year',
+        [
+          { term: '2023', count: 12 },
+          { term: '2024', count: 40 },
+        ],
+      ],
+      [
+        'quarter',
+        [
+          { term: '2023Q4', count: 12 },
+          { term: '2024Q1', count: 15 },
+          { term: '2024Q2', count: 25 },
+        ],
+      ],
+      [
+        'month',
+        [
+          { term: '2023-12', count: 12 },
+          { term: '2024-01', count: 10 },
+          { term: '2024-03', count: 5 },
+          { term: '2024-04', count: 25 },
+        ],
+      ],
+    ] as const)(
+      'rolls daily buckets up by %s in ascending order on both surfaces',
+      async (interval, expected) => {
+        mockQuery.mockResolvedValue({
+          meta: { lastUpdated: '2026-11-25' },
+          results: [
+            { time: '20240402', count: 25 },
+            { time: '20231215', count: 7 },
+            { time: '20231220', count: 5 },
+            { time: '20240105', count: 4 },
+            { time: '20240128', count: 6 },
+            { time: '20240331', count: 5 },
+          ],
+        });
+
+        const result = await runToolContract(countValuesTool, {
+          endpoint: 'device/event',
+          count: 'date_received',
+          interval,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toEqual({
+          meta: { lastUpdated: '2026-11-25' },
+          results: expected,
+          interval,
+          termCount: expected.length,
+        });
+
+        const body = textOf(result.content, 0);
+        expect(body).toContain(`| Interval: ${interval} | Data updated: 2026-11-25`);
+        for (const [idx, row] of expected.entries()) {
+          expect(body).toContain(`| ${idx + 1} | ${row.term} | ${row.count} |`);
+        }
+      },
+    );
+
+    it('rejects uncataloged non-date term responses with interval_requires_date_field', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-11-25' },
+        results: [
+          { term: '1', count: 500 },
+          { term: '2', count: 300 },
+        ],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'uncataloged_term_field',
+        interval: 'year',
+      });
+
+      expect(mockQuery).toHaveBeenCalledTimes(1);
+      expect(result.isError).toBe(true);
+      const error = (
+        result.structuredContent as {
+          error: {
+            code: number;
+            message: string;
+            data?: { reason?: string; recovery?: { hint?: string } };
+          };
+        }
+      ).error;
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data?.reason).toBe('interval_requires_date_field');
+      expect(error.data?.recovery?.hint).toMatch(/Omit interval/i);
+      expect(textOf(result.content, 0)).toContain('interval_requires_date_field');
+    });
+
+    it.each([
+      ['drug/event', 'serious'],
+      ['drug/event', 'patient.reaction.reactionmeddrapt'],
+      ['drug/event', 'patient.reaction.reactionmeddrapt.exact'],
+      ['cosmetic/event', 'event_date'],
+    ] as const)(
+      'rejects cataloged non-date field %s %s before querying openFDA',
+      async (endpoint, count) => {
+        const result = await runToolContract(countValuesTool, {
+          endpoint,
+          count,
+          search: 'x:"zzz"',
+          interval: 'month',
+        });
+
+        expect(mockQuery).not.toHaveBeenCalled();
+        expect(result.isError).toBe(true);
+        const error = (
+          result.structuredContent as { error: { code: number; data?: { reason?: string } } }
+        ).error;
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data?.reason).toBe('interval_requires_date_field');
+      },
+    );
+
+    it.each([
+      ['device/event', 'date_received'],
+      ['drug/event', 'uncataloged_date_field'],
+    ] as const)(
+      'returns an empty tally echoing interval on empty responses for %s %s',
+      async (endpoint, count) => {
+        mockQuery.mockResolvedValue({ meta: { lastUpdated: '2026-11-25' }, results: [] });
+
+        const result = await runToolContract(countValuesTool, {
+          endpoint,
+          count,
+          search: 'x:"zzz"',
+          interval: 'quarter',
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          results: [],
+          interval: 'quarter',
+          termCount: 0,
+        });
+        expect(textOf(result.content, 0)).toBe(
+          '**0 terms** (total occurrences: 0) | Interval: quarter | Data updated: 2026-11-25\n\nNo count results.',
+        );
+      },
+    );
+
+    it('excludes malformed time and non-numeric count rows and discloses them', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-11-25' },
+        results: [
+          { time: '20240115', count: 10 },
+          { time: '20241301', count: 99 },
+          { time: '20240010', count: 88 },
+          { time: '20240100', count: 77 },
+          { time: '20240132', count: 66 },
+          { time: '2024-01-15', count: 55 },
+          { time: 'notadate', count: 44 },
+          { time: '20240120' },
+          { time: '20240125', count: Number.NaN },
+        ],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'device/event',
+        count: 'date_received',
+        interval: 'month',
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        results: { term: string; count: number }[];
+        interval?: string;
+        notice?: string;
+      };
+      expect(structured.results).toEqual([{ term: '2024-01', count: 10 }]);
+      expect(structured.interval).toBe('month');
+      expect(structured.notice).toMatch(/8 count rows/);
+      expect(structured.notice).toMatch(/left out of the tally/i);
+      expect(textOf(result.content, result.content.length - 1)).toContain('8 count rows');
+    });
+
+    it('omits interval from output and keeps format() unchanged when interval is omitted', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-11-25' },
+        results: [{ time: '20240115', count: 10 }],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'device/event',
+        count: 'date_received',
+      });
+
+      expect(result.structuredContent).not.toHaveProperty('interval');
+      expect(textOf(result.content, 0)).not.toContain('Interval:');
+    });
+  });
 });

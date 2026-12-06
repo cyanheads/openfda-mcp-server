@@ -2,9 +2,11 @@
  * @fileoverview Static catalog of searchable openFDA field paths, grouped by endpoint.
  * Used by openfda_describe_fields (proactive discovery), the empty-result/error
  * notice enrichment in search tools (reactive guidance), and the openFDA service's
- * `count` error classification (via {@link countVerdict}). Also records the paths
- * that hold arrays of objects per endpoint ({@link OBJECT_ARRAY_PATHS}), and
- * which of them hold one entry per record ({@link SINGLE_ENTRY_ARRAYS}).
+ * `count` and `sort` error classification (via {@link countVerdict} and {@link sortVerdict}).
+ * Also records the paths that hold arrays of objects per endpoint
+ * ({@link OBJECT_ARRAY_PATHS}), which of them hold one entry per record
+ * ({@link SINGLE_ENTRY_ARRAYS}), and each search-backed endpoint's tool route
+ * ({@link ENDPOINT_SEARCH_ROUTES}).
  * @module mcp-server/tools/field-catalog
  */
 
@@ -50,6 +52,23 @@ function deviceCode(codes: ReadonlyMap<string, string>, code: string): string {
  */
 export type Countable = 'bare' | 'exact' | 'both' | 'none';
 
+/**
+ * How openFDA sorts on a field as a single-key `sort` (`<field>:asc|desc`),
+ * verified by probing `sort=<path>:asc` and `sort=<path>.exact:asc` against
+ * the live API:
+ *
+ * - `bare` — `<path>:asc|desc` sorts; `<path>.exact` has no mapping.
+ * - `exact` — only `<path>.exact:asc|desc` sorts; the bare path is refused.
+ * - `both` — either form sorts.
+ * - `none` — neither form sorts as a single-key sort.
+ *
+ * Single-key sortability diverges from {@link Countable} on several fields
+ * (e.g. `drug/event` `patient.patientweight` counts bare but sorts in neither
+ * form, and `drug/label` `openfda.is_original_packager` counts both ways but
+ * sorts only as `.exact`), so each entry records its own probed value.
+ */
+export type Sortable = 'bare' | 'exact' | 'both' | 'none';
+
 /** A single searchable field entry. */
 export interface FieldEntry {
   /** How the field aggregates in openfda_count_values. */
@@ -58,8 +77,15 @@ export interface FieldEntry {
   note: string;
   /** Dotted field path as used in openFDA search queries. */
   path: string;
+  /** How the field sorts as a single-key `sort` expression. */
+  sortable: Sortable;
   /** Data type reported by openFDA. */
   type: 'string' | 'date' | 'integer' | 'float' | 'boolean';
+  /**
+   * True when the field is the endpoint's primary per-record identifier — counting
+   * it tallies individual records rather than returning a match total.
+   */
+  uniquePerRecord?: true;
 }
 
 /** A named group of related fields within an endpoint. */
@@ -75,23 +101,33 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Report metadata',
       fields: [
-        { path: 'safetyreportid', type: 'string', countable: 'exact', note: 'FDA report ID' },
+        {
+          path: 'safetyreportid',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          uniquePerRecord: true,
+          note: 'FDA report ID',
+        },
         {
           path: 'receivedate',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date FDA received the report (YYYYMMDD)',
         },
         {
           path: 'serious',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: '1 = serious, 2 = non-serious',
         },
         {
           path: 'primarysource.reportercountry',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Country of the reporter',
         },
       ],
@@ -103,19 +139,35 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'patient.patientsex',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: '0 = unknown, 1 = male, 2 = female',
         },
         {
           path: 'patient.patientagegroup',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: `Age group code: ${codeList(PATIENT_AGE_GROUPS)}`,
         },
-        { path: 'patient.patientweight', type: 'float', countable: 'bare', note: 'Weight in kg' },
+        {
+          path: 'patient.patientweight',
+          type: 'float',
+          countable: 'bare',
+          sortable: 'none',
+          note: 'Weight in kg',
+        },
+        {
+          path: 'patient.patientonsetage',
+          type: 'float',
+          countable: 'bare',
+          sortable: 'none',
+          note: 'Numeric patient age at onset (unit in patient.patientonsetageunit; supports ranges such as [50 TO 60])',
+        },
         {
           path: 'patient.patientonsetageunit',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: `Unit of patient.patientonsetage: ${codeList(ONSET_AGE_UNITS)}`,
         },
       ],
@@ -127,12 +179,14 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'patient.reaction.reactionmeddrapt',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'MedDRA preferred term for the adverse reaction',
         },
         {
           path: 'patient.reaction.reactionoutcome',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: `Outcome code: ${codeList(REACTION_OUTCOMES)}`,
         },
       ],
@@ -144,84 +198,105 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'patient.drug.medicinalproduct',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Drug name as reported (use .exact for phrase matching)',
+        },
+        {
+          path: 'patient.drug.activesubstance.activesubstancename',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Active substance name reported for the drug (e.g. "ASPIRIN")',
         },
         {
           path: 'patient.drug.drugcharacterization',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: '1 = suspect, 2 = concomitant, 3 = interacting',
         },
         {
           path: 'patient.drug.drugindication',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Indication for use',
         },
         {
           path: 'patient.drug.drugadministrationroute',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: `Route of administration as a 3-digit code, not a name ("ORAL" matches nothing) — e.g. ${codeList(ADMINISTRATION_ROUTES, ['048', '058', '042', '061', '030', '065'])}`,
         },
         {
           path: 'patient.drug.openfda.brand_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'OpenFDA brand name',
         },
         {
           path: 'patient.drug.openfda.generic_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'OpenFDA generic name',
         },
         {
           path: 'patient.drug.openfda.manufacturer_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'OpenFDA manufacturer',
         },
         {
           path: 'patient.drug.actiondrug',
           type: 'string',
           countable: 'bare',
+          sortable: 'none',
           note: `Action taken with the drug: ${codeList(DRUG_ACTIONS)}`,
         },
         {
           path: 'patient.drug.drugadditional',
           type: 'string',
           countable: 'bare',
+          sortable: 'none',
           note: `Dechallenge — did the reaction abate once the drug was stopped or reduced: ${codeList(DECHALLENGE_OUTCOMES)}; openFDA also stores 4, which FDA's field reference leaves undefined`,
         },
         {
           path: 'patient.drug.drugrecurreadministration',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: `Rechallenge — did the reaction recur when the drug was given again: ${codeList(RECHALLENGE_OUTCOMES)}`,
         },
         {
           path: 'patient.drug.drugtreatmentdurationunit',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: `Unit of patient.drug.drugtreatmentduration: ${codeList(TREATMENT_DURATION_UNITS)}`,
         },
         {
           path: 'patient.drug.drugintervaldosagedefinition',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: `Unit of patient.drug.drugintervaldosageunitnumb: ${codeList(DOSAGE_INTERVAL_UNITS)}; openFDA also stores 807, which FDA's field reference labels trimester like 811`,
         },
         {
           path: 'patient.drug.drugstructuredosageunit',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: `Unit of patient.drug.drugstructuredosagenumb: ${codeList(DOSE_UNITS)}; openFDA also stores codes 005 and above, which FDA's field reference leaves unlabelled`,
         },
         {
           path: 'patient.drug.drugcumulativedosageunit',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: `Unit of patient.drug.drugcumulativedosagenumb: ${codeList(DOSE_UNITS)}; openFDA also stores codes 005 and above, which FDA's field reference leaves unlabelled`,
         },
       ],
@@ -233,19 +308,76 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'reporttype',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: `Circumstances of the report: ${codeList(REPORT_TYPES)}`,
         },
         {
           path: 'primarysource.qualification',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: `Who submitted the report: ${codeList(REPORTER_QUALIFICATIONS)}`,
         },
         {
           path: 'fulfillexpeditecriteria',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: `Expedited (15-day) report: ${codeList(EXPEDITED_REPORT_FLAGS)}; openFDA also stores 3, 4, and 5, which FDA's field reference leaves undefined`,
+        },
+        {
+          path: 'occurcountry',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'ISO country code where the event occurred (e.g. "US")',
+        },
+      ],
+    },
+    {
+      label: 'Seriousness',
+      fields: [
+        {
+          path: 'seriousnessdeath',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Death outcome flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
+        },
+        {
+          path: 'seriousnesshospitalization',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Hospitalization flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
+        },
+        {
+          path: 'seriousnesslifethreatening',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Life-threatening flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
+        },
+        {
+          path: 'seriousnessdisabling',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Disability flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
+        },
+        {
+          path: 'seriousnesscongenitalanomali',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Congenital anomaly flag (FDA truncated spelling without "es"): 1 = yes, 2 = no (filter with "1", not _exists_)',
+        },
+        {
+          path: 'seriousnessother',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Other medically important condition flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
         },
       ],
     },
@@ -255,36 +387,53 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'OpenFDA identifiers',
       fields: [
-        { path: 'openfda.brand_name', type: 'string', countable: 'exact', note: 'Brand name' },
-        { path: 'openfda.generic_name', type: 'string', countable: 'exact', note: 'Generic name' },
+        {
+          path: 'openfda.brand_name',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Brand name',
+        },
+        {
+          path: 'openfda.generic_name',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Generic name',
+        },
         {
           path: 'openfda.manufacturer_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Manufacturer',
         },
         {
           path: 'openfda.product_type',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Product type (e.g. "HUMAN OTC DRUG", "HUMAN PRESCRIPTION DRUG")',
         },
         {
           path: 'openfda.route',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Route of administration',
         },
         {
           path: 'openfda.application_number',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'NDA, ANDA, or BLA number, or an OTC monograph ID (e.g. "M020")',
         },
         {
           path: 'openfda.is_original_packager',
           type: 'boolean',
           countable: 'both',
+          sortable: 'exact',
           note: "Set true on the original packager's label (filter with openfda.is_original_packager:true); absent on repackagers' copies and on labels with an empty openfda block, never stored false",
         },
       ],
@@ -296,37 +445,49 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'indications_and_usage',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Full text of indications section',
         },
-        { path: 'warnings', type: 'string', countable: 'none', note: 'Warnings section text' },
+        {
+          path: 'warnings',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          note: 'Warnings section text',
+        },
         {
           path: 'dosage_and_administration',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Dosage and administration text',
         },
         {
           path: 'contraindications',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Contraindications text',
         },
         {
           path: 'adverse_reactions',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Adverse reactions section text',
         },
         {
           path: 'active_ingredient',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Active ingredient names/strengths',
         },
         {
           path: 'spl_product_data_elements',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: "The label's own product text (product names and ingredients); search it when an openfda.* field finds nothing, since openFDA fills the openfda block only on labels it linked to a product",
         },
       ],
@@ -338,12 +499,15 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'set_id',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
+          uniquePerRecord: true,
           note: 'SPL set ID, one per product label; openFDA holds its current revision only',
         },
         {
           path: 'effective_time',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Label effective date (YYYYMMDD) — sort by this for most recent',
         },
       ],
@@ -354,23 +518,40 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Recall identification',
       fields: [
-        { path: 'recall_number', type: 'string', countable: 'exact', note: 'FDA recall number' },
+        {
+          path: 'recall_number',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          uniquePerRecord: true,
+          note: 'FDA recall number',
+        },
+        {
+          path: 'event_id',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'none',
+          note: 'FDA recall event ID (joins device/recall res_event_number)',
+        },
         {
           path: 'classification',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Hazard class: "Class I", "Class II", "Class III"',
         },
         {
           path: 'status',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Recall status (e.g. Ongoing, Completed)',
         },
         {
           path: 'voluntary_mandated',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Voluntary or FDA mandated',
         },
       ],
@@ -382,30 +563,35 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'recalling_firm',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Firm conducting the recall',
         },
         {
           path: 'product_description',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Description of recalled product',
         },
         {
           path: 'reason_for_recall',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Reason stated for the recall',
         },
         {
           path: 'product_type',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Product type — always "Drugs" on this endpoint',
         },
         {
           path: 'distribution_pattern',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Geographic scope of distribution',
         },
       ],
@@ -413,12 +599,33 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Dates',
       fields: [
-        { path: 'report_date', type: 'date', countable: 'bare', note: 'Report date (YYYYMMDD)' },
+        {
+          path: 'report_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Report date (YYYYMMDD)',
+        },
         {
           path: 'recall_initiation_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'When recall was initiated',
+        },
+        {
+          path: 'center_classification_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date FDA classified the recall (YYYYMMDD)',
+        },
+        {
+          path: 'termination_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the recall was terminated (YYYYMMDD)',
         },
       ],
     },
@@ -432,27 +639,49 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'product_ndc',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Two-segment labeler-product code (e.g. "0363-0218"), not the package NDC',
         },
-        { path: 'brand_name', type: 'string', countable: 'exact', note: 'Brand name' },
-        { path: 'generic_name', type: 'string', countable: 'exact', note: 'Generic name' },
+        {
+          path: 'brand_name',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Brand name',
+        },
+        {
+          path: 'generic_name',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Generic name',
+        },
         {
           path: 'labeler_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Labeler/manufacturer name',
         },
         {
           path: 'dosage_form',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Dosage form (e.g. TABLET, CAPSULE)',
         },
-        { path: 'route', type: 'string', countable: 'exact', note: 'Route of administration' },
+        {
+          path: 'route',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Route of administration',
+        },
         {
           path: 'marketing_category',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Marketing category (e.g. "ANDA", "NDA", "BLA", "OTC MONOGRAPH DRUG", "NDA AUTHORIZED GENERIC", "UNAPPROVED HOMEOPATHIC")',
         },
       ],
@@ -464,12 +693,14 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'active_ingredients.name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Active ingredient name',
         },
         {
           path: 'active_ingredients.strength',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Active ingredient strength',
         },
       ],
@@ -481,10 +712,23 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'openfda.manufacturer_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Manufacturer name',
         },
-        { path: 'openfda.rxcui', type: 'string', countable: 'exact', note: 'RxCUI identifier' },
-        { path: 'openfda.upc', type: 'string', countable: 'exact', note: 'UPC barcode' },
+        {
+          path: 'openfda.rxcui',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'RxCUI identifier',
+        },
+        {
+          path: 'openfda.upc',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'UPC barcode',
+        },
       ],
     },
   ],
@@ -497,12 +741,15 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'application_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
+          uniquePerRecord: true,
           note: 'Application number (e.g. NDA012345, ANDA000001)',
         },
         {
           path: 'sponsor_name',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Sponsor/applicant name, stored uppercase — a quoted value must match (sponsor_name:"PFIZER"; "pfizer" matches nothing)',
         },
       ],
@@ -514,6 +761,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'products.brand_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Brand name of each product in the application (e.g. "ELIQUIS"), matched in any letter case; set on nearly every application, including those without an openfda block',
         },
       ],
@@ -525,31 +773,69 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'submissions.submission_type',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Submission type (ORIG, SUPPL)',
         },
         {
           path: 'submissions.submission_status',
           type: 'string',
           countable: 'bare',
-          note: 'Submission status (AP = approved)',
+          sortable: 'bare',
+          note: 'Submission status (AP = approved, TA = tentative approval)',
         },
         {
           path: 'submissions.submission_status_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Status date (YYYYMMDD)',
         },
         {
           path: 'submissions.submission_class_code',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Submission class: "TYPE 1" (new molecular entity; "TYPE 1/4" is a separate value) through "TYPE 10", or a supplement class such as "LABELING", "EFFICACY", "MANUF (CMC)"',
         },
         {
           path: 'submissions.review_priority',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Review priority: "STANDARD", "PRIORITY", "UNKNOWN", "N/A", "901 REQUIRED", or "901 ORDER"',
+        },
+      ],
+    },
+    {
+      label: 'Product details',
+      fields: [
+        {
+          path: 'products.active_ingredients.name',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Active ingredient name (e.g. "ACETAMINOPHEN")',
+        },
+        {
+          path: 'products.marketing_status',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Marketing status (e.g. "Prescription", "Discontinued", "None (Tentative Approval)")',
+        },
+        {
+          path: 'products.te_code',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Therapeutic equivalence code (e.g. "AB", "AP")',
+        },
+        {
+          path: 'products.reference_drug',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Reference drug flag: "Yes", "No", or "TBD"',
         },
       ],
     },
@@ -560,20 +846,35 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'openfda.brand_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Brand name, on harmonized applications only — search products.brand_name to reach the rest',
         },
-        { path: 'openfda.generic_name', type: 'string', countable: 'exact', note: 'Generic name' },
-        { path: 'openfda.product_type', type: 'string', countable: 'exact', note: 'Product type' },
+        {
+          path: 'openfda.generic_name',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Generic name',
+        },
+        {
+          path: 'openfda.product_type',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Product type',
+        },
         {
           path: 'openfda.route',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Route of administration',
         },
         {
           path: 'openfda.substance_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Substance name',
         },
       ],
@@ -588,18 +889,21 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'products.application_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Application number, six digits with no prefix (e.g. "202155", which Drugs@FDA writes NDA202155); pair it with products.application_type',
         },
         {
           path: 'products.application_type',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Application type: "N" (NDA) or "A" (ANDA)',
         },
         {
           path: 'products.application_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Applicant (e.g. "BRISTOL MYERS SQUIBB")',
         },
       ],
@@ -611,60 +915,70 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'product_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Product number within the application (e.g. "001"); each strength is its own product record',
         },
         {
           path: 'products.brand_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Brand name (e.g. "ELIQUIS")',
         },
         {
           path: 'approval_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Product approval date (YYYYMMDD)',
         },
         {
           path: 'approved_prior_to_1982',
           type: 'boolean',
           countable: 'bare',
+          sortable: 'none',
           note: 'Set true on a product approved before 1982, which carries no approval_date (approved_prior_to_1982:true); absent otherwise',
         },
         {
           path: 'products.marketing_status',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Marketing status (e.g. "HUMAN PRESCRIPTION DRUG", "HUMAN OTC DRUG", "DISCONTINUED")',
         },
         {
           path: 'products.dosage_form',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Dosage form (e.g. "TABLET")',
         },
         {
           path: 'products.route',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Route of administration (e.g. "ORAL")',
         },
         {
           path: 'products.therapeutic_equivalence_codes',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Therapeutic equivalence codes (e.g. "AB"), on rated products only',
         },
         {
           path: 'products.reference_listed_drug',
           type: 'boolean',
           countable: 'bare',
+          sortable: 'none',
           note: 'Whether the product is a reference listed drug (true or false)',
         },
         {
           path: 'products.reference_standard',
           type: 'boolean',
           countable: 'bare',
+          sortable: 'none',
           note: 'Whether FDA selected the product as the reference standard for ANDA bioequivalence studies (true or false)',
         },
       ],
@@ -676,12 +990,14 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'products.active_ingredients.name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Active ingredient name (e.g. "APIXABAN")',
         },
         {
           path: 'products.active_ingredients.strength',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Active ingredient strength (e.g. "5MG")',
         },
       ],
@@ -693,36 +1009,42 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'patents.patent_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Patent number (e.g. "6967208"); a "*PED" suffix marks its pediatric exclusivity extension',
         },
         {
           path: 'patents.expiration_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Patent expiration date with extensions (YYYYMMDD)',
         },
         {
           path: 'patents.patent_use_code',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Method-of-use code (e.g. "U-1729")',
         },
         {
           path: 'patents.patent_submission_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date FDA received the patent information (YYYYMMDD); not every patent entry carries one',
         },
         {
           path: 'patents.drug_substance_flag',
           type: 'boolean',
           countable: 'bare',
+          sortable: 'none',
           note: 'Set true when the patent claims the drug substance; absent otherwise',
         },
         {
           path: 'patents.drug_product_flag',
           type: 'boolean',
           countable: 'bare',
+          sortable: 'none',
           note: 'Set true when the patent claims the drug product; absent otherwise',
         },
       ],
@@ -734,12 +1056,14 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'exclusivity.exclusivity_code',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Exclusivity code (e.g. "NCE", "PED", "NPP")',
         },
         {
           path: 'exclusivity.exclusivity_expiration_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Exclusivity expiration date (YYYYMMDD)',
         },
       ],
@@ -754,30 +1078,35 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'generic_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Generic name of the drug in shortage',
         },
         {
           path: 'status',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Shortage status: "Current", "To Be Discontinued", or "Resolved"',
         },
         {
           path: 'therapeutic_category',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Therapeutic category (e.g. "Oncology")',
         },
         {
           path: 'dosage_form',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Dosage form (e.g. "Injection")',
         },
         {
           path: 'company_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Manufacturer or distributor name',
         },
       ],
@@ -789,25 +1118,43 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'presentation',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Presentation/package description',
         },
         {
           path: 'package_ndc',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'NDC code for the package',
         },
         {
           path: 'availability',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Current availability: "Available", "Limited Availability", or "Unavailable"',
         },
         {
           path: 'update_type',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Type of the most recent update',
+        },
+        {
+          path: 'shortage_reason',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Stated reason for the shortage (e.g. "Demand increase for the drug")',
+        },
+        {
+          path: 'resolved_note',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Resolution note on resolved shortages (e.g. "Available")',
         },
       ],
     },
@@ -818,24 +1165,28 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'initial_posting_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date the shortage was first posted — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form',
         },
         {
           path: 'update_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date of the last update — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form',
         },
         {
           path: 'discontinued_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date the presentation was discontinued — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form',
         },
         {
           path: 'change_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date of the last change to the presentation — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form',
         },
       ],
@@ -847,19 +1198,28 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'openfda.brand_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'OpenFDA brand name',
         },
         {
           path: 'openfda.product_ndc',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'OpenFDA product NDC',
         },
-        { path: 'openfda.rxcui', type: 'string', countable: 'exact', note: 'RxCUI identifier' },
+        {
+          path: 'openfda.rxcui',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'RxCUI identifier',
+        },
         {
           path: 'openfda.spl_set_id',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'SPL set ID for label cross-linking',
         },
       ],
@@ -870,17 +1230,25 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Report',
       fields: [
-        { path: 'report_number', type: 'string', countable: 'none', note: 'Report ID' },
+        {
+          path: 'report_number',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          note: 'Report ID',
+        },
         {
           path: 'date_created',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date report was created (YYYYMMDD)',
         },
         {
           path: 'date_started',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date event started (YYYYMMDD)',
         },
       ],
@@ -892,49 +1260,68 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'products.name_brand',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Brand name of the product',
         },
         {
           path: 'products.industry_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Industry category name',
         },
         {
           path: 'products.industry_code',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Industry code',
         },
         {
           path: 'products.role',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Product role in the event',
         },
         {
           path: 'reactions',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Reported reactions — an array of MedDRA terms (e.g. "DIARRHOEA"), not comma-separated text',
         },
-        { path: 'outcomes', type: 'string', countable: 'exact', note: 'Medical outcomes' },
+        {
+          path: 'outcomes',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Medical outcomes',
+        },
       ],
     },
     {
       label: 'Consumer',
       fields: [
-        { path: 'consumer.gender', type: 'string', countable: 'bare', note: 'Consumer gender' },
+        {
+          path: 'consumer.gender',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Consumer gender',
+        },
         {
           path: 'consumer.age',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Consumer age as a numeric string (unit in consumer.age_unit)',
         },
         {
           path: 'consumer.age_unit',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Age unit (e.g. "year(s)")',
         },
       ],
@@ -945,18 +1332,40 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Recall identification',
       fields: [
-        { path: 'recall_number', type: 'string', countable: 'exact', note: 'FDA recall number' },
+        {
+          path: 'recall_number',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          uniquePerRecord: true,
+          note: 'FDA recall number',
+        },
+        {
+          path: 'event_id',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'none',
+          note: 'FDA recall event ID (joins device/recall res_event_number)',
+        },
         {
           path: 'classification',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Hazard class: "Class I", "Class II", "Class III"',
         },
-        { path: 'status', type: 'string', countable: 'exact', note: 'Recall status' },
+        {
+          path: 'status',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Recall status',
+        },
         {
           path: 'voluntary_mandated',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Voluntary or FDA mandated',
         },
       ],
@@ -968,33 +1377,69 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'recalling_firm',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Firm conducting the recall',
         },
         {
           path: 'product_description',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Recalled product description',
         },
-        { path: 'reason_for_recall', type: 'string', countable: 'none', note: 'Reason for recall' },
+        {
+          path: 'reason_for_recall',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          note: 'Reason for recall',
+        },
         {
           path: 'distribution_pattern',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Geographic distribution scope',
         },
-        { path: 'product_type', type: 'string', countable: 'exact', note: 'Product type' },
+        {
+          path: 'product_type',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Product type',
+        },
       ],
     },
     {
       label: 'Dates',
       fields: [
-        { path: 'report_date', type: 'date', countable: 'bare', note: 'Report date (YYYYMMDD)' },
+        {
+          path: 'report_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Report date (YYYYMMDD)',
+        },
         {
           path: 'recall_initiation_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Recall initiation date',
+        },
+        {
+          path: 'center_classification_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date FDA classified the recall (YYYYMMDD)',
+        },
+        {
+          path: 'termination_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the recall was terminated (YYYYMMDD)',
         },
       ],
     },
@@ -1008,24 +1453,29 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'report_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
+          uniquePerRecord: true,
           note: 'Report ID, unique per report',
         },
         {
           path: 'initial_received_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date FDA first received the report (YYYYMMDD)',
         },
         {
           path: 'latest_received_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date FDA received the latest version of the report (YYYYMMDD)',
         },
         {
           path: 'event_date',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Event start date as free text, not a date ("08-Jul-14", "01-Apr", "2015"): search a written value (event_date:"2015"); a YYYYMMDD range matches nothing',
         },
       ],
@@ -1037,24 +1487,28 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'products.product_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Product name as reported (e.g. "J And J Baby Powder")',
         },
         {
           path: 'products.role',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Product role: "Suspect" or "Concomitant"',
         },
         {
           path: 'reactions',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Reported reactions — an array of MedDRA terms (e.g. "Ovarian Cancer")',
         },
         {
           path: 'outcomes',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Outcomes (e.g. "Death", "Hospitalization", "Other Serious or Important Medical Event")',
         },
       ],
@@ -1066,24 +1520,28 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'report_type',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Report type (e.g. "Pre-MoCRA", "Expedited (15-Day)", "Direct")',
         },
         {
           path: 'report_version',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Report version (e.g. "1")',
         },
         {
           path: 'legacy_report_id',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'CAERS number of the same report, its report_number on food/event (e.g. "2023-CFS-006510"); absent on some reports',
         },
         {
           path: 'meddra_version',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'MedDRA version of the reaction terms (e.g. "28")',
         },
       ],
@@ -1095,18 +1553,21 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'patient.gender',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Patient gender in stored case: "Female" or "Male" ("female" matches nothing)',
         },
         {
           path: 'patient.age',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Patient age as a numeric string (unit in patient.age_unit)',
         },
         {
           path: 'patient.age_unit',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Age unit (e.g. "Year(s)", "Month(s)", "Decade(s)")',
         },
       ],
@@ -1117,30 +1578,47 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Report',
       fields: [
-        { path: 'report_number', type: 'string', countable: 'exact', note: 'MDR report number' },
-        { path: 'mdr_report_key', type: 'string', countable: 'exact', note: 'MDR database key' },
+        {
+          path: 'report_number',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'MDR report number',
+        },
+        {
+          path: 'mdr_report_key',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          uniquePerRecord: true,
+          note: 'MDR database key',
+        },
         {
           path: 'event_type',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Event type (e.g. "Malfunction", "Injury", "Death")',
         },
         {
           path: 'date_of_event',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date the event occurred (YYYYMMDD)',
         },
         {
           path: 'date_received',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date FDA received the report (YYYYMMDD)',
         },
         {
           path: 'source_type',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Report source (e.g. "Health Professional", "Consumer", "User facility", "Company representation", "Distributor", "Foreign")',
         },
       ],
@@ -1152,36 +1630,42 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'device.brand_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Device brand name',
         },
         {
           path: 'device.generic_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Device generic name',
         },
         {
           path: 'device.manufacturer_d_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Device manufacturer name',
         },
         {
           path: 'device.openfda.device_class',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'FDA device class: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE; indexed lowercase, so "F" matches nothing)',
         },
         {
           path: 'device.device_report_product_code',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'FDA product code (3-letter) reported for the device',
         },
         {
           path: 'device.model_number',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Device model number',
         },
       ],
@@ -1193,12 +1677,14 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'patient.sequence_number_outcome',
           type: 'string',
           countable: 'both',
+          sortable: 'both',
           note: 'Patient outcome code',
         },
         {
           path: 'patient.patient_problems',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Patient problems reported',
         },
       ],
@@ -1213,24 +1699,29 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'k_number',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
+          uniquePerRecord: true,
           note: '510(k) number (e.g. K123456)',
         },
         {
           path: 'decision_code',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Decision code (SESE = substantial equivalence)',
         },
         {
           path: 'decision_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Decision date — stored YYYY-MM-DD; query as YYYYMMDD (e.g. [20200101 TO 20201231])',
         },
         {
           path: 'clearance_type',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Clearance type (Traditional, Special, Abbreviated)',
         },
       ],
@@ -1242,30 +1733,35 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'applicant',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Company name submitting the 510(k)',
         },
         {
           path: 'device_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Device name as submitted',
         },
         {
           path: 'product_code',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'FDA 3-letter product code',
         },
         {
           path: 'advisory_committee_description',
           type: 'string',
           countable: 'both',
+          sortable: 'both',
           note: 'Review panel (e.g. "Cardiovascular")',
         },
         {
           path: 'openfda.device_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'OpenFDA normalized device name',
         },
       ],
@@ -1276,30 +1772,51 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Approval',
       fields: [
-        { path: 'pma_number', type: 'string', countable: 'bare', note: 'PMA number' },
+        {
+          path: 'pma_number',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'PMA number',
+        },
         {
           path: 'decision_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Decision date — stored YYYY-MM-DD; query as YYYYMMDD (e.g. [20200101 TO 20201231])',
         },
-        { path: 'decision_code', type: 'string', countable: 'bare', note: 'Decision code' },
+        {
+          path: 'decision_code',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Decision code',
+        },
       ],
     },
     {
       label: 'Device and applicant',
       fields: [
-        { path: 'applicant', type: 'string', countable: 'exact', note: 'Applicant company name' },
+        {
+          path: 'applicant',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Applicant company name',
+        },
         {
           path: 'product_code',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'FDA 3-letter product code',
         },
         {
           path: 'advisory_committee',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Review advisory committee code',
         },
       ],
@@ -1314,24 +1831,29 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'product_res_number',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
+          uniquePerRecord: true,
           note: 'FDA product recall number (e.g. "Z-0001-04")',
         },
         {
           path: 'res_event_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'FDA recall event number',
         },
         {
           path: 'recall_status',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Recall status (e.g. "Terminated", "Open, Classified", "Completed")',
         },
         {
           path: 'openfda.device_class',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Device class of the recalled product: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE; indexed lowercase, so "F" matches nothing). The recall hazard class is on device/enforcement',
         },
       ],
@@ -1343,20 +1865,57 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'recalling_firm',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Firm conducting the recall',
         },
         {
           path: 'product_description',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Product description',
         },
-        { path: 'reason_for_recall', type: 'string', countable: 'none', note: 'Reason for recall' },
+        {
+          path: 'reason_for_recall',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          note: 'Reason for recall',
+        },
         {
           path: 'root_cause_description',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Root cause category description',
+        },
+        {
+          path: 'distribution_pattern',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          note: 'Geographic distribution scope',
+        },
+        {
+          path: 'product_code',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: '3-letter FDA device product code (e.g. "LRO")',
+        },
+        {
+          path: 'k_numbers',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: '510(k) premarket notification numbers for the recalled device (e.g. "K020436")',
+        },
+        {
+          path: 'pma_numbers',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'PMA premarket approval numbers for the recalled device (e.g. "P150001")',
         },
       ],
     },
@@ -1367,7 +1926,22 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'event_date_initiated',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date the firm initiated the recall — stored YYYY-MM-DD; query as YYYYMMDD (e.g. [20240101 TO 20241231]); the default newest-first sort',
+        },
+        {
+          path: 'event_date_posted',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date FDA posted the recall — stored YYYY-MM-DD; query as YYYYMMDD',
+        },
+        {
+          path: 'event_date_terminated',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date FDA terminated the recall — stored YYYY-MM-DD; query as YYYYMMDD',
         },
       ],
     },
@@ -1377,18 +1951,40 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Recall identification',
       fields: [
-        { path: 'recall_number', type: 'string', countable: 'exact', note: 'FDA recall number' },
+        {
+          path: 'recall_number',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          uniquePerRecord: true,
+          note: 'FDA recall number',
+        },
+        {
+          path: 'event_id',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'none',
+          note: 'FDA recall event ID (joins device/recall res_event_number)',
+        },
         {
           path: 'classification',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Hazard class I, II, or III',
         },
-        { path: 'status', type: 'string', countable: 'exact', note: 'Recall status' },
+        {
+          path: 'status',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Recall status',
+        },
         {
           path: 'voluntary_mandated',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Voluntary or FDA mandated',
         },
       ],
@@ -1400,19 +1996,28 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'recalling_firm',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Firm conducting the recall',
         },
         {
           path: 'product_description',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Product description',
         },
-        { path: 'reason_for_recall', type: 'string', countable: 'none', note: 'Reason for recall' },
+        {
+          path: 'reason_for_recall',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          note: 'Reason for recall',
+        },
         {
           path: 'distribution_pattern',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Geographic distribution',
         },
       ],
@@ -1420,12 +2025,33 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Dates',
       fields: [
-        { path: 'report_date', type: 'date', countable: 'bare', note: 'Report date (YYYYMMDD)' },
+        {
+          path: 'report_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Report date (YYYYMMDD)',
+        },
         {
           path: 'recall_initiation_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Recall initiation date',
+        },
+        {
+          path: 'center_classification_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date FDA classified the recall (YYYYMMDD)',
+        },
+        {
+          path: 'termination_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the recall was terminated (YYYYMMDD)',
         },
       ],
     },
@@ -1439,60 +2065,70 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'product_code',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'FDA 3-letter product code (e.g. "LWP")',
         },
         {
           path: 'device_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Classification device name',
         },
         {
           path: 'device_class',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: `Device class: "1", "2", "3", "U" (${deviceCode(DEVICE_CLASSES, 'U')}), "N" (${deviceCode(DEVICE_CLASSES, 'N')}), or "f" (${deviceCode(DEVICE_CLASSES, 'f')}, stored lowercase; "F" matches too)`,
         },
         {
           path: 'regulation_number',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'CFR regulation number (e.g. "878.4800")',
         },
         {
           path: 'submission_type_id',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: `Premarket path the code is limited to: ${[...SUBMISSION_TYPES].map(([code, label]) => `"${code}" = ${label}`).join(', ')}; also stores 6, 7, 8, and empty`,
         },
         {
           path: 'medical_specialty_description',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Review panel / medical specialty (e.g. "General, Plastic Surgery")',
         },
         {
           path: 'medical_specialty',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Two-letter code of the regulation medical specialty (e.g. "OR"), empty where regulation_number is; medical_specialty_description names it',
         },
         {
           path: 'review_panel',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Two-letter 510(k) review panel code (e.g. "CH"), as advisory_committee on 510(k) records; can differ from medical_specialty',
         },
         {
           path: 'definition',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Definition of the device type, empty on most codes',
         },
         {
           path: 'unclassified_reason',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Why a "U" (unclassified) or "N" (not classified) code has no class: "1" = pre-amendment, "3" = for export only, "4" = unknown, "6" = enforcement discretion; also stores 9 and 11; empty on classified codes',
         },
       ],
@@ -1504,30 +2140,35 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'implant_flag',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: '"Y" if the device is an implant',
         },
         {
           path: 'life_sustain_support_flag',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: '"Y" if life-sustaining or life-supporting',
         },
         {
           path: 'gmp_exempt_flag',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: '"Y" if exempt from Good Manufacturing Practice',
         },
         {
           path: 'third_party_flag',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: '"Y" if eligible for third-party 510(k) review',
         },
         {
           path: 'summary_malfunction_reporting',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Voluntary Malfunction Summary Reporting eligibility: "Eligible" or "Ineligible"',
         },
       ],
@@ -1539,24 +2180,28 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'openfda.k_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: '510(k) numbers mapped to this product code',
         },
         {
           path: 'openfda.registration_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Registration numbers for this product code',
         },
         {
           path: 'openfda.fei_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'FDA Establishment Identifier numbers',
         },
         {
           path: 'openfda.pma_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'PMA numbers mapped to this product code (e.g. "P950037")',
         },
       ],
@@ -1571,30 +2216,35 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'registration.registration_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'FDA establishment registration number',
         },
         {
           path: 'registration.fei_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'FDA Establishment Identifier (FEI)',
         },
         {
           path: 'registration.name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Registered establishment name',
         },
         {
           path: 'registration.iso_country_code',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'ISO country code of the establishment',
         },
         {
           path: 'establishment_type',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Activity performed (e.g. "Manufacture Medical Device")',
         },
       ],
@@ -1606,18 +2256,21 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'registration.owner_operator.firm_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Owner/operator firm name',
         },
         {
           path: 'registration.owner_operator.owner_operator_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Owner/operator number',
         },
         {
           path: 'proprietary_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Proprietary/brand names listed by the establishment',
         },
       ],
@@ -1629,30 +2282,35 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'products.product_code',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'FDA 3-letter product code of a listed device',
         },
         {
           path: 'products.openfda.device_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Normalized device name of the listed product',
         },
         {
           path: 'products.openfda.device_class',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Device class of the listed product: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE; indexed lowercase, so "F" matches nothing)',
         },
         {
           path: 'k_number',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: '510(k) number, when the listed device was cleared via 510(k)',
         },
         {
           path: 'pma_number',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'PMA number, when the listed device was approved via PMA',
         },
       ],
@@ -1663,18 +2321,32 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Device',
       fields: [
-        { path: 'brand_name', type: 'string', countable: 'exact', note: 'Device brand/trade name' },
-        { path: 'company_name', type: 'string', countable: 'exact', note: 'Labeler company name' },
+        {
+          path: 'brand_name',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Device brand/trade name',
+        },
+        {
+          path: 'company_name',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Labeler company name',
+        },
         {
           path: 'catalog_number',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Manufacturer catalog number',
         },
         {
           path: 'version_or_model_number',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Version or model number',
         },
       ],
@@ -1686,36 +2358,42 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'identifiers.id',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Device Identifier (DI) value',
         },
         {
           path: 'identifiers.issuing_agency',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'DI issuing agency (GS1, HIBCC, ICCBBA, NDC/NHRIC)',
         },
         {
           path: 'product_codes.code',
           type: 'string',
           countable: 'both',
+          sortable: 'both',
           note: 'FDA 3-letter product code',
         },
         {
           path: 'product_codes.name',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Product code device name',
         },
         {
           path: 'product_codes.openfda.device_class',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Device class: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE; indexed lowercase, so "F" matches nothing)',
         },
         {
           path: 'gmdn_terms.name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'GMDN term name for the device type',
         },
       ],
@@ -1727,26 +2405,42 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'commercial_distribution_status',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: '"In Commercial Distribution" or "Not in Commercial Distribution"',
         },
         {
           path: 'record_status',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'GUDID record status (e.g. "Published")',
         },
-        { path: 'is_rx', type: 'string', countable: 'bare', note: '"true" if prescription use' },
-        { path: 'is_otc', type: 'string', countable: 'bare', note: '"true" if over-the-counter' },
+        {
+          path: 'is_rx',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'none',
+          note: '"true" if prescription use',
+        },
+        {
+          path: 'is_otc',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'none',
+          note: '"true" if over-the-counter',
+        },
         {
           path: 'is_single_use',
           type: 'string',
           countable: 'bare',
+          sortable: 'none',
           note: '"true" if labeled single-use',
         },
         {
           path: 'sterilization.is_sterile',
           type: 'string',
           countable: 'bare',
+          sortable: 'none',
           note: '"true" if the device is sterile',
         },
       ],
@@ -1757,15 +2451,34 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Test device',
       fields: [
-        { path: 'device', type: 'string', countable: 'exact', note: 'Serology test device name' },
-        { path: 'manufacturer', type: 'string', countable: 'exact', note: 'Test manufacturer' },
+        {
+          path: 'device',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Serology test device name',
+        },
+        {
+          path: 'manufacturer',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          note: 'Test manufacturer',
+        },
         {
           path: 'type',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Sample type (e.g. "Serum", "Plasma")',
         },
-        { path: 'lot_number', type: 'string', countable: 'bare', note: 'Test lot number' },
+        {
+          path: 'lot_number',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Test lot number',
+        },
       ],
     },
     {
@@ -1775,36 +2488,42 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'panel',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Evaluation panel (e.g. "Panel 1")',
         },
         {
           path: 'group',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Sample truth group (e.g. "Positive", "Negative")',
         },
         {
           path: 'control',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Control result ("Pass"/"Fail")',
         },
         {
           path: 'sample_id',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Evaluation sample identifier',
         },
         {
           path: 'days_from_symptom',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Days from symptom onset to sample collection — numeric string, or "NA" when not reported',
         },
         {
           path: 'date_performed',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date the evaluation was performed — stored M/D/YYYY; query as YYYYMMDD (e.g. [20200101 TO 20201231])',
         },
       ],
@@ -1812,18 +2531,32 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Results',
       fields: [
-        { path: 'igg_result', type: 'string', countable: 'bare', note: 'IgG antibody result' },
-        { path: 'igm_result', type: 'string', countable: 'bare', note: 'IgM antibody result' },
+        {
+          path: 'igg_result',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'IgG antibody result',
+        },
+        {
+          path: 'igm_result',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'IgM antibody result',
+        },
         {
           path: 'igg_agree',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Whether the IgG result agreed with the truth panel',
         },
         {
           path: 'antibody_truth',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Reference antibody truth for the sample',
         },
       ],
@@ -1838,36 +2571,43 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'unique_aer_id_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
+          uniquePerRecord: true,
           note: 'Adverse event report ID',
         },
         {
           path: 'original_receive_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date report was received (YYYYMMDD)',
         },
         {
           path: 'serious_ae',
           type: 'boolean',
           countable: 'bare',
+          sortable: 'none',
           note: 'Whether the event was serious',
         },
         {
           path: 'primary_reporter',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Primary reporter type',
         },
         {
           path: 'type_of_information',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Type of case information',
         },
         {
           path: 'foreign_or_domestic',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Foreign or domestic report — "Domestic" on every record, so a "Foreign" filter matches nothing',
         },
       ],
@@ -1879,19 +2619,28 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'animal.species',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Animal species (e.g. "Dog", "Cat", "Horse")',
         },
-        { path: 'animal.gender', type: 'string', countable: 'bare', note: 'Animal gender' },
+        {
+          path: 'animal.gender',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Animal gender',
+        },
         {
           path: 'animal.breed.breed_component',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Breed name',
         },
         {
           path: 'animal.reproductive_status',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Reproductive status',
         },
       ],
@@ -1903,25 +2652,35 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'drug.brand_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Veterinary drug brand name — masked: every record carries "MSK", the FDA null flavor for withheld data, as does drug.manufacturer.name, so a brand or manufacturer filter matches nothing. Search drug.active_ingredients.name or drug.manufacturer.registration_number instead',
         },
         {
           path: 'drug.active_ingredients.name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Active ingredient name, often with the product form (e.g. "Fluralaner Chew Tablets", "Pyrantel Pamoate;Sarolaner"). Search it unsuffixed (drug.active_ingredients.name:"Fluralaner"), since .exact matches only the whole value; one ingredient spans every product that contains it, so it cannot isolate a brand',
         },
         {
           path: 'drug.manufacturer.registration_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Approval the product is marketed under: country, regulator, and application number (e.g. "USA-USFDACVM-N141426"). Only the full value matches; narrows an ingredient search to one approval',
         },
-        { path: 'drug.route', type: 'string', countable: 'bare', note: 'Route of administration' },
+        {
+          path: 'drug.route',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Route of administration',
+        },
         {
           path: 'drug.administered_by',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Who administered the drug',
         },
       ],
@@ -1933,12 +2692,14 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'reaction.veddra_term_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'VeDDRA term for the adverse reaction',
         },
         {
           path: 'outcome.medical_status',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Medical outcome: "Died", "Euthanized", "Recovered/Normal", "Recovered with Sequela", "Ongoing", or "Outcome Unknown"',
         },
       ],
@@ -1949,17 +2710,26 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
     {
       label: 'Report',
       fields: [
-        { path: 'report_id', type: 'integer', countable: 'bare', note: 'Report ID' },
+        {
+          path: 'report_id',
+          type: 'integer',
+          countable: 'bare',
+          sortable: 'bare',
+          uniquePerRecord: true,
+          note: 'Report ID',
+        },
         {
           path: 'date_submitted',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Submission date — stored MM/DD/YYYY; query as YYYYMMDD (e.g. [20230101 TO 20231231])',
         },
         {
           path: 'nonuser_affected',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Whether a non-tobacco-user was affected: "Yes", "No", "No information provided", "Unknown", or "Neither"',
         },
       ],
@@ -1971,12 +2741,14 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'tobacco_products',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Product types (e.g. "Electronic cigarette", "Cigarette")',
         },
         {
           path: 'number_tobacco_products',
           type: 'integer',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Number of tobacco products',
         },
       ],
@@ -1988,24 +2760,28 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'reported_health_problems',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Reported health effects (e.g. "Seizure", "Chest pain")',
         },
         {
           path: 'reported_product_problems',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Product defects (e.g. "Exploding battery")',
         },
         {
           path: 'number_health_problems',
           type: 'integer',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Number of health problems',
         },
         {
           path: 'number_product_problems',
           type: 'integer',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Number of product problems',
         },
       ],
@@ -2020,24 +2796,29 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'unii',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
+          uniquePerRecord: true,
           note: 'FDA Unique Ingredient Identifier (UNII)',
         },
         {
           path: 'substance_class',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Substance class (e.g. "chemical", "protein", "mixture")',
         },
         {
           path: 'definition_type',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Definition type ("PRIMARY", "ALTERNATIVE")',
         },
         {
           path: 'definition_level',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Definition completeness level (e.g. "COMPLETE")',
         },
       ],
@@ -2049,24 +2830,28 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'names.name',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Substance name (systematic, brand, or common)',
         },
         {
           path: 'names.type',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Name type code (e.g. "cn" common, "sys" systematic)',
         },
         {
           path: 'codes.code',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'External registry code value',
         },
         {
           path: 'codes.code_system',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Code system (e.g. "CAS", "FDA UNII", "EC")',
         },
       ],
@@ -2078,12 +2863,14 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'structure.formula',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Molecular formula (e.g. "C20H13NO4")',
         },
         {
           path: 'structure.molecular_weight',
           type: 'string',
           countable: 'bare',
+          sortable: 'none',
           note: 'Molecular weight (numeric string)',
         },
       ],
@@ -2098,36 +2885,43 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'package_ndc11',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
+          uniquePerRecord: true,
           note: 'NDC11: 11 digits, no hyphens (e.g. "00093171201"); one row per package',
         },
         {
           path: 'package_ndc',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Hyphenated 10-digit package NDC (e.g. "0093-1712-01"); a two-segment product NDC ("63629-3292") matches every package of the product',
         },
         {
           path: 'proprietary_name',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Proprietary name, matched as the whole value in stored case ("Warfarin Sodium"; "warfarin sodium" or "Warfarin" match nothing)',
         },
         {
           path: 'dosage_form',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Dosage form (e.g. "TABLET", "TABLET, FILM COATED")',
         },
         {
           path: 'product_type',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Product type (e.g. "HUMAN PRESCRIPTION DRUG", "HUMAN OTC DRUG")',
         },
         {
           path: 'billing_unit',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'NCPDP billing unit (e.g. "EA", "ML", "GM"), set on some packages only',
         },
       ],
@@ -2139,36 +2933,42 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'marketing_category',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Marketing category in stored case (e.g. "ANDA", "OTC Monograph Drug"; "anda" matches nothing)',
         },
         {
           path: 'application_number_or_citation',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Application number or monograph citation (e.g. "ANDA040616", "M020", "part333A")',
         },
         {
           path: 'marketing_start_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date marketing of the package began (YYYYMMDD)',
         },
         {
           path: 'marketing_end_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Expiration date of the last lot distributed (YYYYMMDD), absent while the package is marketed and possibly in the future',
         },
         {
           path: 'inactivation_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date FDA inactivated the listing data (YYYYMMDD)',
         },
         {
           path: 'reactivation_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date FDA reactivated listing data it had inactivated (YYYYMMDD)',
         },
       ],
@@ -2183,42 +2983,49 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'application_number',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Application number with a space (e.g. "NDA 210274", "BLA 761082"), matched only whole and as stored: a wildcard reaches the prefix (NDA*), never the number past the space; a few letters spell it otherwise ("BL 125745", "NDA 217225/S-001"), which text:"217225" reaches',
         },
         {
           path: 'company_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Applicant company name',
         },
         {
           path: 'letter_date',
           type: 'date',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Date the letter was signed — stored MM/DD/YYYY; query as YYYYMMDD (e.g. [20240101 TO 20241231])',
         },
         {
           path: 'letter_type',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Letter type (e.g. "COMPLETE RESPONSE", "TENTATIVE APPROVAL")',
         },
         {
           path: 'approval_status',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Approval status of the application: "Approved" or "Unapproved", in that case ("unapproved" matches nothing)',
         },
         {
           path: 'letter_year',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Year of the letter (e.g. "2024")',
         },
         {
           path: 'file_name',
           type: 'string',
           countable: 'bare',
+          sortable: 'bare',
           note: 'Source PDF (e.g. "210274_2023_Orig1s000OtherActionLtrs.pdf"); one PDF can hold several letters',
         },
       ],
@@ -2230,12 +3037,14 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'approver_name',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'Signing official as printed; some letters name an FDA center instead, or "(b) (4)" where the name is withheld',
         },
         {
           path: 'approver_center',
           type: 'string',
           countable: 'exact',
+          sortable: 'exact',
           note: 'FDA center and offices that issued the letter (e.g. "Center for Drug Evaluation and Research", "Office of New Drugs")',
         },
       ],
@@ -2247,6 +3056,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           path: 'text',
           type: 'string',
           countable: 'none',
+          sortable: 'none',
           note: 'Full letter text, phrase-searchable (e.g. text:"bioequivalence")',
         },
       ],
@@ -2294,6 +3104,77 @@ export const SINGLE_ENTRY_ARRAYS: Readonly<Record<string, readonly string[]>> = 
 };
 
 /**
+ * How a search tool reaches a cataloged openFDA endpoint. Shared by
+ * `openfda_count_values` (array-tie staging routes and per-record ID guidance)
+ * and `openfda-service.ts` (`not_aggregatable` wrong-form recovery) so tool
+ * names and selectors stay in one place. Count-only endpoints
+ * (`device/registrationlisting`, `device/udi`, `device/covid19serology`,
+ * `other/substance`) are absent.
+ */
+export interface EndpointSearchRoute {
+  /** Whether the search tool requires a non-empty `search` parameter. */
+  readonly searchRequired?: true | undefined;
+  /** Selector argument(s) the tool needs to target this endpoint, written `key: "value"`. */
+  readonly selector?: string | undefined;
+  /** MCP search tool name serving this endpoint. */
+  readonly tool: string;
+}
+
+/** Single endpoint → search-tool route map for every search-backed catalog endpoint. */
+export const ENDPOINT_SEARCH_ROUTES: Readonly<Record<string, EndpointSearchRoute>> = {
+  'drug/event': { tool: 'openfda_search_adverse_events', selector: 'category: "drug"' },
+  'drug/label': { tool: 'openfda_get_drug_label', searchRequired: true },
+  'drug/enforcement': { tool: 'openfda_search_recalls', selector: 'category: "drug"' },
+  'drug/ndc': { tool: 'openfda_lookup_ndc', searchRequired: true },
+  'drug/drugsfda': { tool: 'openfda_search_drug_approvals' },
+  'drug/orangebook': { tool: 'openfda_search_drug_approvals', selector: 'dataset: "orangebook"' },
+  'drug/shortages': { tool: 'openfda_search_drug_shortages' },
+  'food/event': { tool: 'openfda_search_adverse_events', selector: 'category: "food"' },
+  'food/enforcement': { tool: 'openfda_search_recalls', selector: 'category: "food"' },
+  'cosmetic/event': { tool: 'openfda_search_adverse_events', selector: 'category: "cosmetic"' },
+  'device/event': { tool: 'openfda_search_adverse_events', selector: 'category: "device"' },
+  'device/510k': { tool: 'openfda_search_device_clearances', selector: 'pathway: "510k"' },
+  'device/pma': { tool: 'openfda_search_device_clearances', selector: 'pathway: "pma"' },
+  'device/recall': {
+    tool: 'openfda_search_recalls',
+    selector: 'category: "device", endpoint: "recall"',
+  },
+  'device/enforcement': { tool: 'openfda_search_recalls', selector: 'category: "device"' },
+  'device/classification': {
+    tool: 'openfda_search_device_clearances',
+    selector: 'pathway: "classification"',
+  },
+  'animalandveterinary/event': { tool: 'openfda_search_animal_events' },
+  'tobacco/problem': { tool: 'openfda_search_tobacco_reports' },
+  'other/nsde': {
+    tool: 'openfda_lookup_ndc',
+    selector: 'dataset: "nsde"',
+    searchRequired: true,
+  },
+  'transparency/crl': { tool: 'openfda_search_drug_approvals', selector: 'dataset: "crl"' },
+};
+
+/** Resolve `endpoint` to its canonical catalog key and field groups. */
+function resolveEndpoint(endpoint: string): { groups: FieldGroup[]; key: string } | undefined {
+  if (FIELD_CATALOG[endpoint]) return { key: endpoint, groups: FIELD_CATALOG[endpoint] };
+  const entry = Object.entries(FIELD_CATALOG).find(([key]) => endpoint.endsWith(key));
+  return entry ? { key: entry[0], groups: entry[1] } : undefined;
+}
+
+/** Resolve an expression (`<path>` or `<path>.exact`) against the catalog. */
+function findCatalogField(
+  endpoint: string,
+  expression: string,
+): { exact: boolean; field: FieldEntry; groups: FieldGroup[]; key: string } | undefined {
+  const resolved = resolveEndpoint(endpoint);
+  if (!resolved) return undefined;
+  const exact = expression.endsWith('.exact');
+  const path = exact ? expression.slice(0, -'.exact'.length) : expression;
+  const field = resolved.groups.flatMap((g) => g.fields).find((f) => f.path === path);
+  return field ? { key: resolved.key, groups: resolved.groups, field, exact } : undefined;
+}
+
+/**
  * Return the field groups for an endpoint, or undefined if the endpoint is not cataloged.
  *
  * Supports both exact paths ("drug/event") and partial matches where the key is
@@ -2301,10 +3182,7 @@ export const SINGLE_ENTRY_ARRAYS: Readonly<Record<string, readonly string[]>> = 
  * dynamically, e.g. `${category}/enforcement`).
  */
 export function getFieldGroups(endpoint: string): FieldGroup[] | undefined {
-  if (FIELD_CATALOG[endpoint]) return FIELD_CATALOG[endpoint];
-  // Fallback: suffix match for callers that may prepend extra segments
-  const entry = Object.entries(FIELD_CATALOG).find(([key]) => endpoint.endsWith(key));
-  return entry?.[1];
+  return resolveEndpoint(endpoint)?.groups;
 }
 
 /** Return all cataloged endpoint paths. */
@@ -2333,9 +3211,9 @@ export type CountVerdict =
   /** The field is not cataloged for the endpoint — nothing is recorded. */
   | { kind: 'uncataloged' }
   /** The expression is a form the field was verified to count in. */
-  | { kind: 'countable' }
+  | { kind: 'countable'; uniquePerRecord?: true }
   /** The field counts, but only as `use`. */
-  | { kind: 'wrong_form'; use: string }
+  | { kind: 'wrong_form'; use: string; uniquePerRecord?: true }
   /** The field counts in no form; `alternatives` are countable expressions on the endpoint. */
   | { kind: 'none'; alternatives: string[] };
 
@@ -2344,15 +3222,14 @@ export type CountVerdict =
  * catalog's verified count forms for `endpoint`.
  */
 export function countVerdict(endpoint: string, expression: string): CountVerdict {
-  const groups = getFieldGroups(endpoint);
-  const exact = expression.endsWith('.exact');
-  const path = exact ? expression.slice(0, -'.exact'.length) : expression;
-  const field = groups?.flatMap((g) => g.fields).find((f) => f.path === path);
-  if (!groups || !field) return { kind: 'uncataloged' };
+  const found = findCatalogField(endpoint, expression);
+  if (!found) return { kind: 'uncataloged' };
+  const { field, groups, exact } = found;
+  const unique = field.uniquePerRecord ? ({ uniquePerRecord: true } as const) : {};
 
   switch (field.countable) {
     case 'both':
-      return { kind: 'countable' };
+      return { kind: 'countable', ...unique };
     case 'none':
       return {
         kind: 'none',
@@ -2364,8 +3241,116 @@ export function countVerdict(endpoint: string, expression: string): CountVerdict
     case 'bare':
     case 'exact':
       return exact === (field.countable === 'exact')
-        ? { kind: 'countable' }
-        : { kind: 'wrong_form', use: field.countable === 'exact' ? `${path}.exact` : path };
+        ? { kind: 'countable', ...unique }
+        : {
+            kind: 'wrong_form',
+            use: field.countable === 'exact' ? `${field.path}.exact` : field.path,
+            ...unique,
+          };
+  }
+}
+
+/**
+ * Guidance for counting a cataloged primary per-record identifier, or
+ * `undefined` when `expression` is not marked `uniquePerRecord`. Shared by
+ * `openfda-service.ts` (`not_aggregatable` wrong-form errors, plain text) and
+ * `openfda_count_values` (non-empty tally notices, `markdown: true` so
+ * `_exists_:<field>` stays a code span in CommonMark).
+ */
+export function perRecordIdGuidance(
+  endpoint: string,
+  expression: string,
+  options?: { markdown?: boolean | undefined; search?: string | undefined },
+): string | undefined {
+  const found = findCatalogField(endpoint, expression);
+  if (!found?.field.uniquePerRecord) return undefined;
+
+  const { key, field } = found;
+  const fieldLabel = options?.markdown ? `\`${field.path}\`` : field.path;
+  const route = ENDPOINT_SEARCH_ROUTES[key];
+  if (!route) {
+    return `${fieldLabel} identifies individual ${key} records rather than returning a match total, so counting it tallies individual records instead of the endpoint total.`;
+  }
+
+  const args: string[] = [];
+  if (route.selector) args.push(route.selector);
+  if (route.searchRequired && !options?.search) {
+    args.push(
+      options?.markdown ? `search: \`_exists_:${field.path}\`` : `search: "_exists_:${field.path}"`,
+    );
+  }
+  args.push('limit: 1');
+  const scope = options?.search ? ' with the same search' : '';
+  const totalLabel = options?.search ? 'the total matching records' : 'the total record count';
+  return `${fieldLabel} identifies individual ${key} records rather than returning a match total. To get ${totalLabel}, call ${route.tool} (${args.join(', ')})${scope} and read meta.total.`;
+}
+
+/**
+ * True when `expression` (bare or `.exact`) is cataloged on `endpoint` with a
+ * type other than `'date'`. Used to reject `interval` before querying openFDA
+ * on known non-date fields while allowing cataloged date and uncataloged fields
+ * through to the endpoint.
+ */
+export function isCatalogedNonDateField(endpoint: string, expression: string): boolean {
+  const found = findCatalogField(endpoint, expression);
+  return found !== undefined && found.field.type !== 'date';
+}
+
+/**
+ * The single-key `sort` expression to pass for a field, or `null` when it has
+ * none. A field that sorts both ways is given bare.
+ */
+export function sortExpression(field: FieldEntry): string | null {
+  switch (field.sortable) {
+    case 'bare':
+    case 'both':
+      return field.path;
+    case 'exact':
+      return `${field.path}.exact`;
+    case 'none':
+      return null;
+  }
+}
+
+/** What the catalog records about a `sort` key on an endpoint. */
+export type SortVerdict =
+  /** The field is not cataloged for the endpoint — nothing is recorded. */
+  | { kind: 'uncataloged' }
+  /** The expression is a form the field was verified to sort in. */
+  | { kind: 'sortable' }
+  /** The field sorts, but only as `use`. */
+  | { kind: 'wrong_form'; use: string }
+  /** The field sorts in no form; `alternatives` are sortable expressions on the endpoint. */
+  | { kind: 'none'; alternatives: string[] };
+
+/**
+ * Look up a `sort` key (`<path>` or `<path>.exact`, without `:asc`/`:desc`)
+ * against the catalog's verified sort forms for `endpoint`.
+ */
+export function sortVerdict(endpoint: string, expression: string): SortVerdict {
+  const found = findCatalogField(endpoint, expression);
+  if (!found) return { kind: 'uncataloged' };
+  const { field, groups, exact } = found;
+
+  switch (field.sortable) {
+    case 'both':
+      return { kind: 'sortable' };
+    case 'none':
+      return {
+        kind: 'none',
+        alternatives: groups
+          .flatMap((g) => g.fields)
+          .map(sortExpression)
+          .filter((e): e is string => e !== null),
+      };
+    case 'bare':
+    case 'exact':
+      return exact === (field.sortable === 'exact')
+        ? { kind: 'sortable' }
+        : {
+            kind: 'wrong_form',
+            use: field.sortable === 'exact' ? `${field.path}.exact` : field.path,
+          };
   }
 }
 

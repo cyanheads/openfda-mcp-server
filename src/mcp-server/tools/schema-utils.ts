@@ -64,6 +64,21 @@ export const OPENFDA_MAX_SKIP = 25_000;
 export const SKIP_DESCRIPTION = `Records to skip, at most ${OPENFDA_MAX_SKIP}; to read past that, follow next_cursor from skip 0.`;
 
 /**
+ * Shared `skip` input for every paginated tool: a non-negative integer
+ * defaulting to `0`. Deliberately advertises no `maximum` — `.int()` alone
+ * emits `Number.MAX_SAFE_INTEGER`, which `.meta({ maximum: undefined })`
+ * suppresses so over-ceiling integers reach {@link assertSkipWithinCeiling}
+ * and raise the declared `pagination_limit_reached` reason.
+ */
+export const skipInput = z
+  .number()
+  .int()
+  .min(0)
+  .meta({ maximum: undefined })
+  .describe(SKIP_DESCRIPTION)
+  .default(0);
+
+/**
  * How to read past the `skip` ceiling, worded once for the contract entry, the
  * clamp notice, and `openfda_get_drug_label`'s page lead.
  */
@@ -118,7 +133,7 @@ export const notSortableError = {
   code: JsonRpcErrorCode.ValidationError,
   when: 'openFDA refused a key in sort: analyzed text, an .exact form the field lacks, a field with no sortable form, or one the endpoint lacks.',
   recovery:
-    'Sort on the field’s other form (add or drop .exact) or on another field; a field that fails both ways cannot be sorted.',
+    'Sort on the field’s verified sortAs form from openfda_describe_fields (bare or .exact) or on another field; a field with sortAs null cannot be sorted.',
   thrownBy: 'service',
 } as const;
 

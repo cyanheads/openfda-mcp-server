@@ -173,8 +173,7 @@ describe('sort refusals (#113)', () => {
 
   describe('at the tool boundary', () => {
     const http = createFetchMock();
-    const CORRECTION =
-      'Sort on "classification.exact" instead; a field that fails both ways cannot be sorted, so sort on another field.';
+    const CORRECTION = 'Sort on "classification.exact" instead.';
     /** openFDA's 5xx for analyzed text past the first sort key. */
     const ANALYZED_TEXT = () =>
       Response.json(
@@ -295,6 +294,35 @@ describe('sort refusals (#113)', () => {
         setCanvas(undefined);
       }
     });
+
+    it('propagates declared retryable onto service-thrown rate_limited on both surfaces', async () => {
+      http.route({
+        match: () => true,
+        respond: () =>
+          Response.json(
+            { error: { message: 'Too many requests' } },
+            // Retry-After past the 50 s call deadline so `withRetry` fails fast on 1 attempt.
+            { status: 429, headers: { 'retry-after': '120' } },
+          ),
+      });
+
+      const result = await runToolContract(searchRecallsTool, {
+        category: 'drug',
+        limit: 1,
+      });
+
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as ErrorEnvelope;
+      expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(error.data).toMatchObject({
+        reason: 'rate_limited',
+        retryable: true,
+      });
+      const text = textOfResult(result);
+      expect(text).toContain('reason rate_limited');
+      expect(text).toContain('retryable');
+      expect(http.calls).toHaveLength(1);
+    });
   });
 });
 
@@ -332,7 +360,7 @@ describe('description size', () => {
    * one of these bytes before its first call, so raising it is a decision, made
    * here, not a side effect of a longer description.
    */
-  const SERVER_DESCRIPTION_CEILING_BYTES = 68_000;
+  const SERVER_DESCRIPTION_CEILING_BYTES = 69_000;
 
   const utf8Bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 

@@ -11,6 +11,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { countValuesTool } from '@/mcp-server/tools/definitions/count-values.tool.js';
 import { initOpenFdaService } from '@/services/openfda/openfda-service.js';
+import { codeLiteralsIn, renderCommonMark } from '../../../helpers/commonmark.js';
 import { textOfResult } from '../../../helpers/content.js';
 import { NO_MATCHES, NOTHING_TO_COUNT } from '../../../helpers/upstream-responses.js';
 
@@ -227,6 +228,107 @@ describe('openfda_count_values — upstream classification', () => {
       expect(error.message).toMatch(message);
       expect(textOfResult(result)).toMatch(message);
       expect(http.calls).toHaveLength(1);
+    });
+  });
+
+  // #119 — per-record primary identifier guidance on wrong-form errors and non-empty tallies.
+  describe('per-record primary identifier guidance (#119)', () => {
+    const ID_TALLY = (term: string) => () =>
+      Response.json({
+        meta: { last_updated: '2026-12-06' },
+        results: [{ term, count: 1 }],
+      });
+
+    it('attaches search-tool meta.total guidance on wrong-form safetyreportid 500', async () => {
+      http.route({ match: () => true, respond: ANALYZED_TEXT });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'safetyreportid',
+        search: 'patient.drug.medicinalproduct:"sumatriptan"',
+      });
+
+      expect(result.isError).toBe(true);
+      const error = (
+        result.structuredContent as {
+          error: {
+            code: number;
+            message: string;
+            data?: { reason?: string; recovery?: { hint?: string } };
+          };
+        }
+      ).error;
+      expect(error.data?.reason).toBe('not_aggregatable');
+      expect(error.message).toContain('Count "safetyreportid.exact" instead.');
+      expect(error.message).toContain('openfda_search_adverse_events');
+      expect(error.message).toContain('meta.total');
+      expect(error.data?.recovery?.hint).toContain('openfda_search_adverse_events');
+      expect(error.data?.recovery?.hint).toContain('meta.total');
+
+      const text = textOfResult(result);
+      expect(text).toContain('openfda_search_adverse_events');
+      expect(text).toContain('meta.total');
+      // Stated once on content[] — hint is embedded in message so Recovery: is not duplicated.
+      expect(text.split('openfda_search_adverse_events')).toHaveLength(2);
+    });
+
+    it.each<[Endpoint, string, string, string]>([
+      ['drug/label', 'set_id.exact', 'set_id', 'openfda_get_drug_label'],
+      ['other/nsde', 'package_ndc11.exact', 'package_ndc11', 'openfda_lookup_ndc'],
+    ])(
+      'renders _exists_:%s as an unescaped code span on unscoped wrong-form %s error',
+      async (endpoint, count, baseField, toolName) => {
+        http.route({ match: () => true, respond: NOTHING_TO_COUNT });
+
+        const result = await runToolContract(countValuesTool, { endpoint, count });
+
+        expect(result.isError).toBe(true);
+        const text = textOfResult(result);
+        expect(text).toContain(toolName);
+        expect(text).not.toContain('\\_exists\\_');
+        expect(codeLiteralsIn(renderCommonMark(text))).toContain(`_exists_:${baseField}`);
+      },
+    );
+
+    it('emits per-record ID notice on non-empty safetyreportid.exact tally on both surfaces', async () => {
+      http.route({ match: () => true, respond: ID_TALLY('10004506') });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'safetyreportid.exact',
+        search: 'patient.drug.medicinalproduct:"sumatriptan"',
+        limit: 3,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        results: { term: string; count: number }[];
+        notice?: string;
+      };
+      expect(structured.results).toEqual([{ term: '10004506', count: 1 }]);
+      expect(structured.notice).toContain('openfda_search_adverse_events');
+      expect(structured.notice).toContain('category: "drug"');
+      expect(structured.notice).toContain('limit: 1');
+      expect(structured.notice).toContain('meta.total');
+
+      const text = textOfResult(result);
+      expect(text).toContain('openfda_search_adverse_events');
+      expect(text).toContain('meta.total');
+    });
+
+    it('omits per-record ID notice on repeating ID field device/event report_number.exact', async () => {
+      http.route({ match: () => true, respond: ID_TALLY('MW5001234') });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'device/event',
+        count: 'report_number.exact',
+        limit: 3,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as { notice?: string };
+      expect(structured.notice).toBeUndefined();
+      expect(textOfResult(result)).not.toContain('meta.total');
     });
   });
 });

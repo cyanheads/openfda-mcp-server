@@ -53,6 +53,7 @@ const sentLimit = (index = 0) => new URL(http.calls[index]!.request.url).searchP
 
 interface CountStructured {
   cap?: number;
+  interval?: 'month' | 'quarter' | 'year';
   notice?: string;
   results: { term: string; count: number }[];
   shown?: number;
@@ -704,5 +705,171 @@ describe('openfda_count_values — limit above the cap', () => {
     const limit = z.toJSONSchema(countValuesTool.input).properties?.limit;
     expect(limit).toMatchObject({ type: 'integer', minimum: 1, default: 100 });
     expect(limit).not.toHaveProperty('maximum');
+  });
+});
+
+/*
+ * #122 — optional `interval` ("month" | "quarter" | "year") sums daily
+ * `{ time, count }` buckets chronologically and truncates by recency (newest
+ * `limit` periods ascending) without `truncationCeiling`.
+ */
+describe('openfda_count_values — interval rollups (#122)', () => {
+  /** Generate `n` distinct monthly `{ time, count }` buckets starting at 1950-01. */
+  const monthlyBuckets = (n: number) =>
+    Array.from({ length: n }, (_, i) => {
+      const year = 1950 + Math.floor(i / 12);
+      const month = String((i % 12) + 1).padStart(2, '0');
+      // Give older months larger counts to verify recency truncation keeps newest, not largest.
+      return { time: `${year}${month}15`, count: n - i };
+    });
+
+  beforeAll(() => {
+    initOpenFdaService();
+  });
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('keeps the newest limit periods ascending and omits truncationCeiling when truncated', async () => {
+    http.route({ match: () => true, respond: dateBuckets(monthlyBuckets(101)) });
+
+    const result = await runToolContract(countValuesTool, {
+      endpoint: 'device/event',
+      count: 'date_received',
+      search: 'device.brand_name:"dreamstation"',
+      interval: 'month',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.interval).toBe('month');
+    expect(structured.results).toHaveLength(100);
+    // Oldest month (1950-01, count 101) was dropped even though it had the highest count.
+    expect(structured.results[0]).toEqual({ term: '1950-02', count: 100 });
+    expect(structured.results.at(-1)).toEqual({ term: '1958-05', count: 1 });
+    expect(structured.termCount).toBe(100);
+    expect(structured.truncated).toBe(true);
+    expect(structured.shown).toBe(100);
+    expect(structured.cap).toBe(100);
+    expect(structured.truncationCeiling).toBeUndefined();
+    expect(structured.notice).toContain(
+      'Showing the most recent 100 months of the 101 months counted.',
+    );
+    expect(structured.notice).toMatch(/Raise limit \(max 1000\)/);
+
+    const text = textOfResult(result);
+    expect(text).toContain('| Interval: month |');
+    expect(text).toContain('Showing the most recent 100 months of the 101 months counted.');
+    expect(text).not.toContain('1950-01');
+  });
+
+  it('calls exactly 1000 rolled-up periods at limit 1000 complete without the 1000-term unknowable notice', async () => {
+    http.route({ match: () => true, respond: dateBuckets(monthlyBuckets(1000)) });
+
+    const result = await runToolContract(countValuesTool, {
+      endpoint: 'device/event',
+      count: 'date_received',
+      interval: 'month',
+      limit: 1000,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.results).toHaveLength(1000);
+    expect(structured.termCount).toBe(1000);
+    expect(structured.interval).toBe('month');
+    expect(structured.truncated).toBeUndefined();
+    expect(structured.truncationCeiling).toBeUndefined();
+    expect(structured.notice).toBeUndefined();
+    expect(textOfResult(result)).not.toMatch(/1000-term maximum|cannot show|truncat/i);
+  });
+
+  it('truncates >1000 periods at limit 1000 without suggesting Raise limit and joins clamp/unreadable/tie notes', async () => {
+    http.route({
+      match: () => true,
+      respond: dateBuckets([...monthlyBuckets(1005), { time: 'bad-date', count: 5 }]),
+    });
+
+    const result = await runToolContract(countValuesTool, {
+      endpoint: 'device/event',
+      count: 'date_received',
+      search: 'device.brand_name:"dreamstation" AND device.generic_name:"cpap"',
+      interval: 'month',
+      limit: 5000,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.results).toHaveLength(1000);
+    expect(structured.truncated).toBe(true);
+    expect(structured.cap).toBe(1000);
+    expect(structured.truncationCeiling).toBeUndefined();
+    expect(structured.notice).toContain(
+      'Showing the most recent 1000 months of the 1005 months counted.',
+    );
+    expect(structured.notice).not.toMatch(/Raise limit/i);
+    expect(structured.notice).toMatch(/1 count row\b/);
+    expect(structured.notice).toContain('limit=5000 is above the 1000-term cap');
+    expect(structured.notice).toContain('openFDA matches each clause against the whole record');
+    expect(textOfResult(result)).toContain(structured.notice ?? '');
+  });
+
+  it('rolls up slash-stored drug/shortages dates returned as YYYYMMDD buckets', async () => {
+    http.route({
+      match: () => true,
+      respond: dateBuckets([
+        { time: '20250105', count: 3 },
+        { time: '20250610', count: 7 },
+        { time: '20260301', count: 11 },
+      ]),
+    });
+
+    const result = await runToolContract(countValuesTool, {
+      endpoint: 'drug/shortages',
+      count: 'initial_posting_date',
+      interval: 'year',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.results).toEqual([
+      { term: '2025', count: 10 },
+      { term: '2026', count: 11 },
+    ]);
+    expect(structured.interval).toBe('year');
+  });
+
+  it('rejects empty 404 on cataloged non-date fields and returns empty tally on date fields', async () => {
+    http.route({ match: () => true, respond: NO_MATCHES });
+
+    const nonDate = await runToolContract(countValuesTool, {
+      endpoint: 'cosmetic/event',
+      count: 'event_date',
+      search: 'report_number:"zzz"',
+      interval: 'year',
+    });
+    expect(nonDate.isError).toBe(true);
+    expect(nonDate.structuredContent).toMatchObject({
+      error: { code: -32007, data: { reason: 'interval_requires_date_field' } },
+    });
+
+    const dateRes = await runToolContract(countValuesTool, {
+      endpoint: 'device/event',
+      count: 'date_received',
+      search: 'device.brand_name:"zzz"',
+      interval: 'year',
+    });
+    expect(dateRes.isError).toBeFalsy();
+    expect(dateRes.structuredContent).toMatchObject({
+      results: [],
+      interval: 'year',
+      termCount: 0,
+    });
   });
 });

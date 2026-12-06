@@ -7,6 +7,8 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { describeFieldsTool } from '@/mcp-server/tools/definitions/describe-fields.tool.js';
+import { getCatalogedEndpoints } from '@/mcp-server/tools/field-catalog.js';
+import { codeLiteralsIn, renderCommonMark } from '../../../helpers/commonmark.js';
 import { textOf } from '../../../helpers/content.js';
 
 describe('openfda_describe_fields', () => {
@@ -37,10 +39,10 @@ describe('openfda_describe_fields', () => {
     const text = textOf(describeFieldsTool.format!(result));
 
     expect(text).toMatch(
-      /^\| `patient\.patientonsetageunit` \| string \| not countable \| [^|]*802 = month[^|]*\|$/m,
+      /^\| `patient\.patientonsetageunit` \| string \| not countable \| not sortable \| [^|]*802 = month[^|]*\|$/m,
     );
     expect(text).toMatch(
-      /^\| `patient\.drug\.actiondrug` \| string \| `patient\.drug\.actiondrug` \| [^|]*1 = drug withdrawn[^|]*\|$/m,
+      /^\| `patient\.drug\.actiondrug` \| string \| `patient\.drug\.actiondrug` \| not sortable \| [^|]*1 = drug withdrawn[^|]*\|$/m,
     );
   });
 
@@ -150,7 +152,7 @@ describe('openfda_describe_fields', () => {
 
     const text = textOf(describeFieldsTool.format!(result));
     expect(text).toMatch(
-      /\| `update_date` \| date \| `update_date` \| [^|]*\[2026-01-01 TO 2026-12-31\][^|]*\|$/m,
+      /\| `update_date` \| date \| `update_date` \| `update_date` \| [^|]*\[2026-01-01 TO 2026-12-31\][^|]*\|$/m,
     );
   });
 
@@ -213,17 +215,18 @@ describe('openfda_describe_fields', () => {
 
       const text = textOf(describeFieldsTool.format!(result));
       expect(text).toMatch(
-        /^\| `submission_type_id` \| string \| not countable \| [^|]*"4" = 510\(k\) exempt[^|]*\|$/m,
+        /^\| `submission_type_id` \| string \| not countable \| not sortable \| [^|]*"4" = 510\(k\) exempt[^|]*\|$/m,
       );
       expect(text).toMatch(
-        /^\| `device_class` \| string \| not countable \| [^|]*"f" \(HDE[^|]*\|$/m,
+        /^\| `device_class` \| string \| not countable \| not sortable \| [^|]*"f" \(HDE[^|]*\|$/m,
       );
       expect(text).toContain(
-        '| `summary_malfunction_reporting` | string | `summary_malfunction_reporting` |',
+        '| `summary_malfunction_reporting` | string | `summary_malfunction_reporting` | `summary_malfunction_reporting` |',
       );
     });
 
     // #107 — the original-packager flag, the filter that isolates the NDA holder's label.
+    // #117 — counts both ways, sorts only as .exact.
     it('lists drug/label openfda.is_original_packager as a boolean on both surfaces', async () => {
       const result = await describeFieldsTool.handler(
         describeFieldsTool.input.parse({ endpoint: 'drug/label' }),
@@ -232,38 +235,43 @@ describe('openfda_describe_fields', () => {
       const field = result.groups
         .flatMap((g) => g.fields)
         .find((f) => f.path === 'openfda.is_original_packager');
-      expect(field).toMatchObject({ type: 'boolean', countAs: 'openfda.is_original_packager' });
+      expect(field).toMatchObject({
+        type: 'boolean',
+        countAs: 'openfda.is_original_packager',
+        sortAs: 'openfda.is_original_packager.exact',
+      });
       expect(textOf(describeFieldsTool.format!(result))).toContain(
-        '| `openfda.is_original_packager` | boolean | `openfda.is_original_packager` |',
+        '| `openfda.is_original_packager` | boolean | `openfda.is_original_packager` | `openfda.is_original_packager.exact` |',
       );
     });
 
-    it('renders the count expression in the content[] table', async () => {
+    it('renders the count and sort expressions in the content[] table', async () => {
       const result = await describeFieldsTool.handler(
         describeFieldsTool.input.parse({ endpoint: 'device/classification' }),
         ctx,
       );
       const text = textOf(describeFieldsTool.format!(result));
 
-      expect(text).toContain('| Field path | Type | Count as | Description |');
-      expect(text).toMatch(/\| `device_class` \| string \| not countable \|/);
+      expect(text).toContain('| Field path | Type | Count as | Sort as | Description |');
+      expect(text).toMatch(/\| `device_class` \| string \| not countable \| not sortable \|/);
       expect(text).toContain(
-        '| `medical_specialty_description` | string | `medical_specialty_description.exact` |',
+        '| `medical_specialty_description` | string | `medical_specialty_description.exact` | `medical_specialty_description.exact` |',
       );
     });
 
-    it('queryTips points at the per-field count expression', async () => {
+    it('queryTips points at the per-field count and sort expressions', async () => {
       const { queryTips } = await describeFieldsTool.handler(
         describeFieldsTool.input.parse({ endpoint: 'drug/enforcement' }),
         ctx,
       );
 
       expect(queryTips).toMatch(/countAs/);
+      expect(queryTips).toMatch(/sortAs/);
     });
 
     // #89 — the Drugs@FDA product name, which openfda.brand_name misses on every
     // application openFDA never harmonized.
-    it('lists drug/drugsfda products.brand_name with count form .exact on both surfaces', async () => {
+    it('lists drug/drugsfda products.brand_name with count and sort form .exact on both surfaces', async () => {
       const result = await describeFieldsTool.handler(
         describeFieldsTool.input.parse({ endpoint: 'drug/drugsfda' }),
         ctx,
@@ -271,8 +279,106 @@ describe('openfda_describe_fields', () => {
 
       expect(countAsByPath(result).get('products.brand_name')).toBe('products.brand_name.exact');
       expect(textOf(describeFieldsTool.format!(result))).toContain(
-        '| `products.brand_name` | string | `products.brand_name.exact` |',
+        '| `products.brand_name` | string | `products.brand_name.exact` | `products.brand_name.exact` |',
       );
+    });
+  });
+
+  // #117 + #129 — sortAs alongside countAs and newly cataloged join/filter fields.
+  describe('sortAs (#117) and newly cataloged fields (#129)', () => {
+    it('surfaces sortAs: null / not sortable for fields that count bare but cannot sort', async () => {
+      const result = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint: 'drug/event' }),
+        ctx,
+      );
+      const fields = new Map(
+        result.groups.flatMap((g) => g.fields.map((f) => [f.path, f] as const)),
+      );
+      expect(fields.get('patient.patientweight')).toMatchObject({
+        type: 'float',
+        countAs: 'patient.patientweight',
+        sortAs: null,
+      });
+      expect(fields.get('patient.patientonsetage')).toMatchObject({
+        type: 'float',
+        countAs: 'patient.patientonsetage',
+        sortAs: null,
+      });
+      expect(fields.get('seriousnessdeath')).toMatchObject({
+        type: 'string',
+        countAs: 'seriousnessdeath',
+        sortAs: 'seriousnessdeath',
+      });
+      expect(fields.get('seriousnesscongenitalanomali')).toMatchObject({
+        type: 'string',
+        countAs: 'seriousnesscongenitalanomali',
+        sortAs: 'seriousnesscongenitalanomali',
+      });
+      expect(fields.get('occurcountry')).toMatchObject({
+        type: 'string',
+        countAs: 'occurcountry.exact',
+        sortAs: 'occurcountry.exact',
+      });
+
+      const text = textOf(describeFieldsTool.format!(result));
+      expect(text).toContain(
+        '| `patient.patientweight` | float | `patient.patientweight` | not sortable |',
+      );
+      expect(text).toContain(
+        '| `patient.patientonsetage` | float | `patient.patientonsetage` | not sortable |',
+      );
+      expect(text).toContain(
+        '| `seriousnessdeath` | string | `seriousnessdeath` | `seriousnessdeath` |',
+      );
+      expect(text).toContain(
+        '| `seriousnesscongenitalanomali` | string | `seriousnesscongenitalanomali` | `seriousnesscongenitalanomali` |',
+      );
+    });
+
+    it('surfaces device/recall, enforcement, drug/shortages, and drug/drugsfda #129 fields on both surfaces', async () => {
+      const recall = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint: 'device/recall' }),
+        ctx,
+      );
+      const recallText = textOf(describeFieldsTool.format!(recall));
+      expect(recallText).toContain('| `k_numbers` | string | `k_numbers` | `k_numbers` |');
+      expect(recallText).toContain(
+        '| `distribution_pattern` | string | not countable | not sortable |',
+      );
+
+      const enforcement = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint: 'drug/enforcement' }),
+        ctx,
+      );
+      const eventId = enforcement.groups
+        .flatMap((g) => g.fields)
+        .find((f) => f.path === 'event_id');
+      expect(eventId).toMatchObject({ type: 'string', countAs: 'event_id', sortAs: null });
+      expect(textOf(describeFieldsTool.format!(enforcement))).toContain(
+        '| `event_id` | string | `event_id` | not sortable |',
+      );
+
+      const shortages = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint: 'drug/shortages' }),
+        ctx,
+      );
+      const shortagesText = textOf(describeFieldsTool.format!(shortages));
+      expect(shortagesText).toContain(
+        '| `shortage_reason` | string | `shortage_reason.exact` | `shortage_reason.exact` |',
+      );
+      expect(shortagesText).toContain(
+        '| `resolved_note` | string | `resolved_note` | `resolved_note` |',
+      );
+
+      const drugsfda = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint: 'drug/drugsfda' }),
+        ctx,
+      );
+      const drugsfdaText = textOf(describeFieldsTool.format!(drugsfda));
+      expect(drugsfdaText).toContain(
+        '| `products.active_ingredients.name` | string | `products.active_ingredients.name.exact` | `products.active_ingredients.name.exact` |',
+      );
+      expect(drugsfdaText).toContain('TA = tentative approval');
     });
   });
 
@@ -281,12 +387,26 @@ describe('openfda_describe_fields', () => {
    * field's count form reaches both surfaces — `countAs` in structuredContent,
    * the Count-as cell in the content[] table.
    */
-  describe.each<[string, string, string, string | null, string]>([
-    ['drug/orangebook', 'Patents', 'patents.patent_number', 'patents.patent_number', 'string'],
-    ['transparency/crl', 'Text', 'text', null, 'string'],
-    ['other/nsde', 'Package', 'package_ndc11', 'package_ndc11', 'string'],
-    ['cosmetic/event', 'Products and reactions', 'reactions', 'reactions.exact', 'string'],
-  ])('%s', (endpoint, groupLabel, path, countAs, type) => {
+  describe.each<[string, string, string, string | null, string | null, string]>([
+    [
+      'drug/orangebook',
+      'Patents',
+      'patents.patent_number',
+      'patents.patent_number',
+      'patents.patent_number',
+      'string',
+    ],
+    ['transparency/crl', 'Text', 'text', null, null, 'string'],
+    ['other/nsde', 'Package', 'package_ndc11', 'package_ndc11', 'package_ndc11', 'string'],
+    [
+      'cosmetic/event',
+      'Products and reactions',
+      'reactions',
+      'reactions.exact',
+      'reactions.exact',
+      'string',
+    ],
+  ])('%s', (endpoint, groupLabel, path, countAs, sortAs, type) => {
     it(`lists ${path} under ${groupLabel} on both surfaces`, async () => {
       const result = await describeFieldsTool.handler(
         describeFieldsTool.input.parse({ endpoint }),
@@ -294,13 +414,14 @@ describe('openfda_describe_fields', () => {
       );
       expect(result.endpoint).toBe(endpoint);
       const group = result.groups.find((g) => g.label === groupLabel);
-      expect(group?.fields.find((f) => f.path === path)).toMatchObject({ type, countAs });
+      expect(group?.fields.find((f) => f.path === path)).toMatchObject({ type, countAs, sortAs });
 
       const text = textOf(describeFieldsTool.format!(result));
       expect(text).toContain(`## Searchable fields — \`${endpoint}\``);
       expect(text).toContain(`### ${groupLabel}`);
-      const cell = countAs === null ? 'not countable' : `\`${countAs}\``;
-      expect(text).toContain(`| \`${path}\` | ${type} | ${cell} |`);
+      const countCell = countAs === null ? 'not countable' : `\`${countAs}\``;
+      const sortCell = sortAs === null ? 'not sortable' : `\`${sortAs}\``;
+      expect(text).toContain(`| \`${path}\` | ${type} | ${countCell} | ${sortCell} |`);
       for (const field of result.groups.flatMap((g) => g.fields)) {
         expect(text).toContain(`| \`${field.path}\` | ${field.type} |`);
       }
@@ -335,4 +456,19 @@ describe('openfda_describe_fields', () => {
       expect(allPaths).toContain(expectedPath);
     },
   );
+
+  it('renders every cataloged endpoint with zero unintended <em> emphasis and preserves _exists_ as code', async () => {
+    for (const endpoint of getCatalogedEndpoints()) {
+      const result = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint }),
+        ctx,
+      );
+      const html = renderCommonMark(textOf(describeFieldsTool.format!(result)));
+      expect(html, `unexpected <em> in ${endpoint} table`).not.toContain('<em>');
+      if (endpoint === 'drug/event') {
+        const existsLiterals = codeLiteralsIn(html).filter((lit) => lit === '_exists_');
+        expect(existsLiterals).toHaveLength(6);
+      }
+    }
+  });
 });

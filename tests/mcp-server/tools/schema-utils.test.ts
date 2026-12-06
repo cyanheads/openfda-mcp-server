@@ -30,6 +30,7 @@ import {
   resolvePageSize,
   SKIP_DESCRIPTION,
   searchNoticeField,
+  skipInput,
   sortDescription,
 } from '@/mcp-server/tools/schema-utils.js';
 import { LEFT_OUT_NOTICE_TOPIC } from '@/services/openfda/record-projection.js';
@@ -303,6 +304,34 @@ describe('the skip ceiling wording', () => {
       'To read past skip 25000, re-run the call from skip 0 and follow next_cursor, or narrow the search.',
     );
   });
+});
+
+describe('skipInput (#127)', () => {
+  it('advertises type integer, minimum 0, default 0, SKIP_DESCRIPTION, and no maximum', () => {
+    const schema = z.toJSONSchema(skipInput);
+    expect(schema).toEqual({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      default: 0,
+      type: 'integer',
+      minimum: 0,
+      description: SKIP_DESCRIPTION,
+    });
+    expect('maximum' in schema).toBe(false);
+  });
+
+  it('defaults omitted skip to 0 and accepts non-negative integers including past the ceiling', () => {
+    expect(skipInput.parse(undefined)).toBe(0);
+    for (const value of [0, 1, 25_000, 25_001]) {
+      expect(skipInput.parse(value)).toBe(value);
+    }
+  });
+
+  it.each([0.5, 1.5, -1, -0.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'rejects invalid skip=%s',
+    (value) => {
+      expect(skipInput.safeParse(value).success).toBe(false);
+    },
+  );
 });
 
 describe('the advertised limit schema', () => {

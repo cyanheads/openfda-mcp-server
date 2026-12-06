@@ -9,12 +9,18 @@ import { describe, expect, it } from 'vitest';
 import {
   type Countable,
   countVerdict,
+  ENDPOINT_SEARCH_ROUTES,
   type FieldEntry,
   formatFieldHint,
   getCatalogedEndpoints,
   getFieldGroups,
+  isCatalogedNonDateField,
   OBJECT_ARRAY_PATHS,
+  perRecordIdGuidance,
   SINGLE_ENTRY_ARRAYS,
+  type Sortable,
+  sortExpression,
+  sortVerdict,
 } from '@/mcp-server/tools/field-catalog.js';
 
 const allEntries = () =>
@@ -37,6 +43,18 @@ describe('field catalog', () => {
 
     const missing = entries.filter(
       ({ field }) => !['bare', 'exact', 'both', 'none'].includes(field.countable),
+    );
+    expect(missing.map(({ endpoint, field }) => `${endpoint} ${field.path}`)).toEqual([]);
+  });
+
+  // #117 — single-key sortability diverges from countability on 15+ fields, so
+  // every catalog entry carries its own live-verified sort form.
+  it('annotates every entry with a verified sort form (#117)', () => {
+    const entries = allEntries();
+    expect(entries.length).toBeGreaterThan(300);
+
+    const missing = entries.filter(
+      ({ field }) => !['bare', 'exact', 'both', 'none'].includes(field.sortable),
     );
     expect(missing.map(({ endpoint, field }) => `${endpoint} ${field.path}`)).toEqual([]);
   });
@@ -576,10 +594,6 @@ describe('field catalog', () => {
         'live leaf code; the catalog lists no submission property field',
       ],
       [
-        'drug/drugsfda products.active_ingredients',
-        'live leaves name, strength; the catalog lists products.brand_name only',
-      ],
-      [
         'device/event mdr_text',
         'live leaves text, text_type_code, mdr_text_key, patient_sequence_number; uncataloged',
       ],
@@ -761,6 +775,331 @@ describe('field catalog', () => {
       expect(countVerdict('drug/enforcement', 'classification.exact.exact')).toEqual({
         kind: 'uncataloged',
       });
+    });
+  });
+
+  // #117 — sortExpression and sortVerdict mirror countExpression and countVerdict,
+  // using each field's live-verified single-key sortability.
+  describe('sortExpression and sortVerdict (#117)', () => {
+    it('formats sortExpression for bare, both, exact, and none', () => {
+      const sample = (path: string, sortable: Sortable): FieldEntry => ({
+        path,
+        type: 'string',
+        countable: 'bare',
+        sortable,
+        note: 'sample',
+      });
+      expect(sortExpression(sample('receivedate', 'bare'))).toBe('receivedate');
+      expect(sortExpression(sample('product_codes.code', 'both'))).toBe('product_codes.code');
+      expect(sortExpression(sample('brand_name', 'exact'))).toBe('brand_name.exact');
+      expect(sortExpression(sample('patient.patientweight', 'none'))).toBeNull();
+    });
+
+    it('records the 15 fields whose single-key sortability diverges from countability', () => {
+      const divergent: Array<[string, string, Countable, Sortable]> = [
+        ['drug/event', 'patient.patientweight', 'bare', 'none'],
+        ['drug/event', 'patient.drug.actiondrug', 'bare', 'none'],
+        ['drug/event', 'patient.drug.drugadditional', 'bare', 'none'],
+        ['drug/label', 'openfda.is_original_packager', 'both', 'exact'],
+        ['drug/orangebook', 'approved_prior_to_1982', 'bare', 'none'],
+        ['drug/orangebook', 'products.reference_listed_drug', 'bare', 'none'],
+        ['drug/orangebook', 'products.reference_standard', 'bare', 'none'],
+        ['drug/orangebook', 'patents.drug_substance_flag', 'bare', 'none'],
+        ['drug/orangebook', 'patents.drug_product_flag', 'bare', 'none'],
+        ['device/udi', 'is_rx', 'bare', 'none'],
+        ['device/udi', 'is_otc', 'bare', 'none'],
+        ['device/udi', 'is_single_use', 'bare', 'none'],
+        ['device/udi', 'sterilization.is_sterile', 'bare', 'none'],
+        ['animalandveterinary/event', 'serious_ae', 'bare', 'none'],
+        ['other/substance', 'structure.molecular_weight', 'bare', 'none'],
+      ];
+      for (const [endpoint, path, countable, sortable] of divergent) {
+        expect(entryAt(endpoint, path), `${endpoint} ${path}`).toMatchObject({
+          countable,
+          sortable,
+        });
+      }
+    });
+
+    it('accepts the recorded sort expression', () => {
+      expect(sortVerdict('drug/enforcement', 'classification.exact')).toEqual({ kind: 'sortable' });
+      expect(sortVerdict('drug/event', 'receivedate')).toEqual({ kind: 'sortable' });
+      expect(sortVerdict('device/udi', 'product_codes.code')).toEqual({ kind: 'sortable' });
+      expect(sortVerdict('device/udi', 'product_codes.code.exact')).toEqual({ kind: 'sortable' });
+    });
+
+    it('names the recorded sort expression for the wrong form', () => {
+      expect(sortVerdict('drug/ndc', 'brand_name')).toEqual({
+        kind: 'wrong_form',
+        use: 'brand_name.exact',
+      });
+      expect(sortVerdict('drug/label', 'openfda.is_original_packager')).toEqual({
+        kind: 'wrong_form',
+        use: 'openfda.is_original_packager.exact',
+      });
+      expect(sortVerdict('drug/event', 'receivedate.exact')).toEqual({
+        kind: 'wrong_form',
+        use: 'receivedate',
+      });
+    });
+
+    it('reports a field with no sortable form and lists sortable alternatives', () => {
+      for (const expression of ['patient.patientweight', 'patient.patientweight.exact']) {
+        const verdict = sortVerdict('drug/event', expression);
+        expect(verdict.kind, expression).toBe('none');
+        if (verdict.kind !== 'none') return;
+        expect(verdict.alternatives).toContain('receivedate');
+        expect(verdict.alternatives).toContain('safetyreportid.exact');
+        expect(verdict.alternatives).not.toContain('patient.patientweight');
+        expect(verdict.alternatives).not.toContain('patient.patientweight.exact');
+        expect(verdict.alternatives).not.toContain('patient.patientonsetage');
+      }
+    });
+
+    it('treats an expression outside the catalog as uncataloged', () => {
+      expect(sortVerdict('drug/enforcement', 'openfda.generic_name.exact')).toEqual({
+        kind: 'uncataloged',
+      });
+      expect(sortVerdict('drug/enforcement', 'classification.exact.exact')).toEqual({
+        kind: 'uncataloged',
+      });
+    });
+  });
+
+  // #129 + 4-flag fold-in — cross-endpoint join keys, workflow filters, and the
+  // six E2B seriousness flags, each probed live on 2026-12-06.
+  describe('cross-endpoint join keys and workflow filters (#129)', () => {
+    it.each<[string, string, FieldEntry['type'], Countable, Sortable]>([
+      ['device/recall', 'k_numbers', 'string', 'bare', 'bare'],
+      ['device/recall', 'pma_numbers', 'string', 'bare', 'bare'],
+      ['device/recall', 'product_code', 'string', 'bare', 'bare'],
+      ['device/recall', 'event_date_posted', 'date', 'bare', 'bare'],
+      ['device/recall', 'event_date_terminated', 'date', 'bare', 'bare'],
+      ['device/recall', 'distribution_pattern', 'string', 'none', 'none'],
+      ['drug/enforcement', 'event_id', 'string', 'bare', 'none'],
+      ['drug/enforcement', 'center_classification_date', 'date', 'bare', 'bare'],
+      ['drug/enforcement', 'termination_date', 'date', 'bare', 'bare'],
+      ['food/enforcement', 'event_id', 'string', 'bare', 'none'],
+      ['food/enforcement', 'center_classification_date', 'date', 'bare', 'bare'],
+      ['food/enforcement', 'termination_date', 'date', 'bare', 'bare'],
+      ['device/enforcement', 'event_id', 'string', 'bare', 'none'],
+      ['device/enforcement', 'center_classification_date', 'date', 'bare', 'bare'],
+      ['device/enforcement', 'termination_date', 'date', 'bare', 'bare'],
+      ['drug/shortages', 'shortage_reason', 'string', 'exact', 'exact'],
+      ['drug/shortages', 'resolved_note', 'string', 'bare', 'bare'],
+      ['drug/drugsfda', 'products.active_ingredients.name', 'string', 'exact', 'exact'],
+      ['drug/drugsfda', 'products.marketing_status', 'string', 'bare', 'bare'],
+      ['drug/drugsfda', 'products.te_code', 'string', 'bare', 'bare'],
+      ['drug/drugsfda', 'products.reference_drug', 'string', 'bare', 'bare'],
+      ['drug/event', 'seriousnessdeath', 'string', 'bare', 'bare'],
+      ['drug/event', 'seriousnesshospitalization', 'string', 'bare', 'bare'],
+      ['drug/event', 'seriousnesslifethreatening', 'string', 'bare', 'bare'],
+      ['drug/event', 'seriousnessdisabling', 'string', 'bare', 'bare'],
+      ['drug/event', 'seriousnesscongenitalanomali', 'string', 'bare', 'bare'],
+      ['drug/event', 'seriousnessother', 'string', 'bare', 'bare'],
+      ['drug/event', 'patient.patientonsetage', 'float', 'bare', 'none'],
+      [
+        'drug/event',
+        'patient.drug.activesubstance.activesubstancename',
+        'string',
+        'exact',
+        'exact',
+      ],
+      ['drug/event', 'occurcountry', 'string', 'exact', 'exact'],
+    ])(
+      '%s catalogs %s as %s (count: %s, sort: %s)',
+      (endpoint, path, type, countable, sortable) => {
+        expect(entryAt(endpoint, path)).toMatchObject({ type, countable, sortable });
+      },
+    );
+
+    it('documents TA = tentative approval beside AP = approved on drug/drugsfda', () => {
+      const note = entryAt('drug/drugsfda', 'submissions.submission_status')?.note ?? '';
+      expect(note).toContain('AP = approved');
+      expect(note).toContain('TA = tentative approval');
+    });
+
+    it('verifies countVerdict on drug/event patient.patientonsetage', () => {
+      expect(countVerdict('drug/event', 'patient.patientonsetage')).toEqual({ kind: 'countable' });
+      expect(countVerdict('drug/event', 'patient.patientonsetage.exact')).toEqual({
+        kind: 'wrong_form',
+        use: 'patient.patientonsetage',
+      });
+      expect(sortVerdict('drug/event', 'patient.patientonsetage').kind).toBe('none');
+    });
+
+    it('notes 1 = yes, 2 = no (not _exists_) on every drug/event seriousness flag', () => {
+      for (const path of [
+        'seriousnessdeath',
+        'seriousnesshospitalization',
+        'seriousnesslifethreatening',
+        'seriousnessdisabling',
+        'seriousnesscongenitalanomali',
+        'seriousnessother',
+      ]) {
+        const note = entryAt('drug/event', path)?.note ?? '';
+        expect(note, path).toContain('1 = yes, 2 = no');
+        expect(note, path).toContain('_exists_');
+      }
+    });
+
+    it('preserves the six-field formatFieldHint order for drug/event, device/recall, and drug/drugsfda', () => {
+      expect(formatFieldHint('drug/event')).toContain(
+        'drug/event: safetyreportid, receivedate, serious, primarysource.reportercountry, patient.patientsex, patient.patientagegroup.',
+      );
+      expect(formatFieldHint('device/recall')).toContain(
+        'device/recall: product_res_number, res_event_number, recall_status, openfda.device_class, recalling_firm, product_description.',
+      );
+      expect(formatFieldHint('drug/drugsfda')).toContain(
+        'drug/drugsfda: application_number, sponsor_name, products.brand_name, submissions.submission_type, submissions.submission_status, submissions.submission_status_date.',
+      );
+    });
+  });
+
+  // #119 — primary per-record identifiers and the shared endpoint → search-tool route map.
+  describe('primary per-record identifiers and ENDPOINT_SEARCH_ROUTES (#119)', () => {
+    const PRIMARY_IDS: ReadonlyArray<readonly [string, string, Countable, string | undefined]> = [
+      ['drug/event', 'safetyreportid', 'exact', 'openfda_search_adverse_events'],
+      ['drug/label', 'set_id', 'bare', 'openfda_get_drug_label'],
+      ['drug/enforcement', 'recall_number', 'exact', 'openfda_search_recalls'],
+      ['drug/drugsfda', 'application_number', 'bare', 'openfda_search_drug_approvals'],
+      ['food/enforcement', 'recall_number', 'exact', 'openfda_search_recalls'],
+      ['cosmetic/event', 'report_number', 'bare', 'openfda_search_adverse_events'],
+      ['device/event', 'mdr_report_key', 'exact', 'openfda_search_adverse_events'],
+      ['device/510k', 'k_number', 'exact', 'openfda_search_device_clearances'],
+      ['device/recall', 'product_res_number', 'exact', 'openfda_search_recalls'],
+      ['device/enforcement', 'recall_number', 'exact', 'openfda_search_recalls'],
+      ['animalandveterinary/event', 'unique_aer_id_number', 'bare', 'openfda_search_animal_events'],
+      ['tobacco/problem', 'report_id', 'bare', 'openfda_search_tobacco_reports'],
+      ['other/nsde', 'package_ndc11', 'bare', 'openfda_lookup_ndc'],
+      ['other/substance', 'unii', 'bare', undefined],
+    ];
+
+    const REPEATING_IDS: ReadonlyArray<readonly [string, string]> = [
+      ['device/event', 'report_number'],
+      ['drug/ndc', 'product_ndc'],
+      ['drug/orangebook', 'products.application_number'],
+      ['drug/shortages', 'package_ndc'],
+      ['device/pma', 'pma_number'],
+      ['device/recall', 'res_event_number'],
+      ['device/registrationlisting', 'registration.registration_number'],
+      ['device/udi', 'identifiers.id'],
+      ['device/covid19serology', 'sample_id'],
+      ['transparency/crl', 'application_number'],
+      ['transparency/crl', 'file_name'],
+      ['cosmetic/event', 'legacy_report_id'],
+    ];
+
+    it('marks exactly the 14 live-verified primary per-record identifiers', () => {
+      const marked = allEntries()
+        .filter(({ field }) => field.uniquePerRecord)
+        .map(({ endpoint, field }) => `${endpoint} ${field.path}`)
+        .sort();
+      const expected = PRIMARY_IDS.map(([ep, path]) => `${ep} ${path}`).sort();
+      expect(marked).toEqual(expected);
+    });
+
+    it('keys ENDPOINT_SEARCH_ROUTES only to cataloged endpoints, covers OBJECT_ARRAY_PATHS, and flags searchRequired', () => {
+      const cataloged = getCatalogedEndpoints();
+      for (const endpoint of Object.keys(ENDPOINT_SEARCH_ROUTES)) {
+        expect(cataloged).toContain(endpoint);
+      }
+      for (const endpoint of Object.keys(OBJECT_ARRAY_PATHS)) {
+        expect(ENDPOINT_SEARCH_ROUTES[endpoint], endpoint).toBeDefined();
+      }
+      expect(ENDPOINT_SEARCH_ROUTES['other/substance']).toBeUndefined();
+      expect(ENDPOINT_SEARCH_ROUTES['device/registrationlisting']).toBeUndefined();
+      expect(ENDPOINT_SEARCH_ROUTES['device/udi']).toBeUndefined();
+      expect(ENDPOINT_SEARCH_ROUTES['device/covid19serology']).toBeUndefined();
+
+      const searchRequired = Object.entries(ENDPOINT_SEARCH_ROUTES)
+        .filter(([, route]) => route.searchRequired)
+        .map(([endpoint]) => endpoint)
+        .sort();
+      expect(searchRequired).toEqual(['drug/label', 'drug/ndc', 'other/nsde']);
+    });
+
+    it.each(PRIMARY_IDS)(
+      'carries uniquePerRecord on countVerdict and builds guidance for %s %s',
+      (endpoint, path, countable, tool) => {
+        const goodExpr = countable === 'exact' ? `${path}.exact` : path;
+        const badExpr = countable === 'exact' ? path : `${path}.exact`;
+        expect(countVerdict(endpoint, goodExpr)).toEqual({
+          kind: 'countable',
+          uniquePerRecord: true,
+        });
+        expect(countVerdict(endpoint, badExpr)).toEqual({
+          kind: 'wrong_form',
+          use: goodExpr,
+          uniquePerRecord: true,
+        });
+
+        for (const expr of [goodExpr, badExpr]) {
+          const unscoped = perRecordIdGuidance(endpoint, expr);
+          const scoped = perRecordIdGuidance(endpoint, expr, { search: 'x:"y"', markdown: true });
+          expect(unscoped).toContain(`identifies individual ${endpoint} records`);
+          expect(scoped).toContain(`identifies individual ${endpoint} records`);
+          if (tool) {
+            expect(unscoped).toContain(tool);
+            expect(unscoped).toContain('limit: 1');
+            expect(unscoped).toContain('meta.total');
+            expect(scoped).toContain(tool);
+            expect(scoped).toContain('with the same search');
+            expect(scoped).not.toContain('_exists_');
+          } else {
+            expect(unscoped).not.toMatch(/openfda_(search|get|lookup)/);
+            expect(scoped).not.toMatch(/openfda_(search|get|lookup)/);
+          }
+        }
+      },
+    );
+
+    it.each([
+      ['drug/label', 'set_id', 'openfda_get_drug_label'],
+      ['other/nsde', 'package_ndc11', 'openfda_lookup_ndc'],
+    ] as const)(
+      'suggests _exists_:%s on %s when search is omitted (backticked in markdown)',
+      (endpoint, path, tool) => {
+        const plain = perRecordIdGuidance(endpoint, path);
+        const md = perRecordIdGuidance(endpoint, path, { markdown: true });
+        expect(plain).toContain(tool);
+        expect(plain).toContain(`search: "_exists_:${path}"`);
+        expect(md).toContain(tool);
+        expect(md).toContain(`search: \`_exists_:${path}\``);
+      },
+    );
+
+    it.each(REPEATING_IDS)('emits no per-record ID guidance for repeating ID %s %s', (ep, path) => {
+      expect(entryAt(ep, path)?.uniquePerRecord).toBeUndefined();
+      expect(perRecordIdGuidance(ep, path)).toBeUndefined();
+      expect(perRecordIdGuidance(ep, `${path}.exact`)).toBeUndefined();
+    });
+  });
+
+  // #122 — empty-response date-field check for interval rollups.
+  describe('isCatalogedNonDateField (#122)', () => {
+    it.each([
+      ['drug/event', 'serious'],
+      ['drug/event', 'patient.reaction.reactionmeddrapt.exact'],
+      ['cosmetic/event', 'event_date'],
+      ['device/event', 'event_type.exact'],
+    ])('returns true for cataloged non-date field %s %s', (endpoint, expression) => {
+      expect(isCatalogedNonDateField(endpoint, expression)).toBe(true);
+    });
+
+    it('returns false for every cataloged date field', () => {
+      const dateEntries = allEntries().filter(({ field }) => field.type === 'date');
+      expect(dateEntries.length).toBeGreaterThanOrEqual(18);
+      for (const { endpoint, field } of dateEntries) {
+        expect(isCatalogedNonDateField(endpoint, field.path), `${endpoint} ${field.path}`).toBe(
+          false,
+        );
+      }
+    });
+
+    it('returns false for uncataloged fields and uncataloged endpoints', () => {
+      expect(isCatalogedNonDateField('drug/event', 'custom_date_field')).toBe(false);
+      expect(isCatalogedNonDateField('unknown/endpoint', 'serious')).toBe(false);
     });
   });
 });
