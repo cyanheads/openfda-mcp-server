@@ -277,4 +277,19 @@ describe('openfda_dataframe_drop deployment gate', () => {
     expect((tool as unknown as { __mcpDisabled?: unknown }).__mcpDisabled).toBeUndefined();
     expect(all.map((d) => d.name)).toContain('openfda_dataframe_drop');
   });
+
+  it('falls back to disabled at import time when an env var is invalid, leaving setup() to report it', async () => {
+    vi.resetModules();
+    vi.stubEnv('OPENFDA_DATAFRAME_DROP_ENABLED', 'maybe');
+    vi.stubEnv('OPENFDA_CLAMP_LIMITS', 'not-a-bool');
+    const mod = await import('@/mcp-server/tools/definitions/dataframe-drop.tool.js');
+    expect((mod.dataframeDropTool as unknown as { __mcpDisabled?: unknown }).__mcpDisabled).toEqual(
+      {
+        reason: 'Dropping staged DataCanvas tables is turned off in this deployment.',
+        hint: 'OPENFDA_DATAFRAME_DROP_ENABLED=true',
+      },
+    );
+    const { getServerConfig } = await import('@/config/server-config.js');
+    expect(() => getServerConfig()).toThrow(/OPENFDA_CLAMP_LIMITS|OPENFDA_DATAFRAME_DROP_ENABLED/);
+  });
 });

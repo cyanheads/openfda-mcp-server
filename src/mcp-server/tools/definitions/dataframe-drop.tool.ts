@@ -8,7 +8,7 @@
 import { disabledTool, tool, z } from '@cyanheads/mcp-ts-core';
 import { CANVAS_IDENTIFIER_REGEX, CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { getServerConfig } from '@/config/server-config.js';
+import { dataframeDropEnabled } from '@/config/server-config.js';
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 
@@ -130,7 +130,7 @@ const dataframeDropDefinition = tool('openfda_dataframe_drop', {
  * is wrapped in `disabledTool()`: listed on the landing page with the enable
  * hint, skipped at MCP registration so clients cannot call it.
  */
-export const dataframeDropTool = getServerConfig().dataframeDropEnabled
+export const dataframeDropTool = dataframeDropEnabled()
   ? dataframeDropDefinition
   : disabledTool(dataframeDropDefinition, {
       reason: 'Dropping staged DataCanvas tables is turned off in this deployment.',

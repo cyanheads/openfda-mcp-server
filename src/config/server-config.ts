@@ -74,6 +74,21 @@ export function getServerConfig(): ServerConfig {
   return _config;
 }
 
+const DataframeDropGateSchema = z.object({
+  dataframeDropEnabled: ServerConfigSchema.shape.dataframeDropEnabled.catch(false),
+});
+
+/**
+ * The `openfda_dataframe_drop` gate alone: an invalid value reads as off at
+ * import time so `getServerConfig()` in `setup()` reports it cleanly through
+ * the framework's startup banner.
+ */
+export function dataframeDropEnabled(): boolean {
+  return parseEnvConfig(DataframeDropGateSchema, {
+    dataframeDropEnabled: 'OPENFDA_DATAFRAME_DROP_ENABLED',
+  }).dataframeDropEnabled;
+}
+
 /** Drop the cached config so the next call re-reads the environment. Test-only. */
 export function resetServerConfig(): void {
   _config = undefined;

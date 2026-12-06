@@ -38,6 +38,8 @@ await createApp({
   // Public catalog — serve full landing inventory without requiring auth
   landing: { requireAuth: false },
   skills: 'skills',
+  // Double opt-in: nothing is sent unless the user sets MCP_USAGE_REPORTING=true.
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   async setup(core) {
     initOpenFdaService();
     // Optional DataCanvas (CANVAS_PROVIDER_TYPE=duckdb) — undefined when disabled.

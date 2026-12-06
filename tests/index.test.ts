@@ -47,7 +47,12 @@ it.each([
   vi.spyOn(process, 'loadEnvFile').mockImplementation(() => {});
   await import('../src/index.js');
   expect(process.env.CANVAS_PROVIDER_TYPE).toBe(expected);
-  expect(createApp).toHaveBeenLastCalledWith(expect.objectContaining({ sessionMode: 'stateless' }));
+  expect(createApp).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      sessionMode: 'stateless',
+      usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
+    }),
+  );
 });
 
 it('loads a .env-only canvas override before applying its default', async () => {
