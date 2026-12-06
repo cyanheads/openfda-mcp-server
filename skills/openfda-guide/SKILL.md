@@ -4,7 +4,7 @@ description: Query discipline for the openfda_* tools — gates that stop false 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -67,7 +67,7 @@ A zero or low count is not evidence until each of these has been ruled out:
 
 A staged drain stops at about 16 MB, at the end of the match, or at a 50 s time budget, and at 25,000 rows only when openFDA can't continue the walk past it (most often a sorted walk reaching the records that lack the sort field); `truncated_by` (`size_budget`, `row_ceiling`, `time_budget`, `upstream_end`) says which. A drug adverse-event report runs tens of kilobytes, so the table holds a few hundred reports. Any `GROUP BY` over it describes only the staged slice, so compare `staged_rows` with `meta.total` before reading it as a population figure. For a distribution over everything that matched, use `openfda_count_values`. Stage when you need record-level logic that openFDA can't express, such as per-drug-entry suspect filtering.
 
-A staged table holds every top-level field of the endpoint's records, with a fixed column set per endpoint (per category, dataset, or pathway), so two stagings of one endpoint share their columns. Scalars are text (`CAST` for math) and nested blocks are JSON columns. No staged adverse-event table has an `openfda` column: read the block as `json_extract(patient, '$.drug[N].openfda')` on drug events and `json_extract(device, '$[N].openfda')` on device events. A device report sends most fields on every record as `''` when unset, so test them with `= ''` or `NULLIF`, not `IS NULL`.
+A staged table holds every top-level field of the endpoint's records, with a fixed column set per endpoint (per category, dataset, or pathway), so two stagings of one endpoint share their columns. Scalars are text (`CAST` for math) and nested blocks are JSON columns. To expand a nested JSON array, put `UNNEST` in a `SELECT`-list subquery — `FROM (SELECT UNNEST(json_extract(col, '$.arr[*]')) AS r FROM <table>)` (for example `json_extract(patient, '$.reaction[*]')`) — rather than a lateral `FROM <table>, UNNEST(...)`, which the read-only gate blocks. No staged adverse-event table has an `openfda` column: read the block as `json_extract(patient, '$.drug[N].openfda')` on drug events and `json_extract(device, '$[N].openfda')` on device events. A device report sends most fields on every record as `''` when unset, so test them with `= ''` or `NULLIF`, not `IS NULL`.
 
 ## References
 

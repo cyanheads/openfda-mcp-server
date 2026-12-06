@@ -703,12 +703,14 @@ const NUMBER = /^-?\d+(?:\.\d+)?$/;
  *
  * Every condition is a relaxation of openFDA's own match, never a tightening,
  * so the filter can only keep a record that openFDA's per-record answer also
- * kept: a term or phrase is a case-insensitive substring match (`ILIKE`), or a
- * case-sensitive one (`LIKE`) on an `.exact` field, since a stored value can
- * hold more words than the query and can be a list of strings; a numeric range
- * compares numerically; `_exists_`/`_missing_` test for a value. A `%` or `_`
- * in a value stays as written, so it matches as a SQL wildcard, wider than the
- * literal character and in keeping with that relaxation.
+ * kept: every term or phrase — `.exact` included — is a case-insensitive
+ * substring match (`ILIKE`), because openFDA matches `.exact` fields such as
+ * `patient.reaction.reactionmeddrapt.exact` case-insensitively while storing
+ * Title Case, and a stored value can hold more words than the query or be a
+ * list of strings; a numeric range compares numerically; `_exists_`/`_missing_`
+ * test for a value. A `%` or `_` in a value stays as written, so it matches as
+ * a SQL wildcard, wider than the literal character and in keeping with that
+ * relaxation.
  */
 function clauseCondition(
   search: string,
@@ -722,12 +724,11 @@ function clauseCondition(
 
   if (node.field === '_exists_') return plain(`${value} IS NOT NULL`);
   if (node.field === '_missing_') return plain(`${value} IS NULL`);
-  const like = node.field.endsWith('.exact') ? 'LIKE' : 'ILIKE';
   const clause = node.value;
   if (clause.kind === 'term') {
     const text = search.slice(clause.span.start, clause.span.end);
     const pattern = clause.quoted ? unescaped(text) : likePattern(text);
-    return plain(`${value} ${like} ${sqlString(`%${pattern}%`)}`);
+    return plain(`${value} ILIKE ${sqlString(`%${pattern}%`)}`);
   }
   if (clause.kind !== 'range' || clause.bounds.length !== 2) return;
   const [lower, upper] = clause.bounds.map(({ quoted, span }) => {

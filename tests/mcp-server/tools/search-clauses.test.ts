@@ -629,6 +629,27 @@ describe('findConjoinedArrayClauses filter', () => {
     );
   });
 
+  // #124 — openFDA matches reactionmeddrapt.exact case-insensitively while storing Title Case.
+  it.each([
+    [
+      'uppercase reactionmeddrapt.exact',
+      'patient.reaction.reactionmeddrapt.exact:"LIVER INJURY" AND patient.reaction.reactionoutcome:"5"',
+      `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(json_extract(t.patient, '$.reaction'), '["json"]')) AS r) WHERE r->>'reactionmeddrapt' ILIKE '%LIVER INJURY%' AND r->>'reactionoutcome' ILIKE '%5%')`,
+    ],
+    [
+      'lowercase reactionmeddrapt.exact',
+      'patient.reaction.reactionmeddrapt.exact:"liver injury" AND patient.reaction.reactionoutcome:"5"',
+      `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(json_extract(t.patient, '$.reaction'), '["json"]')) AS r) WHERE r->>'reactionmeddrapt' ILIKE '%liver injury%' AND r->>'reactionoutcome' ILIKE '%5%')`,
+    ],
+    [
+      'array-of-strings .exact subfield under patient.drug',
+      'patient.drug.openfda.brand_name.exact:"ASPIRIN" AND patient.drug.drugcharacterization:"1"',
+      `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(json_extract(t.patient, '$.drug'), '["json"]')) AS d) WHERE d->'openfda'->>'brand_name' ILIKE '%ASPIRIN%' AND d->>'drugcharacterization' ILIKE '%1%')`,
+    ],
+  ])('emits ILIKE for %s (#124)', (_label, search, expected) => {
+    expect(filterOf(search, arraysOf('drug/event'))).toBe(expected);
+  });
+
   it('nests one EXISTS per nested array level, the nested pair tied inside it', () => {
     expect(
       filterOf(
@@ -679,9 +700,19 @@ describe('findConjoinedArrayClauses filter', () => {
       `(d->>'route' ILIKE '%Oral%' OR d->>'route' ILIKE '%Topical%') AND d->>'dosage_form' ILIKE '%Tablet%'`,
     ],
     [
-      'an .exact clause, case-sensitive',
+      'an .exact clause, case-insensitive',
       'drug.route.exact:"Oral" AND drug.dosage_form:"Tablet"',
-      `d->>'route' LIKE '%Oral%' AND d->>'dosage_form' ILIKE '%Tablet%'`,
+      `d->>'route' ILIKE '%Oral%' AND d->>'dosage_form' ILIKE '%Tablet%'`,
+    ],
+    [
+      'a wildcard .exact term',
+      'drug.route.exact:Or* AND drug.dosage_form:"Tablet"',
+      `d->>'route' ILIKE '%Or%%' AND d->>'dosage_form' ILIKE '%Tablet%'`,
+    ],
+    [
+      'an .exact clause with apostrophe and SQL wildcard characters preserved',
+      `drug.route.exact:"O'R%al_1" AND drug.dosage_form:"Tablet"`,
+      `d->>'route' ILIKE '%O''R%al_1%' AND d->>'dosage_form' ILIKE '%Tablet%'`,
     ],
     [
       '_exists_ and _missing_',

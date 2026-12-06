@@ -47,11 +47,20 @@ const SQL_REJECTION_DETAIL: Record<string, string> = {
 const SQL_EXECUTION_HINT =
   'Staged scalars are text: wrap the conversion in TRY_CAST, or filter out the rows the message names before converting them.';
 
+/**
+ * Recovery when the read-only gate blocks a lateral table function (most
+ * commonly `FROM <table>, UNNEST(...)`), which DuckDB plans as `INOUT_FUNCTION`.
+ */
+const INOUT_FUNCTION_SQL = "FROM (SELECT UNNEST(json_extract(col, '$.arr[*]')) AS r FROM <table>)";
+const INOUT_FUNCTION_HINT = `Move UNNEST into a SELECT-list subquery instead of the FROM clause, e.g. ${INOUT_FUNCTION_SQL}.`;
+
 /** Structured payload the canvas layer attaches to its `McpError`s. */
 interface CanvasErrorData {
   binderMessage?: string;
   /** The system catalog name a `system_catalog_access` refusal matched. */
   catalog?: string;
+  /** Disallowed physical plan operators reported by `plan_operator_not_allowed`. */
+  operators?: string[];
   reason?: string;
   tableName?: string;
 }
@@ -85,14 +94,15 @@ function engineMessage(err: unknown): string {
 
 export const dataframeQueryTool = tool('openfda_dataframe_query', {
   description:
-    "Run a read-only SQL SELECT against a DataCanvas table staged by an openFDA search tool (call one with stage=true; its response carries canvas_id + canvas_table). Enables GROUP BY, COUNT/SUM/AVG, time-series, and joins across the staged result set without re-paging the API. Call openfda_dataframe_describe first to get the exact table and column names. Results are capped at the canvas row limit — when truncated is true, page the rest with ORDER BY plus LIMIT/OFFSET. Scalar fields are stored as text (CAST for numeric math); nested objects/arrays are JSON columns — read them with DuckDB json functions, e.g. json_extract_string(openfda, '$.brand_name[0]'). Only SELECT is allowed — DDL, DML, COPY, and file-reading functions are blocked.",
+    "Run a read-only SQL SELECT against a DataCanvas table staged by an openFDA search tool (stage=true returns canvas_id + canvas_table). Supports GROUP BY, aggregates, time-series, and joins without re-paging. Call openfda_dataframe_describe first for exact table and column names. Results cap at the canvas row limit — when truncated is true, page with ORDER BY plus LIMIT/OFFSET. Scalars are text (CAST for math); nested objects/arrays are JSON — read with json_extract_string(openfda, '$.brand_name[0]'). Only SELECT is allowed — DDL, DML, COPY, and file readers are blocked.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  inputAliases: { sql: 'query' },
   input: z.object({
     canvas_id: CanvasIdSchema.describe(
       'Canvas ID from the canvas_id field of an openFDA search tool response (openfda_search_* or openfda_lookup_ndc), present when the search ran with stage=true.',
     ),
     query: nonBlankString().describe(
-      'SQL SELECT against the staged table. Use the table name from openfda_dataframe_describe. Example: "SELECT classification, COUNT(*) AS n FROM spilled_ab12cd34 GROUP BY classification ORDER BY n DESC".',
+      "SQL SELECT against a table from openfda_dataframe_describe, e.g. SELECT classification, COUNT(*) AS n FROM spilled_ab12cd34 GROUP BY classification ORDER BY n DESC. Expand nested JSON arrays in a SELECT-list subquery: FROM (SELECT UNNEST(json_extract(col, '$.arr[*]')) AS r FROM <table>).",
     ),
   }),
   output: z.object({
@@ -166,7 +176,7 @@ export const dataframeQueryTool = tool('openfda_dataframe_query', {
         denySystemCatalogs: true,
       });
     } catch (err) {
-      const { reason, binderMessage, tableName, catalog } = canvasErrorData(err);
+      const { reason, binderMessage, tableName, catalog, operators } = canvasErrorData(err);
       if (reason === 'canvas_not_found') {
         throw ctx.fail(
           'canvas_not_found',
@@ -192,6 +202,22 @@ export const dataframeQueryTool = tool('openfda_dataframe_query', {
           recovery: { hint: SQL_EXECUTION_HINT },
           canvas_reason: reason,
         });
+      }
+      if (
+        reason === SQL_GATE_REASONS.planOperatorNotAllowed &&
+        Array.isArray(operators) &&
+        operators.length === 1 &&
+        operators[0] === 'INOUT_FUNCTION'
+      ) {
+        throw ctx.fail(
+          'invalid_query',
+          'SQL rejected: lateral table functions (such as FROM-clause UNNEST) are blocked by the read-only gate.',
+          {
+            recovery: { hint: INOUT_FUNCTION_HINT },
+            canvas_reason: reason,
+          },
+          { literals: [INOUT_FUNCTION_SQL] },
+        );
       }
       if (reason === SQL_GATE_REASONS.systemCatalogAccess && typeof catalog === 'string') {
         if (definesName(input.query, catalog)) {

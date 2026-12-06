@@ -5,7 +5,14 @@
  * @module tests/mcp-server/tools/definitions/dataframe-query.tool.test
  */
 
-import { assertNoSystemCatalogs } from '@cyanheads/mcp-ts-core/canvas';
+import { z } from '@cyanheads/mcp-ts-core';
+import {
+  assertNoSystemCatalogs,
+  CanvasRegistry,
+  DataCanvas,
+  DEFAULT_CANVAS_REGISTRY_OPTIONS,
+  DuckdbProvider,
+} from '@cyanheads/mcp-ts-core/canvas';
 import {
   JsonRpcErrorCode,
   type McpError,
@@ -13,7 +20,7 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import { codeLiteralsIn, renderCommonMark } from '../../../helpers/commonmark.js';
 import { textOf } from '../../../helpers/content.js';
@@ -249,7 +256,7 @@ describe('openfda_dataframe_query — canvas error mapping (#28)', () => {
     }
   });
 
-  it('maps a blocked plan operator to invalid_query with actionable recovery', async () => {
+  it('maps a blocked plan operator (omitted operators) to invalid_query with writes/file-reads detail', async () => {
     await setFailingCanvas(
       validationError('Canvas query plan contains disallowed operators: READ_CSV.', {
         reason: 'plan_operator_not_allowed',
@@ -260,8 +267,77 @@ describe('openfda_dataframe_query — canvas error mapping (#28)', () => {
       query: "SELECT * FROM read_csv('/etc/passwd')",
     });
 
-    expect(err.data).toMatchObject({ reason: 'invalid_query' });
+    expect(err.data).toMatchObject({
+      reason: 'invalid_query',
+      canvas_reason: 'plan_operator_not_allowed',
+    });
+    expect(err.message).toContain('writes, file reads, or utility statements');
     expect(recoveryHint(err)).toContain('openfda_dataframe_describe');
+  });
+
+  it.each([
+    ['READ_CSV', ['READ_CSV']],
+    ['INOUT_FUNCTION alongside READ_CSV', ['INOUT_FUNCTION', 'READ_CSV']],
+  ])(
+    'preserves the writes/file-reads detail when plan_operator_not_allowed carries %s',
+    async (_label, operators) => {
+      await setFailingCanvas(
+        validationError(`Canvas query contains disallowed operators: ${operators.join(', ')}.`, {
+          reason: 'plan_operator_not_allowed',
+          operators,
+        }),
+      );
+      const err = await contractError({
+        canvas_id: 'cv_abc1234',
+        query: "SELECT * FROM read_csv('/etc/passwd')",
+      });
+
+      expect(err.data).toMatchObject({
+        reason: 'invalid_query',
+        canvas_reason: 'plan_operator_not_allowed',
+      });
+      expect(err.message).toContain('writes, file reads, or utility statements');
+      expect(recoveryHint(err)).toContain('openfda_dataframe_describe');
+    },
+  );
+
+  // #123 — lateral FROM-clause UNNEST plans as INOUT_FUNCTION only; explain it and point to SELECT-list UNNEST.
+  it('maps plan_operator_not_allowed with sole INOUT_FUNCTION to a lateral-UNNEST refusal on both surfaces', async () => {
+    await setFailingCanvas(
+      validationError('Canvas query contains disallowed operators: INOUT_FUNCTION.', {
+        reason: 'plan_operator_not_allowed',
+        operators: ['INOUT_FUNCTION'],
+      }),
+    );
+    const result = await runToolContract(dataframeQueryTool, {
+      canvas_id: 'cv_abc1234',
+      query:
+        "SELECT json_extract_string(r, '$.reactionmeddrapt') FROM spilled_x, UNNEST(json_extract(patient, '$.reaction[*]')) AS t(r)",
+    });
+
+    expect(result.isError).toBe(true);
+    const err = (result.structuredContent as unknown as { error: ErrorEnvelope }).error;
+    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(err.data).toMatchObject({
+      reason: 'invalid_query',
+      canvas_reason: 'plan_operator_not_allowed',
+    });
+    expect(err.message).toMatch(/lateral table functions/i);
+    expect(err.message).toMatch(/FROM-clause UNNEST/);
+    expect(err.message).not.toMatch(/writes|file reads|utility statements/i);
+    const hint = recoveryHint(err);
+    expect(hint).toMatch(/SELECT-list subquery/i);
+    expect(hint).toContain('UNNEST(json_extract(');
+
+    const text = textOf(result.content);
+    expect(text).toContain(err.message);
+    expect(text).toContain(
+      "`FROM (SELECT UNNEST(json_extract(col, '$.arr[*]')) AS r FROM <table>)`",
+    );
+    expect(text).not.toMatch(/writes|file reads|utility statements/i);
+    expect(codeLiteralsIn(renderCommonMark(text))).toEqual([
+      "FROM (SELECT UNNEST(json_extract(col, '$.arr[*]')) AS r FROM <table>)",
+    ]);
   });
 
   it('keeps the DuckDB binder detail when a SELECT names an unknown column', async () => {
@@ -460,5 +536,223 @@ describe('openfda_dataframe_query — system catalog refusals', () => {
     expect(recoveryHint(err)).toContain('openfda_dataframe_describe');
     expect(`${err.message} ${recoveryHint(err)}`).not.toMatch(/rename/i);
     expect(codeLiteralsIn(html)).toEqual([name]);
+  });
+});
+
+describe('openfda_dataframe_query — sql input alias (#121)', () => {
+  let querySpy: ReturnType<typeof vi.fn>;
+
+  beforeEach(async () => {
+    querySpy = vi.fn().mockResolvedValue({
+      rows: [{ ok: 1 }],
+      rowCount: 1,
+    });
+    await setCanvasMock({
+      acquire: vi.fn().mockResolvedValue({
+        canvasId: 'cv_abc1234',
+        query: querySpy,
+      }),
+    });
+  });
+
+  it('accepts sql alone and returns the same result as query alone', async () => {
+    const withQuery = await runToolContract(dataframeQueryTool, {
+      canvas_id: 'cv_abc1234',
+      query: 'SELECT 1 AS ok',
+    });
+    const withSql = await runToolContract(dataframeQueryTool, {
+      canvas_id: 'cv_abc1234',
+      sql: 'SELECT 1 AS ok',
+    } as never);
+
+    expect(withQuery.isError).toBeUndefined();
+    expect(withSql.isError).toBeUndefined();
+    expect(withSql.structuredContent).toEqual(withQuery.structuredContent);
+    expect(textOf(withSql.content)).toBe(textOf(withQuery.content));
+    expect(querySpy).toHaveBeenCalledTimes(2);
+    expect(querySpy).toHaveBeenNthCalledWith(2, 'SELECT 1 AS ok', expect.any(Object));
+  });
+
+  it.each([
+    ['identical values', 'SELECT 1 AS ok', 'SELECT 1 AS ok'],
+    ['differing values', 'SELECT 1 AS ok', 'SELECT 2 AS ok'],
+  ])(
+    'rejects both sql and query (%s) with -32602 and the collision hint without running SQL',
+    async (_label, query, sql) => {
+      const result = await runToolContract(dataframeQueryTool, {
+        canvas_id: 'cv_abc1234',
+        query,
+        sql,
+      } as never);
+
+      expect(result.isError).toBe(true);
+      const err = (result.structuredContent as unknown as { error: ErrorEnvelope }).error;
+      expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(err.data).toMatchObject({ reason: 'invalid_arguments' });
+      expect(recoveryHint(err)).toContain('sql is an alias of query; send one of them, not both.');
+      expect(textOf(result.content)).toContain(
+        'sql is an alias of query; send one of them, not both.',
+      );
+      expect(querySpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['neither sql nor query', { canvas_id: 'cv_abc1234' }],
+    ['whitespace-only sql', { canvas_id: 'cv_abc1234', sql: '   ' }],
+    ['sql with an unrecognized key', { canvas_id: 'cv_abc1234', sql: 'SELECT 1', bogus: true }],
+  ])('rejects %s with -32602 invalid_arguments', async (_label, args) => {
+    const result = await runToolContract(dataframeQueryTool, args as never);
+
+    expect(result.isError).toBe(true);
+    const err = (result.structuredContent as unknown as { error: ErrorEnvelope }).error;
+    expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(err.data).toMatchObject({ reason: 'invalid_arguments' });
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps the advertised inputSchema unchanged (canvas_id and query only, additionalProperties: false)', () => {
+    const schema = z.toJSONSchema(dataframeQueryTool.input, {
+      io: 'input',
+      unrepresentable: 'any',
+    }) as { properties?: Record<string, unknown>; additionalProperties?: unknown };
+
+    expect(Object.keys(schema.properties ?? {}).sort()).toEqual(['canvas_id', 'query']);
+    expect(schema.additionalProperties).toBe(false);
+  });
+});
+
+describe('openfda_dataframe_query — nested JSON array UNNEST on real DuckDB (#123)', {
+  timeout: 30_000,
+}, () => {
+  const TENANT = 'dataframe-query-unnest';
+  let realCanvas: DataCanvas | undefined;
+  let canvasId = '';
+
+  beforeEach(async () => {
+    const provider = new DuckdbProvider({
+      defaultRowLimit: 1000,
+      exportRootPath: `/tmp/openfda-${TENANT}-test`,
+      memoryLimitMb: 64,
+      schemaSniffRows: 100,
+    });
+    realCanvas = new DataCanvas(
+      provider,
+      new CanvasRegistry(provider, { ...DEFAULT_CANVAS_REGISTRY_OPTIONS, sweeperIntervalMs: 0 }),
+    );
+    await setCanvasMock(realCanvas);
+
+    const ctx = createMockContext({ tenantId: TENANT });
+    const instance = await realCanvas.acquire(undefined, ctx);
+    canvasId = instance.canvasId;
+    await instance.registerTable(
+      'spilled_events',
+      [
+        {
+          safetyreportid: '1001',
+          patient: JSON.stringify({
+            reaction: [
+              { reactionmeddrapt: 'Headache', reactionoutcome: '1' },
+              { reactionmeddrapt: 'Nausea', reactionoutcome: '1' },
+            ],
+          }),
+        },
+        {
+          safetyreportid: '1002',
+          patient: JSON.stringify({
+            reaction: [{ reactionmeddrapt: 'Headache', reactionoutcome: '6' }],
+          }),
+        },
+        {
+          safetyreportid: '1003',
+          patient: null,
+        },
+        {
+          safetyreportid: '1004',
+          patient: JSON.stringify({ patientsex: '2' }),
+        },
+        {
+          safetyreportid: '1005',
+          patient: JSON.stringify({ reaction: [] }),
+        },
+      ],
+      {
+        schema: [
+          { name: 'safetyreportid', type: 'VARCHAR' },
+          { name: 'patient', type: 'JSON' },
+        ],
+      },
+    );
+  });
+
+  afterEach(async () => {
+    if (realCanvas) await realCanvas.shutdown(createMockContext({ tenantId: TENANT }));
+    realCanvas = undefined;
+    await setCanvasMock(undefined);
+  });
+
+  it('documents the SELECT-list UNNEST(json_extract(..., $.arr[*])) form on the query parameter', () => {
+    const desc = dataframeQueryTool.input.shape.query.description ?? '';
+    expect(desc).toContain('UNNEST(json_extract(');
+    expect(desc).toContain('$.arr[*]');
+    expect(desc).toMatch(/SELECT-list/i);
+  });
+
+  it('refuses lateral FROM-clause UNNEST with the INOUT_FUNCTION hint on both surfaces', async () => {
+    const result = await runToolContract(
+      dataframeQueryTool,
+      {
+        canvas_id: canvasId,
+        query:
+          "SELECT json_extract_string(r, '$.reactionmeddrapt') AS reaction, COUNT(*) AS n FROM spilled_events, UNNEST(json_extract(patient, '$.reaction[*]')) AS t(r) GROUP BY reaction ORDER BY n DESC",
+      },
+      { context: { tenantId: TENANT } },
+    );
+
+    expect(result.isError).toBe(true);
+    const err = (result.structuredContent as unknown as { error: ErrorEnvelope }).error;
+    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(err.data).toMatchObject({
+      reason: 'invalid_query',
+      canvas_reason: 'plan_operator_not_allowed',
+    });
+    expect(err.message).toMatch(/lateral table functions/i);
+    expect(err.message).not.toMatch(/writes|file reads|utility statements/i);
+    const hint = recoveryHint(err);
+    expect(hint).toMatch(/SELECT-list subquery/i);
+    expect(hint).toContain('UNNEST(json_extract(');
+    const text = textOf(result.content);
+    expect(text).toContain(
+      "`FROM (SELECT UNNEST(json_extract(col, '$.arr[*]')) AS r FROM <table>)`",
+    );
+    expect(codeLiteralsIn(renderCommonMark(text))).toEqual([
+      "FROM (SELECT UNNEST(json_extract(col, '$.arr[*]')) AS r FROM <table>)",
+    ]);
+  });
+
+  it('runs the SELECT-list UNNEST subquery over rows with NULL patient and absent or empty reaction', async () => {
+    const result = await runToolContract(
+      dataframeQueryTool,
+      {
+        canvas_id: canvasId,
+        query:
+          "SELECT json_extract_string(r, '$.reactionmeddrapt') AS reaction, COUNT(*) AS n FROM (SELECT UNNEST(json_extract(patient, '$.reaction[*]')) AS r FROM spilled_events) GROUP BY reaction ORDER BY n DESC, reaction ASC",
+      },
+      { context: { tenantId: TENANT } },
+    );
+
+    expect(result.isError).toBeUndefined();
+    const structured = result.structuredContent as unknown as {
+      rows: Array<{ reaction: string; n: string | number }>;
+      row_count: number;
+    };
+    expect(structured.row_count).toBe(2);
+    expect(structured.rows.map((r) => ({ reaction: r.reaction, n: Number(r.n) }))).toEqual([
+      { reaction: 'Headache', n: 2 },
+      { reaction: 'Nausea', n: 1 },
+    ]);
+    const text = textOf(result.content);
+    expect(text).toContain('Headache');
+    expect(text).toContain('Nausea');
   });
 });
