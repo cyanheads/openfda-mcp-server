@@ -37,8 +37,8 @@ import {
   paginationLimitReachedError,
   rateLimitedError,
   resolvePageSize,
-  SKIP_DESCRIPTION,
   searchNoticeField,
+  skipInput,
   sortDescription,
   sortExpression,
   upstreamError,
@@ -110,7 +110,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
       .optional()
       .describe(sortDescription({ newest: NEWEST_FIRST })),
     limit: pageLimit('tobacco/problem', 'Records per page.'),
-    skip: z.number().min(0).describe(SKIP_DESCRIPTION).default(0),
+    skip: skipInput,
     cursor: cursorInput,
     fields: fieldSelection()
       .optional()

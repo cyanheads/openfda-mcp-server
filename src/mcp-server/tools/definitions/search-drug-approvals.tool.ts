@@ -45,8 +45,8 @@ import {
   paginationLimitReachedError,
   rateLimitedError,
   resolvePageSize,
-  SKIP_DESCRIPTION,
   searchNoticeField,
+  skipInput,
   sortDescription,
   sortExpression,
   upstreamError,
@@ -398,7 +398,7 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
       ],
       "Records per page. A Drugs@FDA record carries its application's whole submission history, so a long-running application is an order of magnitude larger than a recent one, and a letter carries its full text.",
     ),
-    skip: z.number().min(0).describe(SKIP_DESCRIPTION).default(0),
+    skip: skipInput,
     cursor: cursorInput,
     fields: fieldSelection()
       .optional()

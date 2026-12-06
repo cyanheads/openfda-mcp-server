@@ -39,8 +39,8 @@ import {
   paginationLimitReachedError,
   rateLimitedError,
   resolvePageSize,
-  SKIP_DESCRIPTION,
   searchNoticeField,
+  skipInput,
   sortDescription,
   sortExpression,
   upstreamError,
@@ -209,7 +209,7 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
       ],
       'Records per page.',
     ),
-    skip: z.number().min(0).describe(SKIP_DESCRIPTION).default(0),
+    skip: skipInput,
     cursor: cursorInput,
     fields: fieldSelection()
       .optional()

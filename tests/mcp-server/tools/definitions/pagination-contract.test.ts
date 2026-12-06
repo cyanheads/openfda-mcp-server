@@ -9,6 +9,8 @@
  * @module tests/mcp-server/tools/definitions/pagination-contract.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core/tools';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,7 +30,11 @@ import { searchDrugShortagesTool } from '@/mcp-server/tools/definitions/search-d
 import { searchRecallsTool } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { searchTobaccoReportsTool } from '@/mcp-server/tools/definitions/search-tobacco-reports.tool.js';
 import { invalidCursorError } from '@/mcp-server/tools/pagination-cursor.js';
-import { OPENFDA_MAX_SKIP, paginationLimitReachedError } from '@/mcp-server/tools/schema-utils.js';
+import {
+  OPENFDA_MAX_SKIP,
+  paginationLimitReachedError,
+  SKIP_DESCRIPTION,
+} from '@/mcp-server/tools/schema-utils.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 import type { OpenFdaQueryParams } from '@/services/openfda/types.js';
 import { toolsWithInput } from '../../../helpers/tool-registry.js';
@@ -97,6 +103,39 @@ describe.each(PAGINATED_TOOLS.map(([tool, input]) => [tool.name, tool, input] as
       ).resolves.toBeDefined();
       expect(mockQuery).toHaveBeenCalled();
     });
+
+    it('advertises skip as an integer from 0 with default 0 and no maximum (#127)', () => {
+      const schema = z.toJSONSchema(tool.input, { io: 'input' }) as {
+        properties: Record<string, Record<string, unknown>>;
+      };
+      const skip = schema.properties.skip;
+      expect(skip).toEqual({
+        type: 'integer',
+        minimum: 0,
+        default: 0,
+        description: SKIP_DESCRIPTION,
+      });
+      expect(skip && 'maximum' in skip).toBe(false);
+    });
+
+    it.each([0.5, 1.5, -1])(
+      'rejects skip=%s at schema validation (-32602) without calling upstream (#127)',
+      async (skip) => {
+        const result = await runToolContract(tool as AnyToolDefinition, {
+          ...baseInput,
+          skip,
+        });
+
+        expect(result.isError).toBe(true);
+        const { error } = result.structuredContent as unknown as {
+          error: { code: number; data?: { reason?: string } };
+        };
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.data?.reason).not.toBe('query_error');
+        expect(error.data?.reason).not.toBe('pagination_limit_reached');
+        expect(mockQuery).not.toHaveBeenCalled();
+      },
+    );
   },
 );
 

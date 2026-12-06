@@ -540,7 +540,51 @@ describe('openfda_lookup_ndc', () => {
       expect(text).toContain('### 00093171201\n**NDC11:** 00093171201\n');
     });
 
-    it('keeps package_ndc11 on a fields-projected NSDE row and heads it by it', async () => {
+    it('renders an NSDE row lacking package_ndc11 via nsdeRecordLines with no Unknown/N/A/NDC11 (#126)', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { total: 1, skip: 0, limit: 5, lastUpdated: '2026-12-04' },
+        results: [{ ...DUCORD_NSDE }],
+      });
+
+      const result = await runToolContract(lookupNdcTool, {
+        search: '_missing_:package_ndc11',
+        dataset: 'nsde',
+        limit: 5,
+      });
+
+      const text = textOfCall(result);
+      expect(text).toContain('### Ducord\n**Package NDC:** W1582-S1333-02\n');
+      expect(text).toContain('**Application number or citation:** BLA125407');
+      expect(text).toContain('**Product type:** LICENSED MINIMALLY MANIPULATED CELLS');
+      expect(text).toContain('**Marketing start date:** 20120524');
+      expect(text).toContain('**Marketing category:** BLA');
+      expect(text).toContain('**Dosage form:** SOLUTION');
+      expect(text).not.toMatch(/\*\*NDC11:\*\*|\*\*NDC:\*\*|\*\*Labeler:\*\*|\bUnknown\b|\bN\/A\b/);
+    });
+
+    it('heads an NSDE row lacking proprietary_name and package_ndc11 by package_ndc (#126)', () => {
+      const text = textOf(
+        lookupNdcTool.format!({
+          meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-12-04' },
+          results: [{ package_ndc: 'W1582-S1333-02' }],
+        }),
+      );
+      expect(text).toContain('### W1582-S1333-02\n**Package NDC:** W1582-S1333-02\n');
+      expect(text).not.toContain('**NDC11:**');
+    });
+
+    it('omits the NDC metadata line when both package_ndc11 and package_ndc are empty (#126)', () => {
+      const text = textOf(
+        lookupNdcTool.format!({
+          meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-12-04' },
+          results: [{ proprietary_name: 'Ducord', package_ndc: '', dosage_form: 'SOLUTION' }],
+        }),
+      );
+      expect(text).toContain('### Ducord\n**Dosage form:** SOLUTION\n');
+      expect(text).not.toMatch(/\*\*Package NDC:\*\*|\*\*NDC11:\*\*/);
+    });
+
+    it('keeps package_ndc11 and package_ndc on a fields-projected NSDE row and heads by package_ndc11 (#126)', async () => {
       mockQuery.mockResolvedValue({
         meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-11-20' },
         results: [{ ...WARFARIN_NSDE }],
@@ -553,9 +597,49 @@ describe('openfda_lookup_ndc', () => {
       });
 
       expect((result.structuredContent as { results: unknown[] }).results).toEqual([
-        { package_ndc11: '00093171201', billing_unit: 'EA' },
+        { package_ndc11: '00093171201', package_ndc: '0093-1712-01', billing_unit: 'EA' },
       ]);
-      expect(textOfCall(result)).toContain('### package_ndc11: 00093171201\n**Billing unit:** EA');
+      expect(textOfCall(result)).toContain(
+        '### package_ndc11: 00093171201\n**Package ndc:** 0093-1712-01\n**Billing unit:** EA',
+      );
+    });
+
+    it('keeps package_ndc on a fields-projected NSDE row lacking package_ndc11 and heads by package_ndc (#126)', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { total: 1, skip: 0, limit: 5, lastUpdated: '2026-12-04' },
+        results: [{ ...DUCORD_NSDE }],
+      });
+
+      const result = await runToolContract(lookupNdcTool, {
+        search: '_missing_:package_ndc11',
+        dataset: 'nsde',
+        fields: ['proprietary_name'],
+        limit: 5,
+      });
+
+      expect((result.structuredContent as { results: unknown[] }).results).toEqual([
+        { package_ndc: 'W1582-S1333-02', proprietary_name: 'Ducord' },
+      ]);
+      expect(textOfCall(result)).toContain(
+        '### package_ndc: W1582-S1333-02\n**Proprietary name:** Ducord',
+      );
+    });
+
+    it('leaves drug/ndc fields-projected output unchanged with only product_ndc as identity (#126)', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-12-04' },
+        results: [{ ...ELIQUIS }],
+      });
+
+      const result = await runToolContract(lookupNdcTool, {
+        search: 'brand_name:"eliquis"',
+        fields: ['brand_name'],
+      });
+
+      expect((result.structuredContent as { results: unknown[] }).results).toEqual([
+        { product_ndc: '50090-1436', brand_name: 'ELIQUIS' },
+      ]);
+      expect(textOfCall(result)).toContain('### product_ndc: 50090-1436\n**Brand name:** ELIQUIS');
     });
 
     it('names the spelling each NSDE field takes on an empty NSDE page, never the drug/ndc route', async () => {
@@ -877,6 +961,17 @@ const SPARSE_NSDE: Record<string, unknown> = {
   marketing_category: 'unapproved homeopathic',
   package_ndc11: '00220008541',
   dosage_form: 'PELLET',
+};
+
+/** Live other/nsde BLA cell-therapy row lacking `package_ndc11` (2026-12-06). */
+const DUCORD_NSDE: Record<string, unknown> = {
+  proprietary_name: 'Ducord',
+  application_number_or_citation: 'BLA125407',
+  product_type: 'LICENSED MINIMALLY MANIPULATED CELLS',
+  marketing_start_date: '20120524',
+  package_ndc: 'W1582-S1333-02',
+  marketing_category: 'BLA',
+  dosage_form: 'SOLUTION',
 };
 
 /** The 0.10.0 empty-result notice of a drug/ndc search holding no NDC-shaped value. */

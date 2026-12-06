@@ -52,7 +52,7 @@ import {
   paginationLimitReachedError,
   rateLimitedError,
   resolvePageSize,
-  SKIP_DESCRIPTION,
+  skipInput,
   sortDescription,
   sortExpression,
   upstreamError,
@@ -337,7 +337,7 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
       ENDPOINT,
       'Labels per page. A sections selection costs its size summed across every label on the page, so lower this before widening one.',
     ),
-    skip: z.number().min(0).describe(SKIP_DESCRIPTION).default(0),
+    skip: skipInput,
     cursor: cursorInput,
     sections: z
       .array(nonBlankString().describe('A top-level label section name.'))
@@ -552,7 +552,8 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
    */
   format: (result) => {
     const records = result.results ?? [];
-    const lines = [`${singleLine(resultHeader(result.meta, records.length, result.kind))}\n`];
+    const returned = records.length || (result.page_labels?.length ?? 0);
+    const lines = [`${singleLine(resultHeader(result.meta, returned, result.kind))}\n`];
     // The same token as structuredContent.next_cursor, on its own line, as searchLead renders it.
     if (result.next_cursor) {
       lines.push(`${singleLine(`next_cursor: ${codeLiteral(result.next_cursor)}`)}\n`);

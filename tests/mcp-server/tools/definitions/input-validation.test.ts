@@ -543,6 +543,57 @@ describe('search-tool limit schema (#92)', () => {
   );
 });
 
+// ── Search-tool skip: non-negative integer, no schema maximum (#127) ──────────
+
+describe('search-tool skip schema (#127)', () => {
+  const PAGINATED_TOOLS = [
+    [searchAdverseEventsTool, { category: 'drug' }],
+    [searchAnimalEventsTool, {}],
+    [searchDeviceClearancesTool, { pathway: '510k' }],
+    [searchDrugApprovalsTool, {}],
+    [searchDrugShortagesTool, {}],
+    [searchRecallsTool, { category: 'drug' }],
+    [searchTobaccoReportsTool, {}],
+    [lookupNdcTool, { search: 'x' }],
+    [getDrugLabelTool, { search: 'aspirin' }],
+  ] as const;
+
+  const rows = PAGINATED_TOOLS.map(([tool, input]) => [tool.name, tool, input] as const);
+
+  it('PAGINATED_TOOLS has a row for exactly the tools that take skip', () => {
+    expect(rows.map(([name]) => name).sort()).toEqual(toolsWithInput('skip'));
+  });
+
+  const advertisedSkip = (tool: AnyToolDefinition) =>
+    (
+      z.toJSONSchema(tool.input, { io: 'input' }) as {
+        properties: Record<string, Record<string, unknown>>;
+      }
+    ).properties.skip;
+
+  it.each(rows)(
+    '%s advertises integer skip from 0 with default 0 and no maximum',
+    (_name, tool) => {
+      const skip = advertisedSkip(tool);
+      expect(skip).toMatchObject({ type: 'integer', minimum: 0, default: 0 });
+      expect(skip).not.toHaveProperty('maximum');
+    },
+  );
+
+  it.each(rows)(
+    '%s rejects fractional and negative skip while admitting integer 0, 25000, and 25001',
+    (_name, tool, input) => {
+      for (const bad of [0.5, 1.5, -1]) {
+        expect(tool.input.safeParse({ ...input, skip: bad }).success).toBe(false);
+      }
+      expect(tool.input.parse(input).skip).toBe(0);
+      for (const good of [0, 25_000, 25_001]) {
+        expect(tool.input.parse({ ...input, skip: good }).skip).toBe(good);
+      }
+    },
+  );
+});
+
 // ── Blank required free-text inputs (#25) ─────────────────────────────────────
 
 /**

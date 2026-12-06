@@ -1386,6 +1386,86 @@ describe('openfda_get_drug_label', () => {
       ]);
     });
 
+    describe('outline header returned count (#125)', () => {
+      const samplePageLabel = (setId: string) => ({
+        set_id: setId,
+        effective_time: '20260817',
+        brand_name: 'ASPIRIN',
+        generic_name: 'ASPIRIN',
+        manufacturer_name: 'Bayer',
+        is_original_packager: true,
+        bytes: 27_000,
+      });
+
+      it('prints returned equal to page_labels.length on an outline response from handler', async () => {
+        const { result } = await outlinePage([aphena(), squibb()], 'openfda.brand_name:"eliquis"');
+        const header = textOf(result.content).split('\n')[0];
+        expect(header).toBe(
+          '**9 total results** (returned: 2, skip: 0, limit: 2, kind: outline) | Data updated: 2026-11-20',
+        );
+      });
+
+      it('prints returned equal to page_labels.length when results is undefined or []', () => {
+        const page_labels = [samplePageLabel('set-1'), samplePageLabel('set-2')];
+        for (const results of [undefined, [] as Record<string, unknown>[]]) {
+          const text = textOf(
+            getDrugLabelTool.format!({
+              meta: { total: 425, skip: 0, limit: 5, lastUpdated: '2026-12-04' },
+              kind: 'outline',
+              ...(results !== undefined && { results }),
+              outline: [{ name: 'boxed_warning', bytes: 9004 }],
+              page_labels,
+            }),
+          );
+          expect(text.split('\n')[0]).toBe(
+            '**425 total results** (returned: 2, skip: 0, limit: 5, kind: outline) | Data updated: 2026-12-04',
+          );
+        }
+      });
+
+      it('keeps returned: 0 on an empty full page and returned: results.length on a full page', () => {
+        const emptyText = textOf(
+          getDrugLabelTool.format!({
+            meta: { total: 0, skip: 0, limit: 5, lastUpdated: '2026-12-04' },
+            kind: 'full',
+            results: [],
+          }),
+        );
+        expect(emptyText.split('\n')[0]).toBe(
+          '**0 total results** (returned: 0, skip: 0, limit: 5, kind: full) | Data updated: 2026-12-04',
+        );
+
+        const fullText = textOf(
+          getDrugLabelTool.format!({
+            meta: { total: 10, skip: 0, limit: 5, lastUpdated: '2026-12-04' },
+            kind: 'full',
+            results: [{ openfda: { brand_name: ['Aspirin'] }, warnings: ['Short.'] }],
+          }),
+        );
+        expect(fullText.split('\n')[0]).toBe(
+          '**10 total results** (returned: 1, skip: 0, limit: 5, kind: full) | Data updated: 2026-12-04',
+        );
+      });
+
+      it('prints returned equal to results.length on a parity-sentinel shape carrying both results and page_labels', () => {
+        const text = textOf(
+          getDrugLabelTool.format!({
+            meta: { total: 10, skip: 0, limit: 5, lastUpdated: '2026-12-04' },
+            kind: 'full',
+            results: [{ openfda: { brand_name: ['Both'] }, warnings: ['Careful.'] }],
+            outline: [{ name: 'warnings', bytes: 11 }],
+            page_labels: [samplePageLabel('set-1'), samplePageLabel('set-2')],
+          }),
+        );
+        expect(text.split('\n')[0]).toBe(
+          '**10 total results** (returned: 1, skip: 0, limit: 5, kind: full) | Data updated: 2026-12-04',
+        );
+        expect(text).toContain('Careful.');
+        expect(text).toContain('**2 labels on this page**');
+        expect(text).toContain('`warnings` — 11 bytes');
+      });
+    });
+
     describe("the routes to the original packager's label", () => {
       const routes =
         "For the original packager's label, add AND openfda.is_original_packager:true to the search (it keeps only the labels openFDA flags, so several or none can remain), or take identity.spl_set_id from openfda_drug_profile.";

@@ -43,8 +43,8 @@ import {
   paginationLimitReachedError,
   rateLimitedError,
   resolvePageSize,
-  SKIP_DESCRIPTION,
   searchNoticeField,
+  skipInput,
   sortDescription,
   sortExpression,
   upstreamError,
@@ -245,7 +245,7 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
       ],
       'Records per page.',
     ),
-    skip: z.number().min(0).describe(SKIP_DESCRIPTION).default(0),
+    skip: skipInput,
     cursor: cursorInput,
     fields: fieldSelection()
       .optional()

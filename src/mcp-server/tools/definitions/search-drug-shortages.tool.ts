@@ -35,8 +35,8 @@ import {
   paginationLimitReachedError,
   rateLimitedError,
   resolvePageSize,
-  SKIP_DESCRIPTION,
   searchNoticeField,
+  skipInput,
   sortDescription,
   sortExpression,
   upstreamError,
@@ -129,7 +129,7 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
       .optional()
       .describe(sortDescription({ newest: NEWEST_FIRST })),
     limit: pageLimit('drug/shortages', 'Records per page.'),
-    skip: z.number().min(0).describe(SKIP_DESCRIPTION).default(0),
+    skip: skipInput,
     cursor: cursorInput,
     fields: fieldSelection()
       .optional()

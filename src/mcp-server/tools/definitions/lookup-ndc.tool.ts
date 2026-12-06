@@ -39,8 +39,8 @@ import {
   paginationLimitReachedError,
   rateLimitedError,
   resolvePageSize,
-  SKIP_DESCRIPTION,
   searchNoticeField,
+  skipInput,
   sortDescription,
   sortExpression,
   upstreamError,
@@ -72,9 +72,10 @@ import { projectionOutputShape, recordProjection } from '@/services/openfda/reco
 
 /**
  * Keys that tell one record apart, kept on every `fields`-projected record:
- * `product_ndc` on an NDC Directory record, `package_ndc11` on an NSDE row.
+ * `product_ndc` on an NDC Directory record, `package_ndc11` and `package_ndc`
+ * on an NSDE row (rare BLA rows carry `package_ndc` without `package_ndc11`).
  */
-const IDENTITY_KEYS = ['product_ndc', 'package_ndc11'] as const;
+const IDENTITY_KEYS = ['product_ndc', 'package_ndc11', 'package_ndc'] as const;
 
 /**
  * Canvas table projection for NDC directory records: every top-level field
@@ -185,18 +186,18 @@ const NSDE_RENDERED = new Set([
 ]);
 
 /**
- * One NSDE row: headed by its proprietary name (its 11-digit NDC when it has
- * none), then both NDC forms, the marketing end date when the row has one, and
- * every other field it carries.
+ * One NSDE row: headed by its proprietary name (falling back to its 11-digit
+ * NDC, then its package NDC), then whichever NDC forms it carries, the
+ * marketing end date when the row has one, and every other field it carries.
  */
 function nsdeRecordLines(r: Record<string, unknown>): string[] {
   const ndcs = [
     r.package_ndc ? `**Package NDC:** ${r.package_ndc}` : undefined,
-    `**NDC11:** ${r.package_ndc11}`,
+    r.package_ndc11 ? `**NDC11:** ${r.package_ndc11}` : undefined,
   ].filter(Boolean);
   return [
-    singleLine(`### ${r.proprietary_name || r.package_ndc11}`),
-    singleLine(ndcs.join(' | ')),
+    singleLine(`### ${r.proprietary_name || r.package_ndc11 || r.package_ndc || 'Unknown'}`),
+    ...(ndcs.length > 0 ? [singleLine(ndcs.join(' | '))] : []),
     ...(r.marketing_end_date
       ? [singleLine(`**Marketing end date:** ${r.marketing_end_date}`)]
       : []),
@@ -222,7 +223,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
       .optional()
       .describe(sortDescription({ example: 'marketing_start_date:desc' })),
     limit: pageLimit('drug/ndc', 'Records per page; a record grows with its packaging list.'),
-    skip: z.number().min(0).describe(SKIP_DESCRIPTION).default(0),
+    skip: skipInput,
     cursor: cursorInput,
     fields: fieldSelection()
       .optional()
@@ -365,7 +366,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
         lines.push(...projectedRecordLines(r, IDENTITY_KEYS), '');
         continue;
       }
-      if (r.package_ndc11 != null) {
+      if (r.package_ndc11 != null || r.package_ndc != null) {
         lines.push(...nsdeRecordLines(r), '');
         continue;
       }

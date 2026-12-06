@@ -665,6 +665,16 @@ const CASES: Array<{ name: string; format: (r: never) => { text: string }[]; res
           package_ndc11: '00220008541',
           dosage_form: 'PELLET',
         },
+        // Live other/nsde BLA cell-therapy row carrying package_ndc without package_ndc11 (#126).
+        {
+          proprietary_name: 'Ducord',
+          application_number_or_citation: 'BLA125407',
+          product_type: 'LICENSED MINIMALLY MANIPULATED CELLS',
+          marketing_start_date: '20120524',
+          package_ndc: 'W1582-S1333-02',
+          marketing_category: 'BLA',
+          dosage_form: 'SOLUTION',
+        },
       ],
     },
   },
