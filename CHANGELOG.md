@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.2](changelog/0.11.x/0.11.2.md) — 2026-12-06
+
+Adds sortAs field metadata, 30 catalog fields, date-interval rollups on openfda_count_values, sql alias and SELECT-list UNNEST guidance on openfda_dataframe_query, opt-in usage reports, and fixes for label outline counts, NSDE formatting, array-tie SQL, and skip validation.
+
 ## [0.11.1](changelog/0.11.x/0.11.1.md) — 2026-11-25
 
 Staged searches drain past openFDA's 25,000-row skip ceiling by search_after and report why a drain stopped in truncated_by. A refused sort fails as not_sortable, a 200 that is not openFDA JSON fails as upstream_error, and next_cursor is withheld on a page whose next link cannot be followed.
