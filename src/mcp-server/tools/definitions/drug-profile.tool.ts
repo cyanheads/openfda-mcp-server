@@ -574,7 +574,11 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           .describe(
             "True when the shown record names the input drug, by product or presentation, or the input itself keyed the search. False for brand input no record names: the record shown is the newest for meta.fanOutKey, another product's.",
           ),
-        total: z.number().describe('Shortage records whose generic_name matches meta.fanOutKey.'),
+        total: z
+          .number()
+          .describe(
+            'Shortage records whose generic_name or openfda.generic_name matches meta.fanOutKey.',
+          ),
         statusCounts: z
           .array(
             z
@@ -588,7 +592,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       })
       .nullable()
       .describe(
-        'One drug/shortages record for meta.fanOutKey — for brand input, the newest naming the brand, else the newest — with the product, company, and presentation it covers, the match total, and per-status counts. Null when none on record or the search failed (listed in degraded).',
+        'One drug/shortages record whose generic_name or openfda.generic_name matches meta.fanOutKey — for brand input, the newest naming the brand, else the newest — with the product, company, and presentation it covers, the match total, and per-status counts. Null when no record matches the key or the search failed (listed in degraded).',
       ),
     degraded: z
       .array(
@@ -605,7 +609,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           .describe('One failed sub-query and why it failed.'),
       )
       .describe(
-        'Sub-queries that failed upstream, empty when every section resolved. A section listed here is unknown, not absent — a null section with no entry here genuinely has no FDA record.',
+        'Sub-queries that failed upstream, empty when every section resolved. A section listed here is unknown, not absent — a null section with no entry here matched nothing for its search.',
       ),
   }),
 
@@ -740,7 +744,12 @@ export const drugProfileTool = tool('openfda_drug_profile', {
      * adverse-event field keys off the user's term, which matches the heterogeneous
      * reporter-entered medicinalproduct values with better recall. Recalls and the
      * approval fallback also search each record's own field for the key: openFDA fills
-     * `openfda.*` only on the records it could harmonize.
+     * `openfda.*` only on the records it could harmonize. The shortage search also reads
+     * `openfda.generic_name`: the feed's own `generic_name` words combinations, salts, and
+     * formulations its own way (`Semaglutide Tablet` where the label says `ORAL
+     * SEMAGLUTIDE`). Each OR is a whole search, which the service wraps in one pair of
+     * parentheses; a clause AND-ed beside one must group the OR first, since openFDA
+     * reads `a OR b AND c` as `a +b +c`.
      */
     const key = fanOutKeyFor(term, identity.generic_name, identity.brand_names[0]);
     const keyPhrase = phrase(key);
@@ -796,7 +805,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         'shortage',
         () =>
           query('drug/shortages', {
-            search: `generic_name:"${keyPhrase}"`,
+            search: `generic_name:"${keyPhrase}" OR openfda.generic_name:"${keyPhrase}"`,
             sort: 'update_date:desc',
             limit: CANDIDATE_LIMIT,
           }),
@@ -1176,7 +1185,9 @@ export const drugProfileTool = tool('openfda_drug_profile', {
     } else if (degraded.some((d) => d.section === 'shortage')) {
       lines.push('Unknown — the shortage search failed upstream (see Degraded).');
     } else {
-      lines.push('Not currently listed in the shortage database.');
+      lines.push(
+        'No drug/shortages record matches the fan-out key in generic_name or openfda.generic_name. Records naming the drug another way are not covered; openfda_search_drug_shortages searches any field.',
+      );
     }
 
     return [{ type: 'text' as const, text: lines.join('\n') }];

@@ -897,7 +897,7 @@ describe('openfda_drug_profile', () => {
     [
       'shortage',
       'Unknown — the shortage search failed upstream (see Degraded).',
-      'Not currently listed in the shortage database.',
+      'No drug/shortages record matches the fan-out key in generic_name or openfda.generic_name. Records naming the drug another way are not covered; openfda_search_drug_shortages searches any field.',
     ],
   ] as const)('format() for a null %s section', (section, unknownLine, absentLine) => {
     const nullProfile = (degraded: Array<{ section: string; reason: string; message: string }>) =>
@@ -1207,7 +1207,7 @@ describe('openfda_drug_profile', () => {
       ['drug/event', `patient.drug.medicinalproduct:"${body}"`],
       ['drug/event', `patient.drug.medicinalproduct:"${body}"`],
       ['drug/enforcement', `openfda.generic_name:"${body}" OR product_description:"${body}"`],
-      ['drug/shortages', `generic_name:"${body}"`],
+      ['drug/shortages', `generic_name:"${body}" OR openfda.generic_name:"${body}"`],
       [
         'drug/drugsfda',
         `openfda.generic_name:"${body}" OR products.active_ingredients.name:"${body}"`,
@@ -1363,7 +1363,7 @@ describe('openfda_drug_profile', () => {
         ['drug/event', 'patient.drug.medicinalproduct:"Tylenol-Codeine"'],
         ['drug/event', 'patient.drug.medicinalproduct:"Tylenol-Codeine"'],
         ['drug/enforcement', `openfda.generic_name:"${key}" OR product_description:"${key}"`],
-        ['drug/shortages', `generic_name:"${key}"`],
+        ['drug/shortages', `generic_name:"${key}" OR openfda.generic_name:"${key}"`],
         [
           'drug/drugsfda',
           `openfda.generic_name:"${key}" OR products.active_ingredients.name:"${key}"`,
@@ -1391,7 +1391,7 @@ describe('openfda_drug_profile', () => {
           'drug/enforcement',
           'openfda.generic_name:"SEMAGLUTIDE" OR product_description:"SEMAGLUTIDE"',
         ],
-        ['drug/shortages', 'generic_name:"SEMAGLUTIDE"'],
+        ['drug/shortages', 'generic_name:"SEMAGLUTIDE" OR openfda.generic_name:"SEMAGLUTIDE"'],
         [
           'drug/drugsfda',
           'openfda.generic_name:"SEMAGLUTIDE" OR products.active_ingredients.name:"SEMAGLUTIDE"',
@@ -1441,7 +1441,10 @@ describe('openfda_drug_profile', () => {
         'drug/enforcement',
         'openfda.generic_name:"METFORMIN HYDROCHLORIDE" OR product_description:"METFORMIN HYDROCHLORIDE"',
       ]);
-      expect(sent()).toContainEqual(['drug/shortages', 'generic_name:"METFORMIN HYDROCHLORIDE"']);
+      expect(sent()).toContainEqual([
+        'drug/shortages',
+        'generic_name:"METFORMIN HYDROCHLORIDE" OR openfda.generic_name:"METFORMIN HYDROCHLORIDE"',
+      ]);
       expectSearchable();
     });
   });
@@ -1501,7 +1504,9 @@ describe('openfda_drug_profile', () => {
         );
 
         expect(result.meta.fanOutKey).toBe('metformin');
-        expect(structuredSearches()['drug/shortages']).toBe('generic_name:"metformin"');
+        expect(structuredSearches()['drug/shortages']).toBe(
+          'generic_name:"metformin" OR openfda.generic_name:"metformin"',
+        );
       },
     );
 
@@ -1533,7 +1538,9 @@ describe('openfda_drug_profile', () => {
 
       expect(result.meta.resolvedVia).toBe('ndc');
       expect(result.meta.fanOutKey).toBe('acetaminophen');
-      expect(structuredSearches()['drug/shortages']).toBe('generic_name:"acetaminophen"');
+      expect(structuredSearches()['drug/shortages']).toBe(
+        'generic_name:"acetaminophen" OR openfda.generic_name:"acetaminophen"',
+      );
     });
   });
 
@@ -1555,8 +1562,11 @@ describe('openfda_drug_profile', () => {
         // The approval selection: an NDA or BLA by either ingredient field, or any
         // application by brand (#85). The key's own-field fallback is pinned with #85.
         'drug/drugsfda': selectionSearch('metformin'),
-        // drug/shortages carries generic_name on the record itself — no harmonization gap.
-        'drug/shortages': 'generic_name:"metformin"',
+        /*
+         * drug/shortages's own generic_name words combinations, salts, and formulations
+         * its own way, so the search also reads the label's harmonized name (#131).
+         */
+        'drug/shortages': 'generic_name:"metformin" OR openfda.generic_name:"metformin"',
       });
       const enforcement = mockQuery.mock.calls.find(([e]) => e === 'drug/enforcement')?.[1];
       expect(enforcement).toMatchObject({ sort: 'report_date:desc', limit: 5 });
@@ -1804,6 +1814,248 @@ describe('openfda_drug_profile', () => {
         applicationNumber: 'NDA020719',
         marketingStatus: 'Discontinued',
       });
+    });
+  });
+
+  /**
+   * Issue #131 — a shortage record's own `generic_name` words combinations, salts, and
+   * formulations its own way (`… Dextroamphetamine Sulfate Tablet`, `Semaglutide
+   * Tablet`), so a brand's key — its label's `openfda.generic_name` — matched none of the
+   * records the feed lists for it. The search reads both fields. Shortage records are
+   * api.fda.gov's of 2026-12-09, trimmed to the fields the profile reads.
+   */
+  describe('shortage search reads the harmonized generic name too (#131)', () => {
+    /** Letter and digit runs, lowercased: the words openFDA's analyzer makes of a phrase. */
+    const words = (text: string) => text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+    /** True when `value` holds `phrase`'s words consecutively, as a quoted phrase matches. */
+    const holdsPhrase = (value: string, phrase: string) => {
+      const [have, want] = [words(value), words(phrase)];
+      return have.some((_, i) => want.length > 0 && want.every((w, j) => have[i + j] === w));
+    };
+    /** Every string at a dotted path of a record, through arrays. */
+    const valuesAt = (rec: unknown, path: string) =>
+      path
+        .split('.')
+        .reduce<unknown[]>(
+          (nodes, key) =>
+            nodes.flatMap((node) => {
+              const next = (node as Record<string, unknown> | undefined)?.[key];
+              return Array.isArray(next) ? next : next === undefined ? [] : [next];
+            }),
+          [rec],
+        )
+        .filter((value): value is string => typeof value === 'string');
+    const CLAUSE = /([\w.]+):"((?:[^"\\]|\\.)*)"/g;
+
+    /**
+     * The profile's stub, with drug/shortages answered from `feed` as openFDA answers
+     * `field:"phrase"` clauses joined by ` OR `: every record a clause matches, in the
+     * order listed (newest first). A search of any other shape fails the test.
+     */
+    const serveWithFeed = (upstream: ProfileUpstream, feed: Record<string, unknown>[]) => {
+      const serve = serveProfile(upstream);
+      return async (
+        endpoint: string,
+        params: { search?: string; count?: string; limit?: number },
+      ) => {
+        if (endpoint !== 'drug/shortages') return serve(endpoint, params);
+        const search = params.search ?? '';
+        expect(search.replace(CLAUSE, '')).toMatch(/^(?: OR )*$/);
+        const clauses = [...search.matchAll(CLAUSE)].map(
+          ([, field, phrase]) =>
+            [field as string, (phrase as string).replace(/\\(.)/g, '$1')] as const,
+        );
+        const results = feed.filter((rec) =>
+          clauses.some(([field, phrase]) =>
+            valuesAt(rec, field).some((value) => holdsPhrase(value, phrase)),
+          ),
+        );
+        return { meta: meta({ total: results.length }), results };
+      };
+    };
+
+    /** A drug/shortages record and, when openFDA linked a label to it, that label's names. */
+    const feedRecord = (o: {
+      generic: string;
+      status: string;
+      company: string;
+      presentation: string;
+      updated: string;
+      availability?: string;
+      linked?: { generic: string; brand: string };
+    }) => ({
+      generic_name: o.generic,
+      status: o.status,
+      company_name: o.company,
+      presentation: o.presentation,
+      update_date: o.updated,
+      ...(o.availability && { availability: o.availability }),
+      ...(o.linked && {
+        openfda: { generic_name: [o.linked.generic], brand_name: [o.linked.brand] },
+      }),
+    });
+
+    const MIXED_SALTS =
+      'DEXTROAMPHETAMINE SACCHARATE, AMPHETAMINE ASPARTATE, DEXTROAMPHETAMINE SULFATE, AND AMPHETAMINE SULFATE';
+    /** The feed's own name for every mixed-amphetamine-salts tablet. */
+    const MIXED_SALTS_TABLET =
+      'Amphetamine Aspartate Monohydrate, Amphetamine Sulfate, Dextroamphetamine Saccharate, Dextroamphetamine Sulfate Tablet';
+    const SUNRISE_MIXED_SALTS = feedRecord({
+      generic: MIXED_SALTS_TABLET,
+      status: 'Current',
+      company: 'Sunrise Pharmaceutical, Inc.',
+      presentation:
+        'Amphetamine Aspartate Monohydrate, Amphetamine Sulfate, Dextroamphetamine Saccharate, Dextroamphetamine Sulfate, Tablet, 5 mg; 5 mg; 5 mg; 5 mg (NDC 11534-195-01)',
+      updated: '12/02/2026',
+      availability: 'Available',
+      linked: {
+        generic:
+          'DEXTROAMPHETAMINE SACCHARATE, AMPHETAMINE ASPARTATE, DEXTROAMPHETAMINE SULFATE AND AMPHETAMINE SULFATE',
+        brand:
+          'DEXTROAMPHETAMINE SACCHARATE, AMPHETAMINE ASPARTATE, DEXTROAMPHETAMINE SULFATE AND AMPHETAMINE SULFATE',
+      },
+    });
+    const TEVA_ADDERALL = feedRecord({
+      generic: MIXED_SALTS_TABLET,
+      status: 'Current',
+      company: 'Teva Pharmaceuticals USA, Inc.',
+      presentation: 'Adderall, Tablet, 2.5 mg; 2.5 mg; 2.5 mg; 2.5 mg (NDC 57844-110-01)',
+      updated: '12/01/2026',
+      availability: 'Available',
+      linked: { generic: MIXED_SALTS, brand: 'ADDERALL' },
+    });
+    const RYBELSUS = feedRecord({
+      generic: 'Semaglutide Tablet',
+      status: 'To Be Discontinued',
+      company: 'Novo Nordisk, Inc.',
+      presentation: 'Rybelsus, Tablet, 3 mg (NDC 0169-4303-30)',
+      updated: '06/04/2026',
+      linked: { generic: 'ORAL SEMAGLUTIDE', brand: 'RYBELSUS' },
+    });
+    /** Premixed in 0.9% sodium chloride: only its linked name holds the diluent. */
+    const EUGIA_DEXMEDETOMIDINE = feedRecord({
+      generic: 'Dexmedetomidine Hydrochloride Injection',
+      status: 'Current',
+      company: 'Eugia US LLC',
+      presentation: 'Dexmedetomidine Hydrochloride, Injection, 4 ug/1 mL (NDC 55150-296-10)',
+      updated: '12/03/2026',
+      availability: 'Available',
+      linked: {
+        generic: 'DEXMEDETOMIDINE HYDROCHLORIDE IN 0.9% SODIUM CHLORIDE',
+        brand: 'DEXMEDETOMIDINE HYDROCHLORIDE',
+      },
+    });
+    /** No label linked: only its own name holds the ingredient. */
+    const DIANEAL = feedRecord({
+      generic:
+        'Calcium Chloride; Dextrose; Magnesium Chloride; Sodium Chloride; Sodium Lactate Intraperitoneal Injection, Solution',
+      status: 'To Be Discontinued',
+      company: 'Vantive US Healthcare LLC',
+      presentation:
+        'DIANEAL PD-2 with Dextrose, Intraperitoneal Injection, Solution, 25.7 mg/100 mL; 4.25 g/100 mL; 5.08 mg/100 mL; 538 mg/100 mL; 448 mg/100 mL (NDC 0941-0429-52)',
+      updated: '08/03/2026',
+    });
+
+    it("Adderall: shows the brand's own record, which only openfda.generic_name matches", async () => {
+      mockQuery.mockImplementation(
+        serveWithFeed(
+          {
+            flagged: [
+              labelRecord({
+                set: 'f22635fe',
+                generic: MIXED_SALTS,
+                brand: 'Adderall',
+                manufacturer: 'Teva Pharmaceuticals USA, Inc.',
+                ndc: '57844-110',
+                application: 'ANDA040422',
+                original: true,
+              }),
+            ],
+          },
+          [SUNRISE_MIXED_SALTS, TEVA_ADDERALL, RYBELSUS],
+        ),
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'Adderall' });
+
+      const structured = result.structuredContent as {
+        meta: { fanOutKey: string };
+        shortage: Record<string, unknown> | null;
+      };
+      expect(structured.meta.fanOutKey).toBe(MIXED_SALTS);
+      // Sunrise's record is newer, but Teva's names the brand.
+      expect(structured.shortage).toEqual({
+        status: 'Current',
+        availability: 'Available',
+        product: 'ADDERALL',
+        company: 'Teva Pharmaceuticals USA, Inc.',
+        presentation: 'Adderall, Tablet, 2.5 mg; 2.5 mg; 2.5 mg; 2.5 mg (NDC 57844-110-01)',
+        namesInput: true,
+        total: 2,
+        statusCounts: [{ status: 'Current', count: 2 }],
+      });
+      expect(mockQuery.mock.calls.find(([e]) => e === 'drug/shortages')?.[1]).toEqual({
+        search: `generic_name:"${MIXED_SALTS}" OR openfda.generic_name:"${MIXED_SALTS}"`,
+        sort: 'update_date:desc',
+        limit: 100,
+      });
+      const text = textOf(result.content);
+      expect(text).toContain('**Product:** ADDERALL | **Company:** Teva Pharmaceuticals USA, Inc.');
+      expect(text).toContain('**Records:** 2 — by status: Current 2');
+      expect(text).not.toContain('No shortage record names');
+    });
+
+    it('sodium chloride: counts a record either field matches, a premix in the diluent included', async () => {
+      mockQuery.mockImplementation(
+        serveWithFeed({}, [EUGIA_DEXMEDETOMIDINE, DIANEAL, SUNRISE_MIXED_SALTS]),
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'sodium chloride' });
+
+      // The premix is the newest match; no precision filter drops it.
+      expect((result.structuredContent as { shortage: unknown }).shortage).toEqual({
+        status: 'Current',
+        availability: 'Available',
+        product: 'DEXMEDETOMIDINE HYDROCHLORIDE',
+        company: 'Eugia US LLC',
+        presentation: 'Dexmedetomidine Hydrochloride, Injection, 4 ug/1 mL (NDC 55150-296-10)',
+        namesInput: true,
+        total: 2,
+        statusCounts: [
+          { status: 'Current', count: 1 },
+          { status: 'To Be Discontinued', count: 1 },
+        ],
+      });
+      expect(textOf(result.content)).toContain(
+        '**Records:** 2 — by status: Current 1, To Be Discontinued 1',
+      );
+    });
+
+    it('names both searched fields when no record matches, on both surfaces', async () => {
+      mockQuery.mockImplementation(serveWithFeed({}, [RYBELSUS, DIANEAL]));
+
+      const result = await runToolContract(drugProfileTool, {
+        drug: 'lidocaine and epinephrine',
+      });
+
+      const structured = result.structuredContent as { shortage: unknown; degraded: unknown[] };
+      expect(structured.shortage).toBeNull();
+      expect(structured.degraded).toEqual([]);
+      const text = textOf(result.content);
+      expect(text).toContain(
+        '## Shortage\nNo drug/shortages record matches the fan-out key in generic_name or openfda.generic_name. Records naming the drug another way are not covered; openfda_search_drug_shortages searches any field.',
+      );
+      expect(text).not.toContain('Not currently listed');
+    });
+
+    it('describes the shortage match in both fields, and a null section as no match', () => {
+      const { shortage, degraded } = drugProfileTool.output.shape;
+      expect(shortage.description).toContain('generic_name or openfda.generic_name');
+      expect(shortage.description).not.toContain('none on record');
+      expect(shortage.unwrap().shape.total.description).toContain(
+        'generic_name or openfda.generic_name',
+      );
+      expect(degraded.description).not.toContain('genuinely has no FDA record');
     });
   });
 
