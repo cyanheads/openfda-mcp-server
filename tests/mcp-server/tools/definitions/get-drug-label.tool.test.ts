@@ -1033,10 +1033,11 @@ describe('openfda_get_drug_label', () => {
       it('measures the page on its records, never on the literals content[] adds', async () => {
         const big = { ...record, boxed_warning: ['B'.repeat(30_000)] };
         const bytesOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+        // Copies, so a record rewritten in place fails the checks against the originals.
         const page = (results: Record<string, unknown>[]) =>
           mockQuery.mockResolvedValueOnce({
             meta: { total: 1, skip: 0, limit: 1, lastUpdated: '2026-01-01' },
-            results,
+            results: structuredClone(results),
           });
         const call = (sections?: string[]) =>
           getDrugLabelTool.handler(

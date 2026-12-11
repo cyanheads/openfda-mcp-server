@@ -740,9 +740,10 @@ describe('openfda_search_drug_shortages', () => {
     };
 
     it('prefixes every openfda leaf, the record labels and cross-link line unchanged, on both surfaces', async () => {
+      // A copy, so a record renamed in place fails the structuredContent check below.
       mockQuery.mockResolvedValue({
         meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-12-09' },
-        results: [CARDIOPLEGIC_SHORTAGE],
+        results: [structuredClone(CARDIOPLEGIC_SHORTAGE)],
       });
 
       const result = await runToolContract(searchDrugShortagesTool, {
