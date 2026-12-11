@@ -4,7 +4,7 @@ description: Query discipline for the openfda_* tools — gates that stop false 
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.5"
+  version: "1.6"
 ---
 
 ## Scope
