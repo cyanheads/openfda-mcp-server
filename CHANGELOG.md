@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.3](changelog/0.11.x/0.11.3.md) — 2026-12-11
+
+Drug profiles find shortages the feed words differently, count intervals fill empty periods with 0, label text renders as code literals, shortage records label linked-label fields, and describe_fields catalogs 36 more device and shortage fields.
+
 ## [0.11.2](changelog/0.11.x/0.11.2.md) — 2026-12-06
 
 Adds sortAs field metadata, 30 catalog fields, date-interval rollups on openfda_count_values, sql alias and SELECT-list UNNEST guidance on openfda_dataframe_query, opt-in usage reports, and fixes for label outline counts, NSDE formatting, array-tie SQL, and skip validation.
