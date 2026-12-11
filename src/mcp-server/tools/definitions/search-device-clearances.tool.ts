@@ -163,8 +163,13 @@ const CLASSIFICATION_CANVAS_SCHEMA = stagedColumns([
   'unclassified_reason',
 ]);
 
+/**
+ * The 510(k) and PMA no-match hint, one sentence true on both: `device/510k`
+ * matches `advisory_committee_description` only as its whole Title Case value,
+ * while `device/pma` matches any case or word of it.
+ */
 const CLEARANCES_EMPTY_HINT =
-  'No matching device clearances found. Try broadening the search — use applicant, product_code, advisory_committee_description, or openfda.device_name fields.';
+  'No matching device clearances found. Try broadening the search — use applicant, product_code, advisory_committee_description, or openfda.device_name fields. advisory_committee_description is stored Title Case (advisory_committee_description:"Cardiovascular"); 510(k) matches only the whole value in that case.';
 
 /**
  * What each `pathway` reads: the endpoint; the keys that tell its records apart,
@@ -227,7 +232,7 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
     search: searchExpression()
       .optional()
       .describe(
-        `openFDA search query, e.g. applicant:"medtronic", advisory_committee_description:"cardiovascular", product_code:"DXN", openfda.device_name:"catheter"; on classification, device_class:"3" or submission_type_id:"4" (510(k) exempt). Omit to browse newest first (unsorted on classification). ${SEARCH_SYNTAX_NOTE}`,
+        `openFDA search query, e.g. applicant:"medtronic", advisory_committee_description:"Cardiovascular", product_code:"DXN", openfda.device_name:"catheter"; on classification, device_class:"3" or submission_type_id:"4" (510(k) exempt). Omit to browse newest first (unsorted on classification). ${SEARCH_SYNTAX_NOTE}`,
       ),
     sort: sortExpression()
       .optional()

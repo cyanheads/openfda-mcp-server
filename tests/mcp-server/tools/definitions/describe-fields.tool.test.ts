@@ -428,6 +428,95 @@ describe('openfda_describe_fields', () => {
     });
   });
 
+  /**
+   * #136 — the 510(k) and PMA fields a review-time, panel, or supplement question
+   * needs: every field reaches both surfaces, and one field per count and sort
+   * form shows its expression in each.
+   */
+  describe.each<[string, number, [string, string, string | null, string | null][]]>([
+    [
+      'device/510k',
+      19,
+      [
+        ['date_received', 'date', 'date_received', 'date_received'],
+        ['advisory_committee', 'string', 'advisory_committee.exact', 'advisory_committee.exact'],
+        ['country_code', 'string', 'country_code', 'country_code'],
+        ['decision_description', 'string', null, null],
+      ],
+    ],
+    [
+      'device/pma',
+      18,
+      [
+        ['supplement_number', 'string', 'supplement_number', 'supplement_number'],
+        ['supplement_type', 'string', 'supplement_type.exact', 'supplement_type.exact'],
+        ['supplement_reason', 'string', null, null],
+        ['openfda.device_class', 'string', 'openfda.device_class', 'openfda.device_class'],
+      ],
+    ],
+  ])('%s (#136)', (endpoint, total, rows) => {
+    it(`lists ${total} fields with countAs and sortAs on both surfaces`, async () => {
+      const result = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint }),
+        ctx,
+      );
+      const fields = result.groups.flatMap((g) => g.fields);
+      expect(fields).toHaveLength(total);
+
+      const text = textOf(describeFieldsTool.format!(result));
+      for (const [path, type, countAs, sortAs] of rows) {
+        expect(
+          fields.find((f) => f.path === path),
+          path,
+        ).toMatchObject({ type, countAs, sortAs });
+        const countCell = countAs === null ? 'not countable' : `\`${countAs}\``;
+        const sortCell = sortAs === null ? 'not sortable' : `\`${sortAs}\``;
+        expect(text).toContain(`| \`${path}\` | ${type} | ${countCell} | ${sortCell} |`);
+      }
+      for (const field of fields) expect(text).toContain(`| \`${field.path}\` | ${field.type} |`);
+    });
+  });
+
+  /**
+   * drug/shortages harmonized openfda leaves: every field reaches both surfaces,
+   * and one field per count and sort form shows its expression in each, so
+   * openfda_search_drug_shortages callers can find openfda.generic_name.
+   */
+  it('lists 33 drug/shortages fields with the openfda leaves on both surfaces', async () => {
+    const result = await describeFieldsTool.handler(
+      describeFieldsTool.input.parse({ endpoint: 'drug/shortages' }),
+      ctx,
+    );
+    const fields = result.groups.flatMap((g) => g.fields);
+    expect(fields).toHaveLength(33);
+
+    const text = textOf(describeFieldsTool.format!(result));
+    const rows: [string, string, string, string][] = [
+      ['status', 'string', 'status', 'status'],
+      [
+        'openfda.generic_name',
+        'string',
+        'openfda.generic_name.exact',
+        'openfda.generic_name.exact',
+      ],
+      ['openfda.package_ndc', 'string', 'openfda.package_ndc.exact', 'openfda.package_ndc.exact'],
+    ];
+    for (const [path, type, countAs, sortAs] of rows) {
+      expect(
+        fields.find((f) => f.path === path),
+        path,
+      ).toMatchObject({ type, countAs, sortAs });
+      expect(text).toContain(`| \`${path}\` | ${type} | \`${countAs}\` | \`${sortAs}\` |`);
+    }
+    for (const field of fields) expect(text).toContain(`| \`${field.path}\` | ${field.type} |`);
+
+    const orClause = 'generic_name:"ORAL SEMAGLUTIDE" OR openfda.generic_name:"ORAL SEMAGLUTIDE"';
+    expect(fields.find((f) => f.path === 'openfda.generic_name')?.note).toContain(orClause);
+    expect(text).toMatch(
+      /^\| `openfda\.generic_name` \| string \| `openfda\.generic_name\.exact` \| `openfda\.generic_name\.exact` \| [^|]*generic_name:"ORAL SEMAGLUTIDE" OR openfda\.generic_name:"ORAL SEMAGLUTIDE"[^|]*\|$/m,
+    );
+  });
+
   // Issue #16 — the count-only endpoints exposed by openfda_count_values now have
   // field catalogs, so openfda_describe_fields accepts them too.
   const countOnlyEndpoints: Array<[string, string]> = [

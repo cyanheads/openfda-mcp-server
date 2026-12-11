@@ -803,6 +803,51 @@ describe('openfda_search_device_clearances — classification pathway (#96)', ()
 });
 
 /*
+ * #132 — device/510k stores advisory_committee_description as a Title Case
+ * keyword, so "cardiovascular" matches nothing there; device/pma matches any
+ * case. The example and the shared 510(k)/PMA no-match hint give the stored case.
+ */
+describe('openfda_search_device_clearances — advisory_committee_description case (#132)', () => {
+  const HINT =
+    'No matching device clearances found. Try broadening the search — use applicant, product_code, advisory_committee_description, or openfda.device_name fields. advisory_committee_description is stored Title Case (advisory_committee_description:"Cardiovascular"); 510(k) matches only the whole value in that case.';
+
+  beforeEach(() => {
+    mockQuery.mockReset();
+    vi.mocked(getOpenFdaService).mockReturnValue({ query: mockQuery } as never);
+  });
+
+  it('gives the stored case in the search example', () => {
+    const { description } = searchDeviceClearancesTool.input.shape.search;
+    expect(description).toContain('advisory_committee_description:"Cardiovascular"');
+    expect(description).not.toContain('"cardiovascular"');
+  });
+
+  it.each([
+    [
+      '510k',
+      'Key searchable fields for device/510k: k_number, decision_code, decision_date, clearance_type, applicant, device_name.',
+    ],
+    [
+      'pma',
+      'Key searchable fields for device/pma: pma_number, decision_date, decision_code, applicant, product_code, advisory_committee.',
+    ],
+  ] as const)(
+    'names the stored case when nothing matched on %s, on both surfaces',
+    async (pathway, fieldHint) => {
+      serve([]);
+      const result = await runToolContract(searchDeviceClearancesTool, {
+        pathway,
+        search: 'advisory_committee_description:"cardiovascular"',
+      });
+
+      const { notice } = result.structuredContent as { notice?: string };
+      expect(notice).toContain(`${HINT} ${fieldHint}`);
+      expect(contractText(result)).toContain(`> ${notice}`);
+    },
+  );
+});
+
+/*
  * #97 — the cursor on every pathway. The token itself is tabled in
  * pagination-cursor.test.ts and the shared handler contract in
  * pagination-contract.test.ts; these prove what differs by pathway: the endpoint

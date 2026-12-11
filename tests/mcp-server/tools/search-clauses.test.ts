@@ -576,7 +576,7 @@ describe('findConjoinedArrayClauses', () => {
       'submissions.submission_type:"ORIG" AND submissions.review_priority:"PRIORITY"',
     ],
     ['device/510k', 'applicant:"medtronic"'],
-    ['device/510k', 'advisory_committee_description:"cardiovascular"'],
+    ['device/510k', 'advisory_committee_description:"Cardiovascular"'],
     ['device/510k', 'product_code:"DXN"'],
     ['device/510k', 'openfda.device_name:"catheter"'],
     ['drug/ndc', 'product_ndc:"0363-0218"'],

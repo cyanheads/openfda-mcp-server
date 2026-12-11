@@ -170,6 +170,54 @@ describe('field catalog', () => {
       ['device/udi', 'identifiers.issuing_agency', ['NDC/NHRIC']],
       ['device/510k', 'decision_date', ['stored YYYY-MM-DD', 'query as YYYYMMDD']],
       ['device/pma', 'decision_date', ['stored YYYY-MM-DD', 'query as YYYYMMDD']],
+      /**
+       * #132 — on device/510k the panel name is a keyword: "cardiovascular",
+       * "CARDIOVASCULAR", and "Plastic Surgery" answer 404, "Cardiovascular"
+       * matches. The uppercase code keywords miss in lowercase on both
+       * pathways (probed 2026-12-11).
+       */
+      [
+        'device/510k',
+        'advisory_committee_description',
+        [
+          'Name of the advisory_committee panel',
+          'not review_advisory_committee, the panel that reviewed the submission',
+          'Title Case',
+          '"Cardiovascular" matches',
+          '"cardiovascular" and "CARDIOVASCULAR" match nothing',
+          '"Plastic Surgery" misses "General, Plastic Surgery"',
+        ],
+      ],
+      [
+        'device/510k',
+        'product_code',
+        ['stored uppercase', 'product_code:"DXN"', '"dxn" matches nothing'],
+      ],
+      [
+        'device/pma',
+        'pma_number',
+        ['stored uppercase', 'pma_number:"P980040"', '"p980040" matches nothing'],
+      ],
+      [
+        'device/pma',
+        'product_code',
+        ['stored uppercase', 'product_code:"LPB"', '"lpb" matches nothing'],
+      ],
+      [
+        'device/pma',
+        'decision_code',
+        ['stored uppercase', '"APPR"', '"OK30"', '"appr" matches nothing'],
+      ],
+      [
+        'device/pma',
+        'advisory_committee',
+        [
+          'stored uppercase',
+          'advisory_committee:"CV"',
+          '"cv" matches nothing',
+          'advisory_committee_description',
+        ],
+      ],
       ['tobacco/problem', 'date_submitted', ['stored MM/DD/YYYY', 'query as YYYYMMDD']],
       ['tobacco/problem', 'nonuser_affected', ['"No information provided"', '"Neither"']],
       ['device/covid19serology', 'date_performed', ['stored M/D/YYYY', 'query as YYYYMMDD']],
@@ -188,6 +236,9 @@ describe('field catalog', () => {
       ['drug/ndc', 'product_ndc', '10-digit'],
       ['device/event', 'source_type', '"Manufacturer"'],
       ['animalandveterinary/event', 'outcome.medical_status', '"Death"'],
+      // #132 — the field names the product code's panel, not the reviewing one.
+      ['device/510k', 'advisory_committee_description', 'Review panel'],
+      ['device/pma', 'advisory_committee', 'Review advisory committee'],
     ])(
       '%s %s no longer states the wrong meaning or zero-result example %s',
       (endpoint, path, stale) => {
@@ -795,12 +846,16 @@ describe('field catalog', () => {
       expect(sortExpression(sample('patient.patientweight', 'none'))).toBeNull();
     });
 
-    it('records the 15 fields whose single-key sortability diverges from countability', () => {
+    it('records exactly the 19 fields whose single-key sortability diverges from countability', () => {
       const divergent: Array<[string, string, Countable, Sortable]> = [
         ['drug/event', 'patient.patientweight', 'bare', 'none'],
+        ['drug/event', 'patient.patientonsetage', 'bare', 'none'],
         ['drug/event', 'patient.drug.actiondrug', 'bare', 'none'],
         ['drug/event', 'patient.drug.drugadditional', 'bare', 'none'],
         ['drug/label', 'openfda.is_original_packager', 'both', 'exact'],
+        ['drug/enforcement', 'event_id', 'bare', 'none'],
+        ['food/enforcement', 'event_id', 'bare', 'none'],
+        ['device/enforcement', 'event_id', 'bare', 'none'],
         ['drug/orangebook', 'approved_prior_to_1982', 'bare', 'none'],
         ['drug/orangebook', 'products.reference_listed_drug', 'bare', 'none'],
         ['drug/orangebook', 'products.reference_standard', 'bare', 'none'],
@@ -819,6 +874,11 @@ describe('field catalog', () => {
           sortable,
         });
       }
+      const cataloged = allEntries()
+        .filter(({ field }) => field.countable !== field.sortable)
+        .map(({ endpoint, field }) => `${endpoint} ${field.path}`)
+        .sort();
+      expect(cataloged).toEqual(divergent.map(([endpoint, path]) => `${endpoint} ${path}`).sort());
     });
 
     it('accepts the recorded sort expression', () => {
@@ -956,6 +1016,185 @@ describe('field catalog', () => {
     });
   });
 
+  // #132 + #136 — device/510k and device/pma, which openfda_search_device_clearances reads.
+  describe('device/510k and device/pma (#132, #136)', () => {
+    it('keeps the six fields the 510(k) and PMA empty-result hints name', () => {
+      expect(formatFieldHint('device/510k')).toContain(
+        'device/510k: k_number, decision_code, decision_date, clearance_type, applicant, device_name.',
+      );
+      expect(formatFieldHint('device/pma')).toContain(
+        'device/pma: pma_number, decision_date, decision_code, applicant, product_code, advisory_committee.',
+      );
+    });
+
+    /**
+     * #136 — each count form probed as count=<f> and count=<f>.exact, each sort
+     * form as a single-key sort=<form>:desc whose top record carried the maximum
+     * value (2026-12-11). None diverges between count and sort.
+     */
+    it.each<[string, string, FieldEntry['type'], Countable, Sortable]>([
+      ['device/510k', 'date_received', 'date', 'bare', 'bare'],
+      ['device/510k', 'decision_description', 'string', 'none', 'none'],
+      ['device/510k', 'statement_or_summary', 'string', 'exact', 'exact'],
+      ['device/510k', 'review_advisory_committee', 'string', 'bare', 'bare'],
+      ['device/510k', 'advisory_committee', 'string', 'exact', 'exact'],
+      ['device/510k', 'third_party_flag', 'string', 'bare', 'bare'],
+      ['device/510k', 'expedited_review_flag', 'string', 'exact', 'exact'],
+      ['device/510k', 'country_code', 'string', 'both', 'both'],
+      ['device/510k', 'openfda.device_class', 'string', 'bare', 'bare'],
+      ['device/510k', 'openfda.regulation_number', 'string', 'exact', 'exact'],
+      ['device/pma', 'supplement_number', 'string', 'bare', 'bare'],
+      ['device/pma', 'supplement_type', 'string', 'exact', 'exact'],
+      ['device/pma', 'supplement_reason', 'string', 'none', 'none'],
+      ['device/pma', 'date_received', 'date', 'bare', 'bare'],
+      ['device/pma', 'expedited_review_flag', 'string', 'bare', 'bare'],
+      ['device/pma', 'docket_number', 'string', 'bare', 'bare'],
+      ['device/pma', 'trade_name', 'string', 'exact', 'exact'],
+      ['device/pma', 'generic_name', 'string', 'exact', 'exact'],
+      ['device/pma', 'advisory_committee_description', 'string', 'exact', 'exact'],
+      ['device/pma', 'openfda.device_name', 'string', 'exact', 'exact'],
+      ['device/pma', 'openfda.regulation_number', 'string', 'exact', 'exact'],
+      ['device/pma', 'openfda.device_class', 'string', 'bare', 'bare'],
+    ])(
+      '%s catalogs %s as %s (count: %s, sort: %s)',
+      (endpoint, path, type, countable, sortable) => {
+        expect(entryAt(endpoint, path)).toMatchObject({ type, countable, sortable });
+      },
+    );
+
+    it.each<[string, string, string[]]>([
+      [
+        'device/510k',
+        'date_received',
+        [
+          'stored YYYY-MM-DD',
+          'query as YYYYMMDD',
+          '[20260101 TO 20261231]',
+          'decision_date is the review time',
+        ],
+      ],
+      ['device/510k', 'decision_description', ['"Substantially Equivalent"', 'search only']],
+      ['device/510k', 'statement_or_summary', ['"Summary"', '"Statement"', 'or empty']],
+      [
+        'device/510k',
+        'review_advisory_committee',
+        [
+          'panel that reviewed the submission',
+          'stored uppercase',
+          '"cv" matches nothing',
+          'can differ from advisory_committee',
+        ],
+      ],
+      [
+        'device/510k',
+        'advisory_committee',
+        [
+          "product code's panel",
+          'named by advisory_committee_description',
+          'any case matches',
+          'review_advisory_committee',
+        ],
+      ],
+      [
+        'device/510k',
+        'third_party_flag',
+        ['"Y" or "N"', 'stored uppercase', '"y" matches nothing'],
+      ],
+      ['device/510k', 'expedited_review_flag', ['"Y" on very few records', 'empty on the rest']],
+      [
+        'device/510k',
+        'country_code',
+        ['stored uppercase', 'country_code:"US"', '"us" matches nothing'],
+      ],
+      [
+        'device/510k',
+        'openfda.device_class',
+        ['"1"', '"2"', '"3"', '"U" (unclassified)', '"N" (not classified)'],
+      ],
+      ['device/510k', 'openfda.regulation_number', ['CFR regulation', '"880.6250"']],
+      [
+        'device/pma',
+        'pma_number',
+        ['the original approval and every supplement to it', 'supplement_number tells them apart'],
+      ],
+      [
+        'device/pma',
+        'supplement_number',
+        [
+          '"S001"',
+          '"s001" matches nothing',
+          'Empty on an original approval',
+          '_missing_:supplement_number matches nothing',
+          'pma_number:P* AND NOT supplement_number:S*',
+        ],
+      ],
+      [
+        'device/pma',
+        'supplement_type',
+        ['"30-Day Notice"', '"Normal 180 Day Track"', 'supplement_type:"Original" matches nothing'],
+      ],
+      ['device/pma', 'supplement_reason', ['search only']],
+      ['device/pma', 'date_received', ['stored YYYY-MM-DD', 'query as YYYYMMDD']],
+      [
+        'device/pma',
+        'expedited_review_flag',
+        ['"Y" or "N"', 'stored uppercase', '"y" matches nothing', 'device/510k'],
+      ],
+      [
+        'device/pma',
+        'docket_number',
+        ['Federal Register docket', '"97M-0204"', 'empty on most records'],
+      ],
+      [
+        'device/pma',
+        'advisory_committee_description',
+        [
+          'Name of the advisory_committee panel',
+          '"Cardiovascular"',
+          'Any case and any word of it match here',
+          'unlike device/510k',
+        ],
+      ],
+      ['device/pma', 'openfda.device_name', ['"Intraocular Lens"']],
+      [
+        'device/pma',
+        'openfda.regulation_number',
+        ['CFR regulation', '"886.3600"', 'empty on most records'],
+      ],
+      [
+        'device/pma',
+        'openfda.device_class',
+        ['"1"', '"2"', '"3"', '"U" (unclassified)', '"f" (HDE', '"F" matches nothing'],
+      ],
+    ])('%s %s notes %j', (endpoint, path, fragments) => {
+      const note = entryAt(endpoint, path)?.note ?? '';
+      for (const fragment of fragments) expect(note).toContain(fragment);
+    });
+
+    it('answers the count and sort forms callers used to discover by a failed call', () => {
+      expect(countVerdict('device/510k', 'advisory_committee')).toEqual({
+        kind: 'wrong_form',
+        use: 'advisory_committee.exact',
+      });
+      expect(countVerdict('device/510k', 'review_advisory_committee.exact')).toEqual({
+        kind: 'wrong_form',
+        use: 'review_advisory_committee',
+      });
+      const none = countVerdict('device/510k', 'decision_description');
+      expect(none.kind).toBe('none');
+      if (none.kind !== 'none') return;
+      expect(none.alternatives).toContain('advisory_committee.exact');
+      expect(none.alternatives).not.toContain('decision_description');
+      expect(none.alternatives).not.toContain('decision_description.exact');
+
+      expect(sortVerdict('device/pma', 'supplement_type')).toEqual({
+        kind: 'wrong_form',
+        use: 'supplement_type.exact',
+      });
+      expect(sortVerdict('device/pma', 'supplement_reason').kind).toBe('none');
+    });
+  });
+
   // #119 — primary per-record identifiers and the shared endpoint → search-tool route map.
   describe('primary per-record identifiers and ENDPOINT_SEARCH_ROUTES (#119)', () => {
     const PRIMARY_IDS: ReadonlyArray<readonly [string, string, Countable, string | undefined]> = [
@@ -1073,6 +1312,131 @@ describe('field catalog', () => {
       expect(entryAt(ep, path)?.uniquePerRecord).toBeUndefined();
       expect(perRecordIdGuidance(ep, path)).toBeUndefined();
       expect(perRecordIdGuidance(ep, `${path}.exact`)).toBeUndefined();
+    });
+  });
+
+  /**
+   * drug/shortages harmonized openfda leaves — every leaf the feed's linked
+   * records carry, each count form probed as count=<f> and count=<f>.exact, each
+   * sort form as a single-key sort=<form>:desc (2026-12-11). None diverges
+   * between count and sort.
+   */
+  describe('drug/shortages openfda cross-references', () => {
+    it('keeps the six fields the shortage empty-result hint names', () => {
+      expect(formatFieldHint('drug/shortages')).toContain(
+        'drug/shortages: generic_name, status, therapeutic_category, dosage_form, company_name, presentation.',
+      );
+    });
+
+    it('appends the openfda leaves to the OpenFDA cross-references group', () => {
+      const group = getFieldGroups('drug/shortages')?.find(
+        (g) => g.label === 'OpenFDA cross-references',
+      );
+      expect(group?.fields.map((f) => f.path)).toEqual([
+        'openfda.brand_name',
+        'openfda.product_ndc',
+        'openfda.rxcui',
+        'openfda.spl_set_id',
+        'openfda.generic_name',
+        'openfda.substance_name',
+        'openfda.manufacturer_name',
+        'openfda.application_number',
+        'openfda.package_ndc',
+        'openfda.spl_id',
+        'openfda.unii',
+        'openfda.route',
+        'openfda.product_type',
+        'openfda.pharm_class_epc',
+        'openfda.pharm_class_moa',
+        'openfda.pharm_class_pe',
+        'openfda.pharm_class_cs',
+        'openfda.nui',
+      ]);
+    });
+
+    it.each<[string, FieldEntry['type'], Countable, Sortable, string[]]>([
+      ['openfda.brand_name', 'string', 'exact', 'exact', ['brand name']],
+      ['openfda.product_ndc', 'string', 'exact', 'exact', ['product NDC']],
+      ['openfda.rxcui', 'string', 'exact', 'exact', ['RxCUI']],
+      ['openfda.spl_set_id', 'string', 'exact', 'exact', ['SPL set ID']],
+      [
+        'openfda.generic_name',
+        'string',
+        'exact',
+        'exact',
+        [
+          '"ORAL SEMAGLUTIDE"',
+          '"Semaglutide Tablet"',
+          'combinations, salts, and formulations its own way',
+          'generic_name:"ORAL SEMAGLUTIDE" OR openfda.generic_name:"ORAL SEMAGLUTIDE"',
+          'openfda block only when openFDA linked it to a label',
+          'a miss on openfda.* alone does not show the drug is absent',
+        ],
+      ],
+      ['openfda.substance_name', 'string', 'exact', 'exact', ['Active ingredient']],
+      [
+        'openfda.manufacturer_name',
+        'string',
+        'exact',
+        'exact',
+        ['Labeler', 'can differ from company_name'],
+      ],
+      [
+        'openfda.application_number',
+        'string',
+        'exact',
+        'exact',
+        ['NDA, ANDA, or BLA', 'openfda_search_drug_approvals'],
+      ],
+      [
+        'openfda.package_ndc',
+        'string',
+        'exact',
+        'exact',
+        ['package_ndc names the presentation in shortage'],
+      ],
+      ['openfda.spl_id', 'string', 'exact', 'exact', ['unlike openfda.spl_set_id']],
+      ['openfda.unii', 'string', 'exact', 'exact', ['UNII', 'other/substance']],
+      ['openfda.route', 'string', 'exact', 'exact', ['"INTRAVENOUS"', '"ORAL"']],
+      [
+        'openfda.product_type',
+        'string',
+        'exact',
+        'exact',
+        ['"HUMAN PRESCRIPTION DRUG"', '"HUMAN OTC DRUG"'],
+      ],
+      [
+        'openfda.pharm_class_epc',
+        'string',
+        'exact',
+        'exact',
+        ['Established pharmacologic class', '[EPC]'],
+      ],
+      ['openfda.pharm_class_moa', 'string', 'exact', 'exact', ['Mechanism of action', '[MoA]']],
+      ['openfda.pharm_class_pe', 'string', 'exact', 'exact', ['Physiologic effect', '[PE]']],
+      ['openfda.pharm_class_cs', 'string', 'exact', 'exact', ['Chemical structure', '[CS]']],
+      ['openfda.nui', 'string', 'exact', 'exact', ['NUI']],
+    ])('catalogs %s as %s (count: %s, sort: %s)', (path, type, countable, sortable, fragments) => {
+      const entry = entryAt('drug/shortages', path);
+      expect(entry).toMatchObject({ type, countable, sortable });
+      for (const fragment of fragments) expect(entry?.note, path).toContain(fragment);
+
+      expect(countVerdict('drug/shortages', `${path}.exact`)).toEqual({ kind: 'countable' });
+      expect(countVerdict('drug/shortages', path)).toEqual({
+        kind: 'wrong_form',
+        use: `${path}.exact`,
+      });
+      expect(sortVerdict('drug/shortages', `${path}.exact`)).toEqual({ kind: 'sortable' });
+      expect(sortVerdict('drug/shortages', path)).toEqual({
+        kind: 'wrong_form',
+        use: `${path}.exact`,
+      });
+    });
+
+    it('keeps table delimiters and HTML out of every drug/shortages note', () => {
+      for (const field of fieldsOf('drug/shortages')) {
+        expect(field.note, field.path).not.toMatch(/[|<>]/);
+      }
     });
   });
 
