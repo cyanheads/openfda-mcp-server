@@ -701,7 +701,7 @@ const CASES: Array<{ name: string; format: (r: never) => { text: string }[]; res
           },
           boxed_warning: [`BOXED-MARKER ${'x'.repeat(1500)}`],
           spl_product_data_elements: ['SPLDATA-MARKER'],
-          // Prose that looks like markup stays verbatim; only *_table keys render.
+          // Markup-like prose rides as a code literal; only *_table keys render as tables.
           inactive_ingredient: ['Inactive Ingredients <paragraph>WATER-MARKER <E050800>'],
           dosage_and_administration_table: [WARFARIN_DOSING],
           drug_interactions_table: [FOOTNOTE_REF, LIST_IN_CELL],
@@ -835,8 +835,10 @@ function mapStrings(
 }
 
 /**
- * `openfda_get_drug_label` renders every label section verbatim and multi-line by
- * design, so only the leaves its header lines carry are rewritten there.
+ * `openfda_get_drug_label` renders every label section as a Markdown table or a
+ * code literal, fenced when it holds a line break, so its breaks are kept by
+ * design and only the leaves its header lines carry are rewritten there; the
+ * literals are pinned in `get-drug-label.tool.test.ts`.
  */
 const LABEL_HEADER_LEAF = /^\[\d+\]\.(?:openfda|set_id|effective_time)\b/;
 

@@ -964,25 +964,115 @@ describe('openfda_get_drug_label', () => {
       expect(text).toContain('9012');
     });
 
-    it('passes prose sections through verbatim, literal angle brackets included (#45)', () => {
+    /**
+     * #134 — every value the section loop renders outside the `*_table` renderer
+     * rides as a code literal: a span for one line, a fenced block for a value
+     * holding a line break. A CommonMark parse reads each back byte for byte,
+     * where the label's own text would otherwise render as Markdown.
+     */
+    describe('prose sections as code literals (#134)', () => {
+      // An angle-bracket ingredient code, which a parse reads as an HTML tag and drops.
       const inactive =
-        'Inactive Ingredients <paragraph>Aminomethyl Propanol, Carbomer, [Aqua], Thyme Leaf oil. <E050800>';
-      const dosage = 'Take *1 tablet* daily; adjust by INR &#x2265; 2.';
-      const text = textOf(
-        getDrugLabelTool.format!({
-          meta: { total: 1, skip: 0, limit: 5, lastUpdated: '' },
-          kind: 'full',
-          results: [
-            {
-              openfda: { brand_name: ['Prose'] },
-              inactive_ingredient: [inactive],
-              dosage_and_administration: [dosage, 'Second paragraph.'],
-            },
-          ],
-        }),
-      );
-      expect(text).toContain(`**Inactive ingredient:**\n${inactive}`);
-      expect(text).toContain(`**Dosage and administration:**\n${dosage}\nSecond paragraph.`);
+        'Inactive ingredients Carbomer, Glycerin, Water [Aqua], Thyme (Thymus vulgaris) Leaf oil , Triethanolamine. <E050800>';
+      // Brackets before a parenthesized descriptor, which a parse reads as a link.
+      const chemical =
+        'The chemical name for rosuvastatin calcium is bis[(E)-7-[4-(4-fluorophenyl)-6-isopropyl-2-[methyl(methylsulfonyl)amino] pyrimidin-5-yl](3R,5S)-3,5-dihydroxyhept-6-enoic acid] calcium salt.';
+      // Paired footnote markers, which a parse reads as emphasis.
+      const footnoted =
+        '(see INDICATIONS AND USAGE ). *Efficacy for this organism was studied in fewer than 10 infections. Staphylococcus aureus*';
+      // A backtick run as long as a code fence.
+      const backticks = 'Store at ```20 to 25°C``` and keep dry.';
+      // A character reference a parse decodes, and a backslash it consumes.
+      const escapes = 'Adjust to an INR &#x2265; 2 (see OCD\\, below).';
+      // Two strings, each opening with a list marker, joined by a line feed.
+      const dosage = ['1. INDICATIONS AND USAGE', '* Take one tablet daily.'];
+
+      const record = {
+        openfda: { brand_name: ['Prose'], generic_name: ['prose'] },
+        set_id: 'set-p',
+        id: 'id-p',
+        effective_time: '20260101',
+        version: '5',
+        inactive_ingredient: [inactive],
+        description: [chemical],
+        description_table: SUBSCRIPT_FORMULA,
+        clinical_pharmacology: [footnoted],
+        storage_and_handling: [backticks],
+        warnings: [escapes],
+        dosage_and_administration: dosage,
+      };
+
+      it('reads every value back exactly, header and table unchanged', () => {
+        const text = textOf(
+          getDrugLabelTool.format!({
+            meta: { total: 1, skip: 0, limit: 5, lastUpdated: '' },
+            kind: 'full',
+            results: [record],
+          }),
+        );
+        const html = renderCommonMark(text);
+
+        expect(codeLiteralsIn(html)).toEqual([
+          'id-p',
+          '5',
+          inactive,
+          chemical,
+          footnoted,
+          backticks,
+          escapes,
+          dosage.join('\n'),
+        ]);
+        expect(html).not.toMatch(/<(?:em|a|ol|ul)\b/);
+        expect(text).toContain(
+          '### Prose (prose)\n**Effective date:** 20260101\n**Set ID:** set-p (v5)\n**Brand name:** Prose\n**Generic name:** prose\n',
+        );
+        expect(text).toContain('**Description table:**\n\n| C\\_22H\\_29FO\\_5 | MW 392.47 |');
+        expect(text).toContain(`**Inactive ingredient:**\n\`${inactive}\``);
+      });
+
+      it('measures the page on its records, never on the literals content[] adds', async () => {
+        const big = { ...record, boxed_warning: ['B'.repeat(30_000)] };
+        const bytesOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+        const page = (results: Record<string, unknown>[]) =>
+          mockQuery.mockResolvedValueOnce({
+            meta: { total: 1, skip: 0, limit: 1, lastUpdated: '2026-01-01' },
+            results,
+          });
+        const call = (sections?: string[]) =>
+          getDrugLabelTool.handler(
+            getDrugLabelTool.input.parse({ search: 'set_id:"set-p"', limit: 1, sections }),
+            ctx,
+          );
+
+        // Under the budget: the record whole, the provider strings untouched.
+        page([record]);
+        const full = await call();
+        expect(full.kind).toBe('full');
+        expect(full.results).toEqual([record]);
+
+        // Over it: every figure is the serialized record, as before the literals.
+        page([big]);
+        const outline = await call();
+        expect(outline.kind).toBe('outline');
+        const prose = ['inactive_ingredient', 'description', 'storage_and_handling'] as const;
+        for (const name of prose) {
+          expect(outline.outline?.find((s) => s.name === name)?.bytes).toBe(bytesOf(big[name]));
+        }
+        expect(outline.page_labels?.[0]?.bytes).toBe(bytesOf(big));
+
+        // A selection over the budget states the projection's serialized size.
+        page([big]);
+        const picked = ['boxed_warning', 'inactive_ingredient'];
+        const selection = await call(picked);
+        const keys = ['openfda', 'set_id', 'id', 'effective_time', 'version', ...picked];
+        const projected = Object.fromEntries(
+          keys.map((key) => [key, big[key as keyof typeof big]]),
+        );
+        expect(selection.results).toEqual([projected]);
+        expect(getEnrichment(ctx).notice).toContain(
+          `Selection is ${recordBytes([projected])} bytes across 1 record(s)`,
+        );
+      });
     });
 
     describe('*_table sections (#45)', () => {
@@ -1072,8 +1162,14 @@ describe('openfda_get_drug_label', () => {
           }),
         );
         expect(text).toContain('**Description table:**\n\n| C\\_22H\\_29FO\\_5 | MW 392.47 |');
-        expect(text).toContain('**Odd table:**\n{"rows":2}');
-        expect(text).toContain('**Mixed table:**\n<table><tr><td>a</td></tr></table>\n7');
+        // The generic rendering is a code literal (#134): a span, or a fence for the joined array.
+        expect(codeLiteralsIn(renderCommonMark(text))).toEqual([
+          'id-w',
+          '4',
+          '{"rows":2}',
+          '<table><tr><td>a</td></tr></table>\n7',
+        ]);
+        expect(text).toContain('**Odd table:**\n`{"rows":2}`');
       });
 
       it('falls back to decoded text for a table string that does not parse', () => {
@@ -2108,7 +2204,7 @@ describe('openfda_get_drug_label', () => {
       expect(result.content).toEqual([
         {
           type: 'text',
-          text: '**1 total results** (returned: 1, skip: 0, limit: 5, kind: full) | Data updated: 2026-11-20\n\n### Aspirin (aspirin)\n**Manufacturer:** Bayer\n**Effective date:** 20260101\n**Set ID:** set-a (v2)\n**Brand name:** Aspirin\n**Generic name:** aspirin\n**Manufacturer name:** Bayer\n\n**Id:**\nid-a\n\n**Version:**\n2\n\n**Warnings:**\nShort.\n\n---\n',
+          text: '**1 total results** (returned: 1, skip: 0, limit: 5, kind: full) | Data updated: 2026-11-20\n\n### Aspirin (aspirin)\n**Manufacturer:** Bayer\n**Effective date:** 20260101\n**Set ID:** set-a (v2)\n**Brand name:** Aspirin\n**Generic name:** aspirin\n**Manufacturer name:** Bayer\n\n**Id:**\n`id-a`\n\n**Version:**\n`2`\n\n**Warnings:**\n`Short.`\n\n---\n',
         },
         {
           type: 'text',

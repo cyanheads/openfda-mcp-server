@@ -598,8 +598,11 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
       /**
        * Every label section present in the record, whole — `structuredContent`
        * carries the untrimmed record, so trimming here would desync the surfaces.
-       * `*_table` sections are SPL table markup and render as Markdown tables;
-       * prose sections pass through verbatim, multi-line, as the label's own text.
+       * `*_table` sections are SPL table markup and render as Markdown tables.
+       * Every other value — prose sections, `id`, `version` — is a
+       * {@link codeLiteral}, a fenced block when it holds a line break, so a
+       * CommonMark parse reads the label's own text back byte for byte instead
+       * of rendering its `<E050800>`, paired `*`, or `[…](…)` as Markdown.
        */
       for (const [key, value] of Object.entries(r)) {
         if (metaKeys.has(key) || value == null) continue;
@@ -614,7 +617,7 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
             ? JSON.stringify(value)
             : String(value);
         if (!text) continue;
-        lines.push(`\n**${humanizeField(key)}:**\n${text}`);
+        lines.push(`\n**${humanizeField(key)}:**\n${codeLiteral(text)}`);
       }
       lines.push('\n---\n');
     }
