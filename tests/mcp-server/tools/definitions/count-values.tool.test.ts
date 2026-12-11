@@ -586,7 +586,7 @@ describe('openfda_count_values', () => {
     const TALLY = { meta: { lastUpdated: '2026-11-20' }, results: [{ term: 'PFIZER', count: 3 }] };
     const EMPTY = { meta: { lastUpdated: '2026-11-20' }, results: [] };
     const TABLE =
-      '**1 terms** (total occurrences: 3) | Data updated: 2026-11-20\n\n| # | Term | Count |\n|---|------|-------|\n| 1 | PFIZER | 3 |';
+      '**1 term** (total occurrences: 3) | Data updated: 2026-11-20\n\n| # | Term | Count |\n|---|------|-------|\n| 1 | PFIZER | 3 |';
     const NESTED =
       'submissions.submission_type:"ORIG" AND submissions.application_docs.type:"Label"';
     const NESTED_NOTICE = `openFDA matches each clause against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.application_docs.type\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%' AND EXISTS (SELECT 1 FROM (SELECT unnest(from_json(s->'application_docs', '["json"]')) AS a) WHERE a->>'type' ILIKE '%Label%'))\`.`;
@@ -676,7 +676,7 @@ describe('openfda_count_values', () => {
         limit: 1,
       });
 
-      const notice = `Showing the top 1 terms by count; more distinct values exist. Raise limit (max 1000) or narrow with search. ${NESTED_NOTICE}`;
+      const notice = `Showing the top 1 term by count; more distinct values exist. Raise limit (max 1000) or narrow with search. ${NESTED_NOTICE}`;
       expect(result.structuredContent).toMatchObject({ truncated: true, shown: 1, notice });
       expect(texts(result).at(-1)).toContain(`> ${notice}`);
     });
@@ -1003,7 +1003,7 @@ describe('openfda_count_values', () => {
 
       const structured = result.structuredContent as { truncated?: boolean; notice?: string };
       expect(structured.truncated).toBe(true);
-      expect(structured.notice).toContain('Showing the top 1 terms by count');
+      expect(structured.notice).toContain('Showing the top 1 term by count');
       expect(structured.notice).toContain(
         'openfda_search_adverse_events (category: "drug", limit: 1)',
       );
@@ -1058,6 +1058,7 @@ describe('openfda_count_values', () => {
         [
           { term: '2023-12', count: 12 },
           { term: '2024-01', count: 10 },
+          { term: '2024-02', count: 0 },
           { term: '2024-03', count: 5 },
           { term: '2024-04', count: 25 },
         ],

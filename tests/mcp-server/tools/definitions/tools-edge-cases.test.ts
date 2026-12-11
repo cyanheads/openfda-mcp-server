@@ -1495,7 +1495,7 @@ describe('record headings and list items stay on one line (#67)', () => {
             results: [{ term: 'NAUSEA', count: 3 }],
           }),
         ),
-      ['**1 terms** (total occurrences: 3) | Data updated: 2026-07-31 # x'],
+      ['**1 term** (total occurrences: 3) | Data updated: 2026-07-31 # x'],
     ],
     [
       'drug label — manufacturer, set ID, and openfda lines',

@@ -13,7 +13,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { resetServerConfig } from '@/config/server-config.js';
 import { countValuesTool } from '@/mcp-server/tools/definitions/count-values.tool.js';
 import { initOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { textOfResult } from '../../../helpers/content.js';
+import { textOf, textOfResult } from '../../../helpers/content.js';
 import { NO_MATCHES } from '../../../helpers/upstream-responses.js';
 
 const http = createFetchMock();
@@ -871,5 +871,548 @@ describe('openfda_count_values — interval rollups (#122)', () => {
       interval: 'year',
       termCount: 0,
     });
+  });
+});
+
+/**
+ * #133 — openFDA sends only non-empty days on a date count, and every one of
+ * them (it ignores `limit` there), so a period it sent no bucket for had no
+ * records. The rollup emits it as 0 between the first and last period with
+ * records, and `limit` and the truncation notice count calendar periods.
+ */
+describe('openfda_count_values — empty periods in an interval rollup (#133)', () => {
+  /**
+   * `drug/event` `receivedate` for the issue's semaglutide search, as openFDA
+   * answered it (dataset 2026-10-28): 13 days, none in April–June 2020.
+   */
+  const SEMAGLUTIDE_DAYS = [
+    { time: '20200227', count: 1 },
+    { time: '20200730', count: 1 },
+    { time: '20200812', count: 1 },
+    { time: '20201002', count: 2 },
+    { time: '20201016', count: 1 },
+    { time: '20201105', count: 1 },
+    { time: '20201213', count: 1 },
+    { time: '20201231', count: 1 },
+    { time: '20210223', count: 1 },
+    { time: '20210224', count: 1 },
+    { time: '20210311', count: 1 },
+    { time: '20210312', count: 1 },
+    { time: '20210330', count: 1 },
+  ];
+  const SEMAGLUTIDE_SEARCH =
+    'patient.drug.openfda.generic_name:"semaglutide" AND patient.reaction.reactionmeddrapt.exact:("Suicidal ideation" OR "Suicide attempt") AND receivedate:[20200101 TO 20210331]';
+
+  const daysResponse = (rows: Record<string, unknown>[]) => () =>
+    Response.json({ meta: { last_updated: '2026-10-28' }, results: rows });
+
+  /** The `format()` body: header, blank line, then one table row per term. */
+  const body = (header: string, rows: [string, number][]) =>
+    [
+      header,
+      '',
+      '| # | Term | Count |',
+      '|---|------|-------|',
+      ...rows.map(([term, count], i) => `| ${i + 1} | ${term} | ${count} |`),
+    ].join('\n');
+
+  const run = (args: Record<string, unknown>) =>
+    runToolContract(countValuesTool, { endpoint: 'drug/event', count: 'receivedate', ...args });
+
+  beforeAll(() => {
+    initOpenFdaService();
+  });
+
+  beforeEach(() => {
+    http.reset();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('emits the empty quarter as 0 and counts it, on both surfaces (the repro at limit 10)', async () => {
+    http.route({ match: () => true, respond: daysResponse(SEMAGLUTIDE_DAYS) });
+
+    const result = await run({ search: SEMAGLUTIDE_SEARCH, interval: 'quarter', limit: 10 });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual({
+      meta: { lastUpdated: '2026-10-28' },
+      results: [
+        { term: '2020Q1', count: 1 },
+        { term: '2020Q2', count: 0 },
+        { term: '2020Q3', count: 2 },
+        { term: '2020Q4', count: 6 },
+        { term: '2021Q1', count: 5 },
+      ],
+      interval: 'quarter',
+      termCount: 5,
+    });
+    expect(textOf(result.content, 0)).toBe(
+      body('**5 terms** (total occurrences: 14) | Interval: quarter | Data updated: 2026-10-28', [
+        ['2020Q1', 1],
+        ['2020Q2', 0],
+        ['2020Q3', 2],
+        ['2020Q4', 6],
+        ['2021Q1', 5],
+      ]),
+    );
+  });
+
+  it('keeps an empty quarter at the oldest edge of the limit window, counted toward limit', async () => {
+    http.route({ match: () => true, respond: daysResponse(SEMAGLUTIDE_DAYS) });
+
+    const result = await run({ search: SEMAGLUTIDE_SEARCH, interval: 'quarter', limit: 4 });
+
+    const notice =
+      'Showing the most recent 4 quarters of the 5 quarters counted. Raise limit (max 1000) or narrow search to at most 4 quarters to list every one.';
+    expect(result.structuredContent).toEqual({
+      meta: { lastUpdated: '2026-10-28' },
+      results: [
+        { term: '2020Q2', count: 0 },
+        { term: '2020Q3', count: 2 },
+        { term: '2020Q4', count: 6 },
+        { term: '2021Q1', count: 5 },
+      ],
+      interval: 'quarter',
+      termCount: 4,
+      truncated: true,
+      shown: 4,
+      cap: 4,
+      notice,
+    });
+    expect(textOf(result.content, 0)).toBe(
+      body('**4 terms** (total occurrences: 13) | Interval: quarter | Data updated: 2026-10-28', [
+        ['2020Q2', 0],
+        ['2020Q3', 2],
+        ['2020Q4', 6],
+        ['2021Q1', 5],
+      ]),
+    );
+    expect(textOfResult(result)).toContain(notice);
+  });
+
+  it('names calendar quarters in the notice when the empty one falls outside the window (the repro at limit 3)', async () => {
+    http.route({ match: () => true, respond: daysResponse(SEMAGLUTIDE_DAYS) });
+
+    const result = await run({ search: SEMAGLUTIDE_SEARCH, interval: 'quarter', limit: 3 });
+
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.results).toEqual([
+      { term: '2020Q3', count: 2 },
+      { term: '2020Q4', count: 6 },
+      { term: '2021Q1', count: 5 },
+    ]);
+    expect(structured.termCount).toBe(3);
+    expect(structured.truncated).toBe(true);
+    expect(structured.truncationCeiling).toBeUndefined();
+    expect(structured.notice).toBe(
+      'Showing the most recent 3 quarters of the 5 quarters counted. Raise limit (max 1000) or narrow search to at most 3 quarters to list every one.',
+    );
+    expect(textOfResult(result)).toContain(
+      'Showing the most recent 3 quarters of the 5 quarters counted.',
+    );
+  });
+
+  it('reads in the singular at limit 1, counting the calendar quarters behind the one kept', async () => {
+    http.route({ match: () => true, respond: daysResponse(SEMAGLUTIDE_DAYS) });
+
+    const result = await run({ search: SEMAGLUTIDE_SEARCH, interval: 'quarter', limit: 1 });
+
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.results).toEqual([{ term: '2021Q1', count: 5 }]);
+    expect(structured.shown).toBe(1);
+    expect(structured.cap).toBe(1);
+    expect(structured.notice).toBe(
+      'Showing the most recent 1 quarter of the 5 quarters counted. Raise limit (max 1000) or narrow search to at most 1 quarter to list every one.',
+    );
+    expect(tableRows(textOf(result.content, 0))).toEqual(['| 1 | 2021Q1 | 5 |']);
+    expect(textOfResult(result)).toContain(structured.notice ?? '');
+  });
+
+  it('adds nothing to a series of one period, at any limit', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '20240105', count: 3 },
+        { time: '20240220', count: 4 },
+      ]),
+    });
+
+    for (const limit of [1, 100]) {
+      const result = await run({ interval: 'quarter', limit });
+
+      expect(result.structuredContent).toEqual({
+        meta: { lastUpdated: '2026-10-28' },
+        results: [{ term: '2024Q1', count: 7 }],
+        interval: 'quarter',
+        termCount: 1,
+      });
+      expect(tableRows(textOf(result.content, 0))).toEqual(['| 1 | 2024Q1 | 7 |']);
+    }
+  });
+
+  it.each([
+    [
+      'month',
+      [
+        { time: '20231215', count: 4 },
+        { time: '20240210', count: 6 },
+      ],
+      [
+        ['2023-12', 4],
+        ['2024-01', 0],
+        ['2024-02', 6],
+      ],
+    ],
+    [
+      'quarter',
+      [
+        { time: '20231115', count: 4 },
+        { time: '20240505', count: 6 },
+      ],
+      [
+        ['2023Q4', 4],
+        ['2024Q1', 0],
+        ['2024Q2', 6],
+      ],
+    ],
+    [
+      'year',
+      [
+        { time: '19860601', count: 2 },
+        { time: '19890310', count: 3 },
+      ],
+      [
+        ['1986', 2],
+        ['1987', 0],
+        ['1988', 0],
+        ['1989', 3],
+      ],
+    ],
+  ] as const)(
+    'fills empty %s periods across a year boundary on both surfaces',
+    async (interval, days, periods) => {
+      http.route({ match: () => true, respond: daysResponse([...days]) });
+
+      const result = await run({ interval });
+
+      const structured = result.structuredContent as unknown as CountStructured;
+      expect(structured.results).toEqual(periods.map(([term, count]) => ({ term, count })));
+      expect(structured.termCount).toBe(periods.length);
+      expect(structured.truncated).toBeUndefined();
+      expect(structured.notice).toBeUndefined();
+      expect(tableRows(textOf(result.content, 0))).toEqual(
+        periods.map(([term, count], i) => `| ${i + 1} | ${term} | ${count} |`),
+      );
+    },
+  );
+
+  it('keeps the newest calendar months across a year boundary, the empty one counted', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '20231215', count: 4 },
+        { time: '20240210', count: 6 },
+      ]),
+    });
+
+    const result = await run({ interval: 'month', limit: 2 });
+
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.results).toEqual([
+      { term: '2024-01', count: 0 },
+      { term: '2024-02', count: 6 },
+    ]);
+    expect(structured.notice).toBe(
+      'Showing the most recent 2 months of the 3 months counted. Raise limit (max 1000) or narrow search to at most 2 months to list every one.',
+    );
+  });
+
+  it('emits nothing before the first or after the last period with records, whatever range search names', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '20200315', count: 2 },
+        { time: '20200920', count: 3 },
+      ]),
+    });
+
+    const result = await run({ search: 'receivedate:[20180101 TO 20221231]', interval: 'year' });
+
+    expect(result.structuredContent).toEqual({
+      meta: { lastUpdated: '2026-10-28' },
+      results: [{ term: '2020', count: 5 }],
+      interval: 'year',
+      termCount: 1,
+    });
+  });
+
+  it('never gives an invalid date a period, past either end, and still discloses it', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '20231232', count: 8 },
+        { time: '20240105', count: 3 },
+        { time: 'bad-date', count: 9 },
+        { time: '20240320', count: 4 },
+        { time: '20241301', count: 7 },
+      ]),
+    });
+
+    const result = await run({ interval: 'month' });
+
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.results).toEqual([
+      { term: '2024-01', count: 3 },
+      { term: '2024-02', count: 0 },
+      { term: '2024-03', count: 4 },
+    ]);
+    expect(structured.termCount).toBe(3);
+    expect(structured.notice).toBe(
+      'openFDA returned 3 count rows with an invalid date or no numeric count; they are left out of the tally.',
+    );
+    expect(tableRows(textOf(result.content, 0))).toEqual([
+      '| 1 | 2024-01 | 3 |',
+      '| 2 | 2024-02 | 0 |',
+      '| 3 | 2024-03 | 4 |',
+    ]);
+    expect(textOfResult(result)).toContain(structured.notice ?? '');
+  });
+
+  // Characterization: the paths without interval add no empty days or terms.
+  it('ranks only the days openFDA sent on a date count without interval, byte-identical', async () => {
+    http.route({ match: () => true, respond: daysResponse(SEMAGLUTIDE_DAYS) });
+
+    const result = await run({ limit: 3 });
+
+    const notice =
+      'Showing the 3 dates with the most records of the 13 distinct dates counted. Raise limit (max 1000) or narrow search to at most 3 dates to list every one.';
+    expect(result.structuredContent).toEqual({
+      meta: { lastUpdated: '2026-10-28' },
+      results: [
+        { term: '20201002', count: 2 },
+        { term: '20200227', count: 1 },
+        { term: '20200730', count: 1 },
+      ],
+      termCount: 3,
+      truncated: true,
+      shown: 3,
+      cap: 3,
+      truncationCeiling: 1,
+      notice,
+    });
+    expect(textOf(result.content, 0)).toBe(
+      body('**3 terms** (total occurrences: 4) | Data updated: 2026-10-28', [
+        ['20201002', 2],
+        ['20200227', 1],
+        ['20200730', 1],
+      ]),
+    );
+  });
+
+  it('names one kept date and one kept term in the singular', async () => {
+    http.route({ match: () => true, respond: daysResponse(SEMAGLUTIDE_DAYS) });
+
+    const result = await run({ limit: 1 });
+
+    expect(result.structuredContent).toMatchObject({
+      results: [{ term: '20201002', count: 2 }],
+      notice:
+        'Showing the 1 date with the most records of the 13 distinct dates counted. Raise limit (max 1000) or narrow search to at most 1 date to list every one.',
+    });
+    expect(textOf(result.content, 0)).toBe(
+      body('**1 term** (total occurrences: 2) | Data updated: 2026-10-28', [['20201002', 2]]),
+    );
+  });
+
+  it('leaves a non-date tally whose terms read as periods as openFDA ranked it, byte-identical', async () => {
+    http.route({
+      match: () => true,
+      respond: () =>
+        Response.json({
+          meta: { last_updated: '2026-10-28' },
+          results: [
+            { term: '2021Q1', count: 5 },
+            { term: '2020Q1', count: 1 },
+          ],
+        }),
+    });
+
+    const result = await run({ count: 'uncataloged_period_label.exact' });
+
+    expect(result.structuredContent).toEqual({
+      meta: { lastUpdated: '2026-10-28' },
+      results: [
+        { term: '2021Q1', count: 5 },
+        { term: '2020Q1', count: 1 },
+      ],
+      termCount: 2,
+    });
+    expect(textOf(result.content, 0)).toBe(
+      body('**2 terms** (total occurrences: 6) | Data updated: 2026-10-28', [
+        ['2021Q1', 5],
+        ['2020Q1', 1],
+      ]),
+    );
+  });
+});
+
+/**
+ * The window a truncated rollup keeps ends at the newest period with records, so
+ * one record dated in the future (`drug/event` `receiptdate` holds stray values
+ * centuries ahead) fills the window with empty periods past the real series. The
+ * notice says so and gives the whole search that ends the window at today, the
+ * caller's clauses grouped before the bound. Raising `limit` lists every period
+ * only while at most 1000 were counted.
+ */
+describe('openfda_count_values — window notices past the real series', () => {
+  const daysResponse = (rows: Record<string, unknown>[]) => () =>
+    Response.json({ meta: { last_updated: '2026-12-05' }, results: rows });
+
+  const run = (args: Record<string, unknown>) =>
+    runToolContract(countValuesTool, { endpoint: 'drug/event', count: 'receivedate', ...args });
+
+  beforeAll(() => {
+    initOpenFdaService();
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-11T12:00:00Z'));
+    http.reset();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+    vi.useRealTimers();
+  });
+
+  it('says a future-dated period ends the window and gives the bound that ends it at today', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '19770615', count: 1 },
+        { time: '20260310', count: 5 },
+        { time: '20260905', count: 7 },
+        { time: '62000401', count: 1 },
+      ]),
+    });
+
+    const result = await run({ interval: 'month', limit: 12 });
+
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.results).toHaveLength(12);
+    expect(structured.results[0]).toEqual({ term: '6199-05', count: 0 });
+    expect(structured.results.at(-1)).toEqual({ term: '6200-04', count: 1 });
+    expect(structured.notice).toBe(
+      'Showing the most recent 12 months of the 50675 months counted. Narrow search to at most 12 months to list every one. The newest period with records, 6200-04, is after today, so the window ends there. To end it at today, search `receivedate:[19770601 TO 20261211]`.',
+    );
+    expect(textOfResult(result)).toContain(structured.notice ?? '');
+  });
+
+  it('groups the caller search before the bound, so an OR in it stays one clause', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '20260310', count: 5 },
+        { time: '62000401', count: 1 },
+      ]),
+    });
+
+    const result = await run({
+      interval: 'year',
+      limit: 3,
+      search: 'patient.drug.medicinalproduct:"furosemide" OR patient.drug.medicinalproduct:"lasix"',
+    });
+
+    expect((result.structuredContent as unknown as CountStructured).notice).toContain(
+      'To end it at today, search `(patient.drug.medicinalproduct:"furosemide" OR patient.drug.medicinalproduct:"lasix") AND receivedate:[20260101 TO 20261211]`.',
+    );
+  });
+
+  it('names the year and quarter periods the same way', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '20240220', count: 4 },
+        { time: '20550411', count: 1 },
+      ]),
+    });
+
+    const years = await run({ interval: 'year', limit: 5 });
+    expect((years.structuredContent as unknown as CountStructured).notice).toContain(
+      'The newest period with records, 2055, is after today, so the window ends there. To end it at today, search `receivedate:[20240101 TO 20261211]`.',
+    );
+
+    const quarters = await run({ interval: 'quarter', limit: 5 });
+    expect((quarters.structuredContent as unknown as CountStructured).notice).toContain(
+      'The newest period with records, 2055Q2, is after today, so the window ends there. To end it at today, search `receivedate:[20240101 TO 20261211]`.',
+    );
+  });
+
+  it('adds nothing when the newest period with records is the current one', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '20250115', count: 2 },
+        { time: '20261205', count: 3 },
+      ]),
+    });
+
+    const result = await run({ interval: 'month', limit: 6 });
+
+    expect((result.structuredContent as unknown as CountStructured).notice).toBe(
+      'Showing the most recent 6 months of the 24 months counted. Raise limit (max 1000) or narrow search to at most 6 months to list every one.',
+    );
+  });
+
+  it('adds nothing to an untruncated series that reaches past today, every period shown', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '20261105', count: 3 },
+        { time: '20270115', count: 1 },
+      ]),
+    });
+
+    const result = await run({ interval: 'month' });
+
+    const structured = result.structuredContent as unknown as CountStructured;
+    expect(structured.results).toEqual([
+      { term: '2026-11', count: 3 },
+      { term: '2026-12', count: 0 },
+      { term: '2027-01', count: 1 },
+    ]);
+    expect(structured.notice).toBeUndefined();
+  });
+
+  it('offers no Raise limit when more periods are counted than the 1000 maximum', async () => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '10100101', count: 1 },
+        { time: '20260101', count: 2 },
+      ]),
+    });
+
+    const result = await run({ interval: 'year', limit: 100 });
+
+    expect((result.structuredContent as unknown as CountStructured).notice).toBe(
+      'Showing the most recent 100 years of the 1017 years counted. Narrow search to at most 100 years to list every one.',
+    );
+  });
+
+  it('offers no Raise limit when more dates are ranked than the 1000 maximum', async () => {
+    http.route({ match: () => true, respond: dateBuckets(risingBuckets(1200)) });
+
+    const result = await run({ limit: 5 });
+
+    expect((result.structuredContent as unknown as CountStructured).notice).toBe(
+      'Showing the 5 dates with the most records of the 1200 distinct dates counted. Narrow search to at most 5 dates to list every one.',
+    );
   });
 });

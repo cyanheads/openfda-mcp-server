@@ -67,30 +67,57 @@ const ENDPOINTS = [
 const INTERVALS = ['month', 'quarter', 'year'] as const;
 type CountInterval = (typeof INTERVALS)[number];
 
+/** Calendar months in one period of each interval. */
+const MONTHS_PER_PERIOD = { month: 1, quarter: 3, year: 12 } as const satisfies Record<
+  CountInterval,
+  number
+>;
+
 /** Calendar `YYYYMMDD` date as openFDA returns it in date-count `{ time, count }` buckets. */
 const YYYYMMDD = /^(\d{4})(\d{2})(\d{2})$/;
 
 /**
- * Bucket a `YYYYMMDD` date into its period key (`YYYY`, `YYYYQ1`–`YYYYQ4`, or
- * `YYYY-MM`), or `undefined` when the string is not a valid calendar date.
+ * The ordinal of the period a `YYYYMMDD` date falls in — consecutive periods
+ * have consecutive ordinals — or `undefined` when the string is not a valid
+ * calendar date.
  */
-function periodKey(time: string, interval: CountInterval): string | undefined {
-  const [, year, monthStr, dayStr] = YYYYMMDD.exec(time) ?? [];
-  if (!year || !monthStr || !dayStr) return undefined;
-  const yearNum = Number(year);
+function periodOrdinal(time: string, interval: CountInterval): number | undefined {
+  const [, yearStr, monthStr, dayStr] = YYYYMMDD.exec(time) ?? [];
+  if (!yearStr || !monthStr || !dayStr) return undefined;
+  const year = Number(yearStr);
   const month = Number(monthStr);
   const day = Number(dayStr);
-  const parsed = new Date(Date.UTC(yearNum, month - 1, day));
+  const parsed = new Date(Date.UTC(year, month - 1, day));
   if (
-    parsed.getUTCFullYear() !== yearNum ||
+    parsed.getUTCFullYear() !== year ||
     parsed.getUTCMonth() !== month - 1 ||
     parsed.getUTCDate() !== day
   ) {
     return undefined;
   }
-  if (interval === 'year') return year;
-  if (interval === 'month') return `${year}-${monthStr}`;
-  return `${year}Q${Math.ceil(month / 3)}`;
+  return Math.floor((year * 12 + month - 1) / MONTHS_PER_PERIOD[interval]);
+}
+
+/** The four-digit year and 1-based month a period ordinal starts in. */
+function periodStart(ordinal: number, interval: CountInterval): { year: string; month: number } {
+  const firstMonth = ordinal * MONTHS_PER_PERIOD[interval];
+  return {
+    year: String(Math.floor(firstMonth / 12)).padStart(4, '0'),
+    month: (firstMonth % 12) + 1,
+  };
+}
+
+/** The term naming a period ordinal: `YYYY`, `YYYYQ1`–`YYYYQ4`, or `YYYY-MM`. */
+function periodTerm(ordinal: number, interval: CountInterval): string {
+  const { year, month } = periodStart(ordinal, interval);
+  switch (interval) {
+    case 'year':
+      return year;
+    case 'quarter':
+      return `${year}Q${(month + 2) / 3}`;
+    case 'month':
+      return `${year}-${String(month).padStart(2, '0')}`;
+  }
 }
 
 /**
@@ -138,7 +165,7 @@ export const countValuesTool = tool('openfda_count_values', {
       .enum(INTERVALS)
       .optional()
       .describe(
-        'Date-field rollup: sum daily buckets by month (YYYY-MM), quarter (YYYYQ1-YYYYQ4), or year (YYYY), ascending (keeps newest limit periods).',
+        'Date-field rollup: sum daily buckets by month (YYYY-MM), quarter (YYYYQ1-YYYYQ4), or year (YYYY), ascending from the first period with records to the last, an empty one as 0 (keeps newest limit periods).',
       ),
     limit: pageLimit(
       'count',
@@ -276,10 +303,13 @@ export const countValuesTool = tool('openfda_count_values', {
     const dated = rows.some((row) => row !== undefined && 'time' in row);
     const interval = input.interval;
 
-    let tally: CountTerm[];
+    /** Distinct terms counted; on an interval rollup, calendar periods. */
+    let counted: number;
     let results: CountTerm[];
     let moreExist: boolean;
     let unreadable: number;
+    /** On a truncated rollup whose newest period with records lies after today, why and how to end it at today. */
+    let futureNote: string | undefined;
 
     if (interval !== undefined) {
       if (!dated && rows.some((row) => row !== undefined && 'term' in row)) {
@@ -289,32 +319,62 @@ export const countValuesTool = tool('openfda_count_values', {
         );
       }
 
-      const totals = new Map<string, number>();
+      const totals = new Map<number, number>();
       let validRows = 0;
+      let first = Number.POSITIVE_INFINITY;
+      let last = Number.NEGATIVE_INFINITY;
       for (const row of rows) {
         if (row === undefined || !('time' in row)) continue;
-        const period = periodKey(row.time, interval);
+        const period = periodOrdinal(row.time, interval);
         if (period === undefined) continue;
         validRows++;
         totals.set(period, (totals.get(period) ?? 0) + row.count);
+        first = Math.min(first, period);
+        last = Math.max(last, period);
       }
-      tally = [...totals.entries()]
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([term, count]) => ({ term, count }));
-      moreExist = tally.length > limit;
-      results = moreExist ? tally.slice(-limit) : tally;
+      /**
+       * Every period from the first to the last with records, an empty one as 0:
+       * openFDA sends every non-empty day of a date count, so a period it sent no
+       * day for had no records. None is added beyond either end, which only the
+       * caller's search could bound. Only the kept window is built.
+       */
+      counted = validRows > 0 ? last - first + 1 : 0;
+      moreExist = counted > limit;
+      const kept = Math.min(counted, limit);
+      results = Array.from({ length: kept }, (_, i) => {
+        const period = last - kept + 1 + i;
+        return { term: periodTerm(period, interval), count: totals.get(period) ?? 0 };
+      });
       unreadable = rows.length - validRows;
+      /**
+       * The window ends at the newest period with records, so one record dated in
+       * the future (`drug/event` `receiptdate` holds stray values centuries ahead)
+       * fills it with empty periods past the real series. The recipe is the whole
+       * search to send back, the caller's own clauses grouped before the bound.
+       */
+      const now = new Date();
+      const current = Math.floor(
+        (now.getUTCFullYear() * 12 + now.getUTCMonth()) / MONTHS_PER_PERIOD[interval],
+      );
+      if (moreExist && last > current) {
+        const start = periodStart(first, interval);
+        const today = now.toISOString().slice(0, 10).replaceAll('-', '');
+        const bound = `${input.count}:[${start.year}${String(start.month).padStart(2, '0')}01 TO ${today}]`;
+        const bounded = input.search ? `(${input.search}) AND ${bound}` : bound;
+        futureNote = `The newest period with records, ${periodTerm(last, interval)}, is after today, so the window ends there. To end it at today, search ${codeLiteral(bounded)}.`;
+      }
     } else {
       const considered = dated ? rows : rows.slice(0, limit);
-      tally = considered.flatMap((row) =>
+      const tally = considered.flatMap((row) =>
         row === undefined
           ? []
           : [{ term: 'time' in row ? row.time : String(row.term), count: row.count }],
       );
       if (dated) tally.sort(byCountThenTerm);
+      counted = tally.length;
       results = tally.slice(0, limit);
-      moreExist = dated ? tally.length > limit : response.results.length > limit;
-      unreadable = considered.length - tally.length;
+      moreExist = dated ? counted > limit : response.results.length > limit;
+      unreadable = considered.length - counted;
     }
 
     const unreadableNote =
@@ -374,27 +434,31 @@ export const countValuesTool = tool('openfda_count_values', {
         ),
       );
     } else if (moreExist) {
-      const raise = limit < OPENFDA_MAX_COUNT_TERMS;
+      // Raising limit lists every date or period only while at most the maximum were counted.
+      const raise = limit < OPENFDA_MAX_COUNT_TERMS && counted <= OPENFDA_MAX_COUNT_TERMS;
       if (interval !== undefined) {
         const shownLabel = limit === 1 ? interval : `${interval}s`;
         ctx.enrich.truncated({
           shown: results.length,
           cap: limit,
           guidance: withNotes(
-            `Showing the most recent ${limit} ${shownLabel} of the ${tally.length} ${interval}s counted. ${raise ? `Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow` : 'Narrow'} search to at most ${limit} ${shownLabel} to list every one.`,
+            `Showing the most recent ${limit} ${shownLabel} of the ${counted} ${interval}s counted. ${raise ? `Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow` : 'Narrow'} search to at most ${limit} ${shownLabel} to list every one.`,
+            futureNote,
             unreadableNote,
           ),
         });
       } else {
         const lowestCount = results.at(-1)?.count;
+        const noun = dated ? 'date' : 'term';
+        const shownLabel = limit === 1 ? noun : `${noun}s`;
         ctx.enrich.truncated({
           shown: results.length,
           cap: limit,
           ...(lowestCount !== undefined ? { ceiling: lowestCount } : {}),
           guidance: withNotes(
             dated
-              ? `Showing the ${limit} dates with the most records of the ${tally.length} distinct dates counted. ${raise ? `Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow` : 'Narrow'} search to at most ${limit} dates to list every one.`
-              : `Showing the top ${limit} terms by count; more distinct values exist. Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow with search.`,
+              ? `Showing the ${limit} ${shownLabel} with the most records of the ${counted} distinct dates counted. ${raise ? `Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow` : 'Narrow'} search to at most ${limit} ${shownLabel} to list every one.`
+              : `Showing the top ${limit} ${shownLabel} by count; more distinct values exist. Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow with search.`,
             unreadableNote,
           ),
         });
@@ -420,7 +484,7 @@ export const countValuesTool = tool('openfda_count_values', {
   format: (result) => {
     const totalCount = result.results.reduce((sum, r) => sum + r.count, 0);
     const intervalTag = result.interval ? ` | Interval: ${result.interval}` : '';
-    const header = `${singleLine(`**${result.results.length} terms** (total occurrences: ${totalCount})${intervalTag} | Data updated: ${result.meta.lastUpdated}`)}\n`;
+    const header = `${singleLine(`**${result.results.length} ${result.results.length === 1 ? 'term' : 'terms'}** (total occurrences: ${totalCount})${intervalTag} | Data updated: ${result.meta.lastUpdated}`)}\n`;
     if (result.results.length === 0) {
       return [{ type: 'text' as const, text: `${header}\nNo count results.` }];
     }
