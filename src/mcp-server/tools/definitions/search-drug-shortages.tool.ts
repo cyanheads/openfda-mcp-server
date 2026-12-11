@@ -317,9 +317,14 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
         if (crossLinks) lines.push(singleLine(`**OpenFDA:** ${crossLinks}`));
         /**
          * Remaining openfda leaves — the full NDC/RxCUI lists, spl ids, substance,
-         * product type, route, UNII, application number.
+         * product type, route, UNII, application number — each labeled
+         * `OpenFDA <field>`: they describe the linked label, and some share a name
+         * with the record's own fields (`package_ndc`) but not its value.
          */
-        lines.push(...formatRemainingFields(openfda, new Set(['brand_name'])));
+        const leaves = Object.fromEntries(
+          Object.entries(openfda).map(([key, value]) => [`OpenFDA_${key}`, value]),
+        );
+        lines.push(...formatRemainingFields(leaves, new Set(['OpenFDA_brand_name'])));
       }
 
       lines.push(...formatRemainingFields(r, rendered));

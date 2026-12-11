@@ -693,6 +693,120 @@ describe('openfda_search_drug_shortages', () => {
   });
 
   /**
+   * #135 — the openfda block renders one leaf per line beside the record's own
+   * fields, some under the same name with a different value (`package_ndc`:
+   * every package on the linked label, then the one in shortage), so each leaf
+   * label carries an `OpenFDA ` prefix.
+   */
+  describe('openfda leaf labels (#135)', () => {
+    /** A drug/shortages record as openFDA returned it on 2026-12-09. */
+    const CARDIOPLEGIC_SHORTAGE = {
+      discontinued_date: '08/31/2026',
+      update_type: 'New',
+      initial_posting_date: '08/31/2026',
+      package_ndc: '65219-258-10',
+      generic_name:
+        'Potassium Chloride, Sodium Chloride, Calcium Chloride, and Magnesium Chloride Injection, Solution',
+      contact_info: '888-386-1300',
+      related_info: 'Discontinuation of the manufacture of the drug',
+      openfda: {
+        application_number: ['ANDA214623'],
+        brand_name: ['CARDIOPLEGIC SOLUTION'],
+        generic_name: [
+          'POTASSIUM CHLORIDE, SODIUM CHLORIDE, CALCIUM CHLORIDE, AND MAGNESIUM CHLORIDE',
+        ],
+        manufacturer_name: ['Fresenius Kabi, USA, LLC'],
+        product_ndc: ['65219-258'],
+        product_type: ['HUMAN PRESCRIPTION DRUG'],
+        route: ['INTRA-ARTERIAL'],
+        substance_name: [
+          'POTASSIUM CHLORIDE',
+          'SODIUM CHLORIDE',
+          'CALCIUM CHLORIDE',
+          'MAGNESIUM CHLORIDE',
+        ],
+        spl_id: ['9c1af4dc-3653-49cb-baa5-e916369a4e0a'],
+        spl_set_id: ['eb360dc4-88d6-4b28-9b61-bc359e16bd22'],
+        package_ndc: ['65219-258-01', '65219-258-10'],
+        unii: ['660YQ98I10', '451W47IQ8X', 'M4I0D6VV5M', '02F3473H9O'],
+      },
+      update_date: '08/31/2026',
+      therapeutic_category: ['Cardiovascular'],
+      dosage_form: 'Injection',
+      presentation:
+        'Cardioplegic Solution, Injection, Solution, 17.6 mg/100 mL; 325.3 mg/100 mL; 119.3 mg/100 mL; 643 mg/100 mL (NDC 65219-258-10)',
+      company_name: 'Fresenius Kabi USA, LLC',
+      status: 'To Be Discontinued',
+    };
+
+    it('prefixes every openfda leaf, the record labels and cross-link line unchanged, on both surfaces', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-12-09' },
+        results: [CARDIOPLEGIC_SHORTAGE],
+      });
+
+      const result = await runToolContract(searchDrugShortagesTool, {
+        search:
+          'generic_name:"sodium chloride" AND dosage_form:injection AND update_date:[2024-10-01 TO 2026-12-31]',
+      });
+
+      expect((result.structuredContent as { results: unknown[] }).results).toEqual([
+        CARDIOPLEGIC_SHORTAGE,
+      ]);
+      expect(textOf(result.content, 0)).toBe(
+        [
+          '**1 total results** (returned: 1, skip: 0, limit: 25) | Data updated: 2026-12-09',
+          '',
+          '### Potassium Chloride, Sodium Chloride, Calcium Chloride, and Magnesium Chloride Injection, Solution',
+          '**Status:** To Be Discontinued',
+          '**Therapeutic category:** Cardiovascular',
+          '**Dosage form:** Injection',
+          '**Presentation:** Cardioplegic Solution, Injection, Solution, 17.6 mg/100 mL; 325.3 mg/100 mL; 119.3 mg/100 mL; 643 mg/100 mL (NDC 65219-258-10)',
+          '**Manufacturer:** Fresenius Kabi USA, LLC',
+          '**Contact:** 888-386-1300',
+          '**Timeline:** first posted 08/31/2026 | updated 08/31/2026 | (New)',
+          '**OpenFDA:** brand: CARDIOPLEGIC SOLUTION | NDC: 65219-258',
+          '**OpenFDA application number:** ANDA214623',
+          '**OpenFDA generic name:** POTASSIUM CHLORIDE, SODIUM CHLORIDE, CALCIUM CHLORIDE, AND MAGNESIUM CHLORIDE',
+          '**OpenFDA manufacturer name:** Fresenius Kabi, USA, LLC',
+          '**OpenFDA product ndc:** 65219-258',
+          '**OpenFDA product type:** HUMAN PRESCRIPTION DRUG',
+          '**OpenFDA route:** INTRA-ARTERIAL',
+          '**OpenFDA substance name:** POTASSIUM CHLORIDE, SODIUM CHLORIDE, CALCIUM CHLORIDE, MAGNESIUM CHLORIDE',
+          '**OpenFDA spl id:** 9c1af4dc-3653-49cb-baa5-e916369a4e0a',
+          '**OpenFDA spl set id:** eb360dc4-88d6-4b28-9b61-bc359e16bd22',
+          '**OpenFDA package ndc:** 65219-258-01, 65219-258-10',
+          '**OpenFDA unii:** 660YQ98I10, 451W47IQ8X, M4I0D6VV5M, 02F3473H9O',
+          '**Discontinued date:** 08/31/2026',
+          '**Package ndc:** 65219-258-10',
+          '**Related info:** Discontinuation of the manufacture of the drug',
+          '',
+        ].join('\n'),
+      );
+    });
+
+    it('renders a fields-projected record as before, its openfda block one unprefixed **Openfda:** line', () => {
+      const text = textOf(
+        searchDrugShortagesTool.format!({
+          meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-12-09' },
+          projected_fields: ['openfda.package_ndc', 'openfda.rxcui'],
+          results: [
+            {
+              package_ndc: '65219-258-10',
+              openfda: { package_ndc: ['65219-258-01', '65219-258-10'], rxcui: ['1807632'] },
+            },
+          ],
+        }),
+      );
+
+      expect(text).toContain(
+        '### package_ndc: 65219-258-10\n**Openfda:** package_ndc=65219-258-01, 65219-258-10; rxcui=1807632\n',
+      );
+      expect(text).not.toContain('**OpenFDA');
+    });
+  });
+
+  /**
    * #97 — the tool's own cursor surface. The walk, the binding, and the refusals
    * run through every cursor tool in pagination-contract.test.ts; the token at
    * its seam in pagination-cursor.test.ts.
@@ -750,7 +864,7 @@ describe('openfda_search_drug_shortages', () => {
           '**Therapeutic category:** Rheumatology',
           '**Timeline:** updated 11/20/2026',
           '**OpenFDA:** brand: DEPO-MEDROL | RxCUI: 1743779',
-          '**Rxcui:** 1743779',
+          '**OpenFDA rxcui:** 1743779',
           '**Package ndc:** 0009-3073-01',
           '',
           '',
