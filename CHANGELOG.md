@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.4](changelog/0.11.x/0.11.4.md) — 2026-12-12
+
+Searches distinguish slash-separated terms from dates and regular expressions. Drug profiles flag longer brand names in shortage records and tell you when to shorten a query.
+
 ## [0.11.3](changelog/0.11.x/0.11.3.md) — 2026-12-11
 
 Drug profiles find shortages the feed words differently, count intervals fill empty periods with 0, label text renders as code literals, shortage records label linked-label fields, and describe_fields catalogs 36 more device and shortage fields.
