@@ -20,8 +20,8 @@ import {
   emptyPageBody,
   formatRemainingFields,
   projectedRecordLines,
+  recordLine,
   searchLead,
-  singleLine,
 } from '@/mcp-server/tools/format-utils.js';
 import {
   type CursorQuery,
@@ -51,8 +51,8 @@ import {
 } from '@/mcp-server/tools/schema-utils.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
@@ -311,13 +311,13 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    assertSearchDelimitersBalanced(input.search, ctx);
 
     const pathway = PATHWAYS[input.pathway];
+    const search = prepareSearch(pathway.endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, pathway.endpoint, ctx);
     const query: CursorQuery = {
       endpoint: pathway.endpoint,
-      search: input.search,
+      search,
       sort:
         pathway.newestFirst === undefined ? input.sort : sortOrNewest(input, pathway.newestFirst),
     };
@@ -419,59 +419,57 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
       }
       // 510(k)
       if (r.k_number) {
-        lines.push(singleLine(`### ${r.k_number}: ${r.device_name ?? 'Unknown device'}`));
+        lines.push(recordLine`### ${r.k_number}: ${r.device_name ?? 'Unknown device'}`);
         lines.push(
-          singleLine(
-            `**Applicant:** ${r.applicant ?? 'N/A'} | **Product code:** ${r.product_code ?? 'N/A'}`,
-          ),
+          recordLine`**Applicant:** ${r.applicant ?? 'N/A'} | **Product code:** ${r.product_code ?? 'N/A'}`,
         );
         lines.push(
-          singleLine(
-            `**Decision:** ${r.decision_description ?? 'N/A'} (${r.decision_date ?? 'N/A'})`,
-          ),
+          recordLine`**Decision:** ${r.decision_description ?? 'N/A'} (${r.decision_date ?? 'N/A'})`,
         );
         if (r.advisory_committee_description)
-          lines.push(singleLine(`**Advisory committee:** ${r.advisory_committee_description}`));
-        if (r.clearance_type) lines.push(singleLine(`**Clearance type:** ${r.clearance_type}`));
+          lines.push(recordLine`**Advisory committee:** ${r.advisory_committee_description}`);
+        if (r.clearance_type) lines.push(recordLine`**Clearance type:** ${r.clearance_type}`);
         if (r.statement_or_summary) {
-          lines.push(singleLine(`**Summary:** ${String(r.statement_or_summary)}`));
+          lines.push(recordLine`**Summary:** ${String(r.statement_or_summary)}`);
         }
         lines.push(...formatRemainingFields(r, rendered510k));
       }
       // PMA
       else if (r.pma_number) {
         const deviceLabel = r.trade_name ?? r.generic_name ?? '';
-        lines.push(singleLine(`### ${r.pma_number}${deviceLabel ? `: ${deviceLabel}` : ''}`));
         lines.push(
-          singleLine(
-            `**Applicant:** ${r.applicant ?? 'N/A'} | **Product code:** ${r.product_code ?? 'N/A'}`,
-          ),
+          deviceLabel
+            ? recordLine`### ${r.pma_number}: ${deviceLabel}`
+            : recordLine`### ${r.pma_number}`,
         );
         lines.push(
-          singleLine(
-            `**Decision:** ${r.decision_description ?? r.decision_code ?? 'N/A'} (${r.decision_date ?? 'N/A'})`,
-          ),
+          recordLine`**Applicant:** ${r.applicant ?? 'N/A'} | **Product code:** ${r.product_code ?? 'N/A'}`,
+        );
+        lines.push(
+          recordLine`**Decision:** ${r.decision_description ?? r.decision_code ?? 'N/A'} (${r.decision_date ?? 'N/A'})`,
         );
         if (r.advisory_committee_description)
-          lines.push(singleLine(`**Advisory committee:** ${r.advisory_committee_description}`));
-        if (r.supplement_number) lines.push(singleLine(`**Supplement:** ${r.supplement_number}`));
+          lines.push(recordLine`**Advisory committee:** ${r.advisory_committee_description}`);
+        if (r.supplement_number) lines.push(recordLine`**Supplement:** ${r.supplement_number}`);
         lines.push(...formatRemainingFields(r, renderedPma));
       }
       // Classification — the only shape with a top-level device_class. The labels
       // keep the code beside them (`Class II (2)`), so the raw value still reaches content[].
       else if (r.device_class) {
         lines.push(
-          singleLine(
-            `### ${r.product_code || 'Record'}${r.device_name ? `: ${r.device_name}` : ''}`,
-          ),
+          r.device_name
+            ? recordLine`### ${r.product_code || 'Record'}: ${r.device_name}`
+            : recordLine`### ${r.product_code || 'Record'}`,
         );
         const rendered = new Set(['product_code', 'device_name', 'device_class']);
-        const coded = [`**Class:** ${codeLabel(DEVICE_CLASSES, r.device_class)}`];
+        const coded = [recordLine`**Class:** ${codeLabel(DEVICE_CLASSES, r.device_class)}`];
         if (r.submission_type_id) {
-          coded.push(`**Submission type:** ${codeLabel(SUBMISSION_TYPES, r.submission_type_id)}`);
+          coded.push(
+            recordLine`**Submission type:** ${codeLabel(SUBMISSION_TYPES, r.submission_type_id)}`,
+          );
           rendered.add('submission_type_id');
         }
-        lines.push(singleLine(coded.join(' | ')));
+        lines.push(coded.join(' | '));
         lines.push(...formatRemainingFields(r, rendered));
       }
       // Fallback

@@ -495,7 +495,7 @@ describe.each(
 
 /**
  * `drug/shortages` reads an eight-digit date as epoch milliseconds, so the
- * schema rewrites one on a date field to YYYY-MM-DD (`shortage-dates.ts`). The
+ * handler rewrites one on a date field to YYYY-MM-DD (`search-dates.ts`). The
  * staged path takes the parsed `search` as the plain path does: the probe, the
  * inline window, and the drain each send the rewritten form.
  */

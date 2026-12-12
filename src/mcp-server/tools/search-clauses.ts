@@ -121,8 +121,43 @@ function startsTerm(char: string | undefined): boolean {
   return char !== undefined && char !== '+' && char !== '-' && !endsTerm(char);
 }
 
-/** End of the term starting at `from`; a backslash takes the next character into the term. */
+/** The caller identifies a term start. The entire run must end on a clause boundary. */
+const JOINED_TERM = /[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)+/y;
+
+/** A plus can introduce a field clause with or without URL-style spacing. */
+export function startsField(search: string, start: number): boolean {
+  if (!/[A-Za-z_]/.test(search[start] ?? '')) return false;
+  let end = start + 1;
+  while (end < search.length && /[A-Za-z0-9_.]/.test(search[end] ?? '')) end += 1;
+  return search[end] === ':';
+}
+
+/** A slash term followed by a required field clause needs quoting even when the plus stays. */
+export function joinedTermEnd(
+  search: string,
+  start: number,
+  separator?: (index: number) => boolean,
+): number | undefined {
+  JOINED_TERM.lastIndex = start;
+  if (!JOINED_TERM.test(search)) return;
+  const end = JOINED_TERM.lastIndex;
+  if (end === search.length || /[\s()]/.test(search[end] ?? '')) return end;
+  if (
+    search[end] === '+' &&
+    search.slice(start, end).includes('/') &&
+    startsField(search, end + 1)
+  ) {
+    return end;
+  }
+  if (search[end] === '+' && separator?.(end)) return end;
+  return;
+}
+
+/** End of a term before quoting. A backslash takes the next character into the term. */
 function termEnd(search: string, from: number): number {
+  // Never retry a partial run after a regexp closer inside it.
+  const joined = search[from - 1] === '/' ? undefined : joinedTermEnd(search, from);
+  if (joined !== undefined) return joined;
   let i = from;
   while (i < search.length) {
     const char = search[i] as string;
@@ -140,7 +175,7 @@ const OPERATOR_WORDS = new Set(['AND', '&&', 'OR', '||', 'NOT']);
  * Index of the first unescaped character in `stops` at or after `from`, or
  * `limit` when there is none before it.
  */
-function delimiterAt(search: string, from: number, limit: number, stops: string): number {
+export function delimiterAt(search: string, from: number, limit: number, stops: string): number {
   let i = from;
   while (i < limit && !stops.includes(search[i] as string)) i += search[i] === '\\' ? 2 : 1;
   return Math.min(i, limit);

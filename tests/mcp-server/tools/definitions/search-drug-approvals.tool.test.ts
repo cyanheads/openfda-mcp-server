@@ -748,11 +748,11 @@ describe('openfda_search_drug_approvals', () => {
       '**Drug substance flag:** true',
       '**Drug product flag:** true',
       '**Patent submission date:** 20130125',
-      '- 6967208*PED | expires 20270521',
+      '- `6967208*PED` | expires 20270521',
       '- 9326945 | expires 20310224',
       '**Drug product flag:** true',
       '**Patent submission date:** 20160526',
-      '- 9326945*PED | expires 20310824',
+      '- `9326945*PED` | expires 20310824',
       '',
       '**Exclusivity:**',
       '- NPP | expires 20280417',
@@ -815,7 +815,7 @@ describe('openfda_search_drug_approvals', () => {
       expect(items).toHaveLength(7);
       expect(items[1]).toContain('6967208 | expires 20261121 | U-1729');
       expect(items[1]).toContain('Drug substance flag:</strong> true');
-      expect(items[2]).toBe('6967208*PED | expires 20270521');
+      expect(items[2]).toBe('<code>6967208*PED</code> | expires 20270521');
       expect(items[6]).toBe('PED | expires 20281017');
       expect(html).not.toContain('<em>');
     });
@@ -979,7 +979,7 @@ describe('openfda_search_drug_approvals', () => {
           '### products.application_number: 202155',
           '**Products:** [{"application_number":"202155","application_type":"N"}]',
           '**Product number:** 001',
-          '**Patents:** [{"patent_number":"6967208"},{"patent_number":"6967208*PED"},{"patent_number":"9326945"},{"patent_number":"9326945*PED"}]',
+          '**Patents:** `[{"patent_number":"6967208"},{"patent_number":"6967208*PED"},{"patent_number":"9326945"},{"patent_number":"9326945*PED"}]`',
           '',
         ].join('\n'),
       );

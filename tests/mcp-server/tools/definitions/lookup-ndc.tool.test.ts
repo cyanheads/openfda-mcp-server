@@ -352,7 +352,7 @@ describe('openfda_lookup_ndc', () => {
         ],
         ['packaging.package_ndc:"63629-3292-1"', HYPHENATED_ROUTE('63629-3292-1')],
         ['product_ndc:"63629-3292"', HYPHENATED_ROUTE('63629-3292')],
-        // The schema quotes an unquoted hyphenated value, so the handler sees the quoted form.
+        // The handler quotes a bare hyphenated value before choosing the NSDE route.
         ['"0003-0894"', HYPHENATED_ROUTE('0003-0894')],
         ['0003-0894', HYPHENATED_ROUTE('0003-0894')],
         ['packaging.package_ndc:"0093-1712-01"', HYPHENATED_ROUTE('0093-1712-01')],

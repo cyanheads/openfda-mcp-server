@@ -1262,7 +1262,7 @@ describe('sort accepts the directions openFDA honours and rejects the rest', () 
 // ── search `+` separators on the staged path (#75) ──────────────────────────────
 
 /**
- * The schema's normalized `search` is what a staged call sends: the probe page
+ * The normalized `search` is what a staged call sends: the probe page
  * and every drain page past it carry the spaced string, through the production
  * argument path and the real service, with only the HTTP boundary stubbed. A
  * staged search that matches nothing gets the same phrase-plus hint as the
@@ -1357,6 +1357,23 @@ describe('search reaches the staged path normalized (#75)', () => {
     expect((result.structuredContent as { effectiveQuery?: string }).effectiveQuery).toBe(
       normalized,
     );
+  });
+
+  it('uses the same slash terms and dates on every staged request (#142, #143)', async () => {
+    matched = 250;
+    const result = await runToolContract(searchRecallsTool, {
+      category: 'drug',
+      search: 'name:a/b+AND+report_date:[1/1/2024+TO+"2/29/2024"}',
+      canvas_id: 'cv_plus075',
+      skip: 150,
+      limit: 10,
+    });
+    const sent = 'name:"a/b" AND report_date:[2024-01-01 TO "2024-02-29"}';
+    const requests = http.calls.map((call) => new URL(call.request.url).searchParams);
+    expect(requests.map((params) => params.get('skip'))).toEqual(['0', '150', '100']);
+    for (const params of requests) expect(params.get('search')).toBe(`(${sent})`);
+    expect(result.structuredContent).toMatchObject({ effectiveQuery: sent });
+    expect(result.content.some((b) => b.type === 'text' && b.text.includes(sent))).toBe(true);
   });
 
   it('adds the phrase-plus hint when a staged search matches nothing', async () => {

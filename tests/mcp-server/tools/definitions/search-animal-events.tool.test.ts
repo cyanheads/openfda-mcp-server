@@ -819,7 +819,7 @@ describe('openfda_search_animal_events', () => {
       });
     });
 
-    it('ties a hyphenated value the schema quoted, comparing the value with no stray quote, on both surfaces', async () => {
+    it('ties a hyphenated value the handler quoted, comparing the value with no stray quote, on both surfaces', async () => {
       mockQuery.mockResolvedValue(PAGE);
 
       const result = await runToolContract(searchAnimalEventsTool, {

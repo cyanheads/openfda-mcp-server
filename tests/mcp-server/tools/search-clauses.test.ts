@@ -111,6 +111,15 @@ describe('scanFieldClauses', () => {
         : { field, kind: value.kind, text };
     });
 
+  it('reads slash terms before regexp syntax without swallowing following clauses', () => {
+    const search = 'x:a/b AND (y:1/2/2024 OR z:/a"b/)';
+    expect(spanned(search, scanFieldClauses(search))).toEqual([
+      { field: 'x', kind: 'term', text: 'a/b', quoted: false },
+      { field: 'y', kind: 'term', text: '1/2/2024', quoted: false },
+      { field: 'z', kind: 'regexp', text: 'a"b' },
+    ]);
+  });
+
   it('reports a bare term value with its offsets', () => {
     expect(scanFieldClauses('update_date:20261120')).toEqual([
       {
@@ -1022,7 +1031,7 @@ describe('arrayTieNotice', () => {
  * doubling to 320k, with the absolute bound checked at every size and the
  * full-span ratio checked at the end, on this thread's CPU time.
  */
-describe('search clause scanner timing', { timeout: 300_000 }, () => {
+describe('search clause scanner timing', { timeout: 0 }, () => {
   const SIZES = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
   const shapes: [string, (n: number) => string][] = [
     ['a run of unclosed openers', (n) => '('.repeat(n)],

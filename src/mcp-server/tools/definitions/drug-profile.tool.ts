@@ -12,6 +12,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { defaultIsTransient } from '@cyanheads/mcp-ts-core/utils';
 import {
   approvalOf,
   first,
@@ -22,7 +23,7 @@ import {
   summarizeShortage,
   wordsOf,
 } from '@/mcp-server/tools/drug-profile-sections.js';
-import { codeLiteral, lineContent, singleLine, truncate } from '@/mcp-server/tools/format-utils.js';
+import { codeLiteral, recordItem, recordLine, truncate } from '@/mcp-server/tools/format-utils.js';
 import { nonBlankString } from '@/mcp-server/tools/schema-utils.js';
 import {
   foldDiacritics,
@@ -160,6 +161,8 @@ const PROFILE_DEADLINE_MS = 50_000;
  */
 const CANDIDATE_LIMIT = 100;
 
+const SHORTER_NAME = 'Use a shorter brand or generic name.';
+
 /** A sub-query that failed, kept so the caller learns the section is unknown rather than absent. */
 interface SectionFailure {
   /** Which label lookup failed, for the notice raised when another label is still shown. */
@@ -167,6 +170,7 @@ interface SectionFailure {
   message: string;
   reason: string;
   section: Section;
+  transient: boolean;
 }
 
 /**
@@ -205,14 +209,14 @@ function fatalReason(error: unknown): string | null {
 }
 
 /**
- * Machine-readable reason for a per-section failure: `timeout` for a request the
- * profile deadline or its own attempt timeout cut, else the service's own
- * `data.reason` when it set one.
+ * Each endpoint encodes the name differently. Only its HTTP response can
+ * establish whether the resulting request URI was too long.
  */
 function failureReason(error: unknown): string {
   if (!(error instanceof McpError)) return 'unexpected_error';
+  if (error.data?.status === 414) return 'query_too_long';
   if (error.code === JsonRpcErrorCode.Timeout) return 'timeout';
-  const reason = (error.data as { reason?: string } | undefined)?.reason;
+  const reason = error.data?.reason;
   return typeof reason === 'string' ? reason : 'upstream_error';
 }
 
@@ -337,6 +341,7 @@ async function settle<T>(
     sink.failures.push({
       section,
       reason: fatal ?? failureReason(error),
+      transient: error instanceof McpError && defaultIsTransient(error),
       message: truncate(error instanceof Error ? error.message : String(error), 300),
       ...(lookup !== undefined && { lookup }),
     });
@@ -572,7 +577,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         namesInput: z
           .boolean()
           .describe(
-            "True when the shown record names the input drug, by product or presentation, or the input itself keyed the search. False for brand input no record names: the record shown is the newest for meta.fanOutKey, another product's.",
+            'True when the input keyed the search or its words equal or open a brand name or presentation lead. A longer name triggers a notice. False when none of the examined records names the brand.',
           ),
         total: z
           .number()
@@ -592,7 +597,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       })
       .nullable()
       .describe(
-        'One drug/shortages record whose generic_name or openfda.generic_name matches meta.fanOutKey — for brand input, the newest naming the brand, else the newest — with the product, company, and presentation it covers, the match total, and per-status counts. Null when no record matches the key or the search failed (listed in degraded).',
+        'One drug/shortages record whose generic_name or openfda.generic_name matches meta.fanOutKey. Among the newest 100, prefer an exact brand name, then a whole-word prefix, newest first within each group. Use the presentation before the first comma when no linked brand name matches. Otherwise show the newest record. Null when no record matches the key or the search failed (listed in degraded).',
       ),
     degraded: z
       .array(
@@ -602,7 +607,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
             reason: z
               .string()
               .describe(
-                'Machine-readable failure reason (e.g. rate_limited, upstream_error, query_error, or timeout when the profile deadline cut the request).',
+                'Machine-readable failure reason (e.g. query_too_long for HTTP 414, rate_limited, upstream_error, query_error, or timeout when the profile deadline cut the request).',
               ),
             message: z.string().describe('Upstream failure message for this section, truncated.'),
           })
@@ -614,6 +619,13 @@ export const drugProfileTool = tool('openfda_drug_profile', {
   }),
 
   errors: [
+    {
+      reason: 'query_too_long',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'All profile sections failed and every failed request returned HTTP 414 (URL too long).',
+      recovery: SHORTER_NAME,
+      retryable: false,
+    },
     {
       reason: 'blank_drug_name',
       code: JsonRpcErrorCode.ValidationError,
@@ -633,7 +645,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       .string()
       .optional()
       .describe(
-        'Guidance when the drug could not be resolved, upstream errors degraded the profile, a failed label lookup left another label shown, or the approval ranking or shortage counts covered only the first 100 matches. Absent otherwise.',
+        'Guidance when the drug could not be resolved, upstream errors degraded the profile, a failed label lookup left another label shown, the shortage matched a longer name, or the approval ranking or shortage counts covered only the first 100 matches. Absent otherwise.',
       ),
   },
 
@@ -911,9 +923,9 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           ? approvalOf(fallbackPick, fallbackRes.meta.total)
           : null;
 
-    const shortage = shortageRes
+    const { shortage, longerName } = shortageRes
       ? summarizeShortage(shortageRes.results, shortageRes.meta.total, term, key)
-      : null;
+      : { shortage: null, longerName: null };
 
     const sectionsFound = [
       label,
@@ -929,17 +941,27 @@ export const drugProfileTool = tool('openfda_drug_profile', {
      * label lookup that failed beside it is named in a notice instead; a failed
      * drug/ndc lookup matters only while identity stays unresolved.
      */
-    const degraded = [
-      ...new Map(
-        sink.failures
-          .filter(
-            (f) =>
-              !(f.section === 'label' && labelRecord) &&
-              !(f.section === 'identity' && resolvedVia !== 'none'),
-          )
-          .map(({ section, reason, message }) => [section, { section, reason, message }]),
-      ).values(),
-    ].sort((a, b) => SECTIONS.indexOf(a.section) - SECTIONS.indexOf(b.section));
+    const failed = new Map<Section, SectionFailure>();
+    for (const failure of sink.failures) {
+      if (failure.section === 'label' && labelRecord) continue;
+      if (failure.section === 'identity' && resolvedVia !== 'none') continue;
+      // A retry can fill a section only if every failed lookup is transient. Keep 414 guidance first.
+      const prior = failed.get(failure.section);
+      if (prior?.reason === 'query_too_long' || (prior && !prior.transient && failure.transient)) {
+        continue;
+      }
+      failed.set(failure.section, failure);
+    }
+    const degraded = SECTIONS.flatMap((section) => {
+      const failure = failed.get(section);
+      return failure ? [{ section, reason: failure.reason, message: failure.message }] : [];
+    });
+    if (
+      failed.size === SECTIONS.length &&
+      sink.failures.every((f) => f.reason === 'query_too_long')
+    ) {
+      throw ctx.fail('query_too_long');
+    }
 
     ctx.log.info('Drug profile completed', {
       drug: term,
@@ -957,8 +979,14 @@ export const drugProfileTool = tool('openfda_drug_profile', {
        * sections failed and why, and only then note an unresolved identity.
        */
       const detail = degraded.map((d) => `${d.section} (${d.reason})`).join(', ');
+      const retry = degraded.filter((d) => failed.get(d.section)?.transient);
+      const advice = sink.failures.every((f) => f.transient)
+        ? ' Retry for a complete profile.'
+        : retry.length > 0
+          ? ` Retry for ${retry.map((d) => d.section).join(', ')}.`
+          : '';
       notices.push(
-        `Partial profile — these sections failed upstream and are unknown, not empty: ${detail}. Retry for a complete profile.${
+        `Partial profile — these sections failed upstream and are unknown, not empty: ${detail}.${advice}${
           resolvedVia === 'none'
             ? ' Identity was not resolved either, which may be a consequence of the same failures.'
             : ''
@@ -974,6 +1002,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
      * shown — unless the one shown is already the picked application's own.
      */
     const failedLookups = sink.failures.filter((f) => f.section === 'label');
+    let shorten = degraded.some((d) => d.reason === 'query_too_long');
     if (
       labelRecord &&
       failedLookups.length > 0 &&
@@ -984,8 +1013,18 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       const filing = identity.application_number
         ? `, filed under ${identity.application_number}`
         : '';
+      shorten ||= failedLookups.some((f) => f.reason === 'query_too_long');
+      const advice = failedLookups.every((f) => f.transient)
+        ? " Retry for the drug's own label."
+        : '';
       notices.push(
-        `Label lookup partly failed — ${lookups}; the label shown is ${owner}${filing}. Retry for the drug's own label.`,
+        `Label lookup partly failed — ${lookups}; the label shown is ${owner}${filing}.${advice}`,
+      );
+    }
+    if (shorten) notices.push(SHORTER_NAME);
+    if (longerName) {
+      notices.push(
+        `The shortage record matched the longer name ${codeLiteral(longerName)}. The name alone cannot confirm the same formulation or strength.`,
       );
     }
     if (approval && approval.candidates > CANDIDATE_LIMIT) {
@@ -1048,38 +1087,34 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       lines.push(`## Degraded (${degraded.length} section${degraded.length === 1 ? '' : 's'})`);
       lines.push('These sub-queries failed upstream — the data below is unknown, not absent:');
       for (const d of degraded) {
-        lines.push(singleLine(`- **${d.section}** — ${d.reason}: ${d.message}`));
+        lines.push(recordLine`- **${d.section}** — ${d.reason}: ${d.message}`);
       }
       lines.push('');
     }
 
     lines.push('## Identity');
     lines.push(
-      ...[
-        `**Brand names:** ${identity.brand_names.length ? identity.brand_names.join(', ') : 'n/a'}`,
-        `**Generic name:** ${identity.generic_name ?? 'n/a'}`,
-        `**Product NDC:** ${identity.product_ndc ?? 'n/a'}`,
-        `**Manufacturer:** ${identity.manufacturer ?? 'n/a'} | **Application number:** ${identity.application_number ?? 'n/a'} | **Original packager:** ${
-          identity.is_original_packager === null
-            ? 'n/a'
-            : identity.is_original_packager
-              ? 'yes'
-              : "no — openFDA does not flag this record as the original packager's"
-        }`,
-        `**RxCUI:** ${identity.rxcui ?? 'n/a'}`,
-        `**SPL set ID:** ${identity.spl_set_id ?? 'n/a'}`,
-      ].map(singleLine),
+      recordLine`**Brand names:** ${identity.brand_names.length ? identity.brand_names.join(', ') : 'n/a'}`,
+      recordLine`**Generic name:** ${identity.generic_name ?? 'n/a'}`,
+      recordLine`**Product NDC:** ${identity.product_ndc ?? 'n/a'}`,
+      recordLine`**Manufacturer:** ${identity.manufacturer ?? 'n/a'} | **Application number:** ${identity.application_number ?? 'n/a'} | **Original packager:** ${
+        identity.is_original_packager === null
+          ? 'n/a'
+          : identity.is_original_packager
+            ? 'yes'
+            : "no — openFDA does not flag this record as the original packager's"
+      }`,
+      recordLine`**RxCUI:** ${identity.rxcui ?? 'n/a'}`,
+      recordLine`**SPL set ID:** ${identity.spl_set_id ?? 'n/a'}`,
     );
     lines.push('');
 
     lines.push('## Label');
     if (label) {
       lines.push(
-        ...[
-          `**Indications:** ${label.indications ?? 'n/a'}`,
-          `**Warnings:** ${label.warnings ?? 'n/a'}`,
-          `**Dosage:** ${label.dosage ?? 'n/a'}`,
-        ].map(singleLine),
+        recordLine`**Indications:** ${label.indications ?? 'n/a'}`,
+        recordLine`**Warnings:** ${label.warnings ?? 'n/a'}`,
+        recordLine`**Dosage:** ${label.dosage ?? 'n/a'}`,
       );
     } else if (degraded.some((d) => d.section === 'label')) {
       lines.push('Unknown — the label search failed upstream (see Degraded).');
@@ -1096,7 +1131,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       lines.push('**Top reactions** (term — count):');
       if (adverse_events.topReactions.length) {
         for (const r of adverse_events.topReactions) {
-          lines.push(`- ${lineContent(`${r.term}: ${r.count}`)}`);
+          lines.push(`- ${recordItem(r.term)}: ${r.count}`);
         }
       } else {
         lines.push('- none');
@@ -1116,11 +1151,9 @@ export const drugProfileTool = tool('openfda_drug_profile', {
     } else if (recalls.length) {
       for (const r of recalls) {
         lines.push(
-          singleLine(
-            `- **Recall number:** ${r.recall_number ?? 'n/a'} · **Status:** ${r.status ?? 'n/a'} · **Classification:** ${r.classification ?? 'n/a'} · **Recalling firm:** ${r.recalling_firm ?? 'n/a'} · **Date:** ${r.date ?? 'n/a'}`,
-          ),
+          recordLine`- **Recall number:** ${r.recall_number ?? 'n/a'} · **Status:** ${r.status ?? 'n/a'} · **Classification:** ${r.classification ?? 'n/a'} · **Recalling firm:** ${r.recalling_firm ?? 'n/a'} · **Date:** ${r.date ?? 'n/a'}`,
         );
-        lines.push(singleLine(`  **Reason:** ${r.reason ?? 'n/a'}`));
+        lines.push(recordLine`  **Reason:** ${r.reason ?? 'n/a'}`);
       }
     } else {
       lines.push(
@@ -1133,11 +1166,9 @@ export const drugProfileTool = tool('openfda_drug_profile', {
     if (approval) {
       const { candidates } = approval;
       lines.push(
-        ...[
-          `**Application number:** ${approval.applicationNumber ?? 'n/a'} | **Sponsor:** ${approval.sponsor ?? 'n/a'} | **Marketing status:** ${approval.marketingStatus ?? 'n/a'}`,
-          `**Approval date:** ${approval.approvalDate ?? 'n/a'} | **Review priority:** ${approval.reviewPriority ?? 'n/a'} | **Submission class:** ${approval.submissionClass ?? 'n/a'}`,
-          `**Brand names:** ${approval.brandNames.length ? approval.brandNames.join(', ') : 'n/a'}`,
-        ].map(singleLine),
+        recordLine`**Application number:** ${approval.applicationNumber ?? 'n/a'} | **Sponsor:** ${approval.sponsor ?? 'n/a'} | **Marketing status:** ${approval.marketingStatus ?? 'n/a'}`,
+        recordLine`**Approval date:** ${approval.approvalDate ?? 'n/a'} | **Review priority:** ${approval.reviewPriority ?? 'n/a'} | **Submission class:** ${approval.submissionClass ?? 'n/a'}`,
+        recordLine`**Brand names:** ${approval.brandNames.length ? approval.brandNames.join(', ') : 'n/a'}`,
         candidates > CANDIDATE_LIMIT
           ? `**Candidates ranked:** the first ${CANDIDATE_LIMIT} of ${candidates} matching applications — the drug's own may lie past them`
           : `**Candidates ranked:** ${candidates} matching application${candidates === 1 ? '' : 's'}`,
@@ -1149,9 +1180,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         identity.application_number !== approval.applicationNumber
       ) {
         lines.push(
-          singleLine(
-            `The ${label ? 'identity and label above come' : 'identity above comes'} from ${identity.application_number}, a different application.`,
-          ),
+          recordLine`The ${label ? 'identity and label above come' : 'identity above comes'} from ${identity.application_number}, a different application.`,
         );
       }
     } else if (degraded.some((d) => d.section === 'approval')) {
@@ -1167,19 +1196,19 @@ export const drugProfileTool = tool('openfda_drug_profile', {
     if (shortage) {
       const counts = shortage.statusCounts.map((c) => `${c.status ?? 'n/a'} ${c.count}`).join(', ');
       lines.push(
-        ...[
-          `**Status:** ${shortage.status ?? 'n/a'}`,
-          `**Availability:** ${shortage.availability ?? 'n/a'}`,
-          `**Product:** ${shortage.product ?? 'n/a'} | **Company:** ${shortage.company ?? 'n/a'}`,
-          `**Presentation:** ${shortage.presentation ?? 'n/a'}`,
-          shortage.total > CANDIDATE_LIMIT
-            ? `**Records:** ${shortage.total} — by status over the newest ${CANDIDATE_LIMIT}: ${counts}`
-            : `**Records:** ${shortage.total} — by status: ${counts}`,
-        ].map(singleLine),
+        recordLine`**Status:** ${shortage.status ?? 'n/a'}`,
+        recordLine`**Availability:** ${shortage.availability ?? 'n/a'}`,
+        recordLine`**Product:** ${shortage.product ?? 'n/a'} | **Company:** ${shortage.company ?? 'n/a'}`,
+        recordLine`**Presentation:** ${shortage.presentation ?? 'n/a'}`,
+        shortage.total > CANDIDATE_LIMIT
+          ? recordLine`**Records:** ${shortage.total} — by status over the newest ${CANDIDATE_LIMIT}: ${counts}`
+          : recordLine`**Records:** ${shortage.total} — by status: ${counts}`,
       );
       if (!shortage.namesInput) {
+        const window =
+          shortage.total > CANDIDATE_LIMIT ? ` among the newest ${CANDIDATE_LIMIT}` : '';
         lines.push(
-          `No shortage record names ${codeLiteral(meta.drug)} itself; the record above is the newest for the fan-out key.`,
+          `No shortage record${window} names ${codeLiteral(meta.drug)} itself; the record above is the newest for the fan-out key.`,
         );
       }
     } else if (degraded.some((d) => d.section === 'shortage')) {

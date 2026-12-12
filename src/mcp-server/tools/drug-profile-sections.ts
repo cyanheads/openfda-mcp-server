@@ -276,39 +276,52 @@ function presentationLead(rec: Record<string, unknown>): string | null {
   return first(rec.presentation)?.split(',')[0]?.trim() || null;
 }
 
-/**
- * The shortage section over the newest `records` of `total` matches for `key`.
- *
- * One record is shown: for brand input (`key` is not the typed `term`), the
- * newest record naming the brand by its product or presentation, else the
- * newest of all — then `namesInput` is false, since that record is another
- * product's. Status counts tally every record in hand.
- */
+/** Rank brand names over newest-first records. Preserve response order within each tier. */
+function shortageMatch(records: Record<string, unknown>[], term: string) {
+  const prefix = wordsOf(term);
+  const match = (names: string[]) => {
+    let longer: string | undefined;
+    for (const name of names) {
+      const words = wordsOf(name);
+      if (!prefix.every((word, i) => words[i] === word)) continue;
+      if (words.length === prefix.length) return { name, exact: true };
+      longer ??= name;
+    }
+    return longer ? { name: longer, exact: false } : undefined;
+  };
+  let longer: { record: Record<string, unknown>; product: string; longerName: string } | undefined;
+  for (const record of records) {
+    // A matching linked brand keeps its qualifiers even if the presentation drops them.
+    const brands = strings(openfdaOf(record).brand_name);
+    const linked = match(brands);
+    const hit = linked ?? match(strings(presentationLead(record)));
+    if (!hit) continue;
+    const product = linked?.name ?? brands[0] ?? hit.name;
+    if (hit.exact) return { record, product, longerName: null };
+    longer ??= { record, product, longerName: hit.name };
+  }
+  return longer;
+}
+
+/** Summarize the newest records and retain the longer matched name for attribution. */
 export function summarizeShortage(
   records: Record<string, unknown>[],
   total: number,
   term: string,
   key: string,
-): Shortage | null {
-  const own =
-    key === term
-      ? undefined
-      : records.find((rec) =>
-          [first(openfdaOf(rec).brand_name), presentationLead(rec)].some(
-            (name) => name !== null && sameWords(name, term),
-          ),
-        );
-  const shown = own ?? records[0];
-  if (shown === undefined) return null;
+): { shortage: Shortage | null; longerName: string | null } {
+  const own = key === term ? undefined : shortageMatch(records, term);
+  const shown = own?.record ?? records[0];
+  if (shown === undefined) return { shortage: null, longerName: null };
   const counts = new Map<string | null, number>();
   for (const rec of records) {
     const status = first(rec.status);
     counts.set(status, (counts.get(status) ?? 0) + 1);
   }
-  return {
+  const shortage = {
     status: first(shown.status),
     availability: shown.availability ? truncate(shown.availability as string, 300) : null,
-    product: first(openfdaOf(shown).brand_name) ?? presentationLead(shown),
+    product: own?.product ?? first(openfdaOf(shown).brand_name) ?? presentationLead(shown),
     company: first(shown.company_name),
     presentation: first(shown.presentation),
     namesInput: key === term || own !== undefined,
@@ -317,4 +330,5 @@ export function summarizeShortage(
       .map(([status, count]) => ({ status, count }))
       .sort((a, b) => b.count - a.count),
   };
+  return { shortage, longerName: own?.longerName ?? null };
 }

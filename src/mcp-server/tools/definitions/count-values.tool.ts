@@ -25,14 +25,14 @@ import {
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { arrayTieNotice } from '@/mcp-server/tools/search-clauses.js';
+import { shortageDateGroupHint } from '@/mcp-server/tools/search-dates.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
   phrasePlusHint,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
-import { rewriteShortageDates, shortageDateGroupHint } from '@/mcp-server/tools/shortage-dates.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 
 /** The openFDA endpoints this tool counts: the field catalog's endpoints, one for one. */
@@ -253,23 +253,13 @@ export const countValuesTool = tool('openfda_count_values', {
   ],
 
   async handler(input, ctx) {
-    // Guarded as written, so a position the rejection names counts the caller's characters.
-    assertSearchDelimitersBalanced(input.search, ctx);
+    const search = prepareSearch(input.endpoint, input.search, ctx);
     if (input.interval !== undefined && isCatalogedNonDateField(input.endpoint, input.count)) {
       throw ctx.fail(
         'interval_requires_date_field',
         `interval "${input.interval}" requires a date field, but "${input.count}" on ${input.endpoint} does not return date buckets.`,
       );
     }
-    /**
-     * `drug/shortages` reads an eight-digit date on its date fields as epoch
-     * milliseconds, so a calendar date there is sent as `YYYY-MM-DD`.
-     * This tool echoes no query, so the rewrite shows where a notice quotes it.
-     */
-    const search =
-      input.endpoint === 'drug/shortages' && input.search !== undefined
-        ? rewriteShortageDates(input.search)
-        : input.search;
     const size = resolvePageSize(input.limit, 'count', ctx);
     const limit = size.limit;
 
@@ -308,7 +298,7 @@ export const countValuesTool = tool('openfda_count_values', {
     let results: CountTerm[];
     let moreExist: boolean;
     let unreadable: number;
-    /** On a truncated rollup whose newest period with records lies after today, why and how to end it at today. */
+    /** Explain a future window and offer a usable upper bound when possible. */
     let futureNote: string | undefined;
 
     if (interval !== undefined) {
@@ -320,6 +310,9 @@ export const countValuesTool = tool('openfda_count_values', {
       }
 
       const totals = new Map<number, number>();
+      const now = new Date();
+      const today = now.toISOString().slice(0, 10).replaceAll('-', '');
+      let hasDayThroughToday = false;
       let validRows = 0;
       let first = Number.POSITIVE_INFINITY;
       let last = Number.NEGATIVE_INFINITY;
@@ -327,6 +320,8 @@ export const countValuesTool = tool('openfda_count_values', {
         if (row === undefined || !('time' in row)) continue;
         const period = periodOrdinal(row.time, interval);
         if (period === undefined) continue;
+        // A day in the current period can still be in the future.
+        hasDayThroughToday ||= row.time <= today;
         validRows++;
         totals.set(period, (totals.get(period) ?? 0) + row.count);
         first = Math.min(first, period);
@@ -352,16 +347,19 @@ export const countValuesTool = tool('openfda_count_values', {
        * fills it with empty periods past the real series. The recipe is the whole
        * search to send back, the caller's own clauses grouped before the bound.
        */
-      const now = new Date();
       const current = Math.floor(
         (now.getUTCFullYear() * 12 + now.getUTCMonth()) / MONTHS_PER_PERIOD[interval],
       );
       if (moreExist && last > current) {
-        const start = periodStart(first, interval);
-        const today = now.toISOString().slice(0, 10).replaceAll('-', '');
-        const bound = `${input.count}:[${start.year}${String(start.month).padStart(2, '0')}01 TO ${today}]`;
-        const bounded = input.search ? `(${input.search}) AND ${bound}` : bound;
-        futureNote = `The newest period with records, ${periodTerm(last, interval)}, is after today, so the window ends there. To end it at today, search ${codeLiteral(bounded)}.`;
+        const windowEnd = `The newest period with records, ${periodTerm(last, interval)}, is after today, so the window ends there.`;
+        if (hasDayThroughToday) {
+          const start = periodStart(first, interval);
+          const bound = `${input.count}:[${start.year}${String(start.month).padStart(2, '0')}01 TO ${today}]`;
+          const bounded = search ? `(${search}) AND ${bound}` : bound;
+          futureNote = `${windowEnd} To end it at today, search ${codeLiteral(bounded)}.`;
+        } else {
+          futureNote = `${windowEnd} All readable dates are in the future.`;
+        }
       }
     } else {
       const considered = dated ? rows : rows.slice(0, limit);

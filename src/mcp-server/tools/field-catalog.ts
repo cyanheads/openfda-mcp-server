@@ -3462,6 +3462,23 @@ export function getCatalogedEndpoints(): string[] {
   return Object.keys(FIELD_CATALOG);
 }
 
+/** Only the explicitly typed paths qualify for date conversion, never suffixes such as .exact. */
+const DATE_PATHS = new Map(
+  Object.entries(FIELD_CATALOG).map(([endpoint, groups]) => [
+    endpoint,
+    new Set(
+      groups.flatMap((group) =>
+        group.fields.filter((field) => field.type === 'date').map((field) => field.path),
+      ),
+    ),
+  ]),
+);
+
+/** Unknown fields and unknown endpoints supply no evidence that a value is a date. */
+export function isCatalogedDatePath(endpoint: string, path: string): boolean {
+  return DATE_PATHS.get(endpoint)?.has(path) === true;
+}
+
 /**
  * The `count` expression to pass for a field, or `null` when it has none. A
  * field that counts both ways is given bare.

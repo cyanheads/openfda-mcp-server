@@ -167,6 +167,8 @@ describe('openfda_describe_fields', () => {
     );
 
     expect(queryTips).toMatch(/must close/i);
+    expect(queryTips).toContain('/regular expression/');
+    expect(queryTips).toContain('M/D/YYYY becomes YYYY-MM-DD');
     expect(queryTips).toMatch(/cannot end on a backslash/i);
     expect(queryTips).toContain('openfda.brand_name.exact');
     expect(queryTips).not.toMatch(/tallies individual words/i);

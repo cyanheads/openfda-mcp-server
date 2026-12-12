@@ -27,7 +27,7 @@ import { originalApproval, pickApplication } from '@/mcp-server/tools/drug-profi
 import { findSearchDelimiterFault } from '@/mcp-server/tools/search-expression.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 import { codeLiteralsIn, renderCommonMark } from '../../../helpers/commonmark.js';
-import { textOf } from '../../../helpers/content.js';
+import { textOf, textOfResult } from '../../../helpers/content.js';
 import { linearTiming } from '../../../helpers/cpu-timing.js';
 
 const mockQuery = vi.fn();
@@ -754,7 +754,8 @@ describe('openfda_drug_profile', () => {
     expect(result.recalls).toEqual([]);
     expect(result.label).not.toBeNull();
     expect(result.adverse_events).not.toBeNull();
-    expect(getEnrichment(ctx).notice).toMatch(/unavailable|retry/i);
+    expect(getEnrichment(ctx).notice).toContain('unknown, not empty: recalls (unexpected_error)');
+    expect(getEnrichment(ctx).notice).not.toMatch(/retry/i);
   });
 
   it('falls back to drug/ndc when no label matches', async () => {
@@ -2245,9 +2246,118 @@ describe('openfda_drug_profile', () => {
     });
   });
 
+  describe('shortage brand selection (#138)', () => {
+    const profile = (drug: string, results: unknown[], total = results.length) => {
+      mockQuery.mockImplementation(
+        serveProfile({
+          flagged: [{ openfda: { generic_name: ['ingredient'], brand_name: [drug] } }],
+          shortage: { results, total },
+        }),
+      );
+      return runToolContract(drugProfileTool, { drug });
+    };
+
+    it('keeps the first exact presentation when the linked brand is generic', async () => {
+      const result = await profile('Marcaine', [
+        { openfda: { brand_name: ['BUPIVACAINE HYDROCHLORIDE'] }, presentation: 'Marcaine, 5 mg' },
+        { openfda: { brand_name: ['MARCAINE'] }, presentation: 'Marcaine, 10 mg' },
+      ]);
+      expect(result.structuredContent).toMatchObject({
+        shortage: { namesInput: true, presentation: 'Marcaine, 5 mg', total: 2 },
+      });
+      expect(textOfResult(result)).toContain('**Presentation:** Marcaine, 5 mg');
+    });
+
+    it.each([
+      { openfda: { brand_name: ['CLEOCIN PHOSPHATE'] } },
+      { openfda: { brand_name: ['Clindamycin', 'CLEOCIN PHOSPHATE'] } },
+      { presentation: 'CLEOCIN PHOSPHATE, Injection' },
+      { openfda: { brand_name: 'Clindamycin' }, presentation: 'CLEOCIN PHOSPHATE, Injection' },
+    ])('discloses a longer name from %j on both surfaces', async (record) => {
+      const result = await profile('Cleocin', [
+        { openfda: { brand_name: 'Cleocinex' }, presentation: 'Other, Cleocin' },
+        { presentation: 'Other Cleocin Phosphate, Injection' },
+        { ...record, status: 'Current', company_name: 'Pfizer' },
+        { presentation: 'Cleocin XR', status: 'Resolved' },
+      ]);
+      const match = 'CLEOCIN PHOSPHATE';
+      expect(result.structuredContent).toMatchObject({
+        shortage: {
+          namesInput: true,
+          company: 'Pfizer',
+          status: 'Current',
+          total: 4,
+          statusCounts: [
+            { status: null, count: 2 },
+            { status: 'Current', count: 1 },
+            { status: 'Resolved', count: 1 },
+          ],
+        },
+        notice: expect.stringContaining(match),
+      });
+      for (const surface of [
+        (result.structuredContent as { notice: string }).notice,
+        textOfResult(result),
+      ]) {
+        expect(surface).toContain(match);
+        expect(surface).toContain('name alone');
+        expect(surface).toContain('formulation or strength');
+        expect(surface).not.toContain('No shortage record names');
+      }
+    });
+
+    it('keeps a matching harmonized qualifier even when the lead drops it', async () => {
+      const result = await profile('Marcaine', [
+        { openfda: { brand_name: ['MARCAINE WITH EPINEPHRINE'] } },
+        { openfda: { brand_name: ['MARCAINE SPINAL'] }, presentation: 'Marcaine, Injection' },
+        { openfda: { brand_name: ['MARCAINE'] }, company_name: 'Hospira' },
+      ]);
+      expect(result.structuredContent).toMatchObject({
+        shortage: { product: 'MARCAINE', namesInput: true },
+      });
+      expect(textOfResult(result)).toContain('**Product:** MARCAINE | **Company:** Hospira');
+      expect(textOfResult(result)).not.toContain('name alone');
+    });
+
+    it('shows an exact linked name even when it follows another brand', async () => {
+      const result = await profile('Marcaine', [
+        { openfda: { brand_name: ['MARCAINE SPINAL', 'MARCAINE'] } },
+      ]);
+      expect(result.structuredContent).toMatchObject({
+        shortage: { product: 'MARCAINE', namesInput: true },
+      });
+      expect(textOfResult(result)).toContain('**Product:** MARCAINE |');
+      expect(textOfResult(result)).not.toContain('name alone');
+    });
+
+    it('limits a negative finding to the examined records', async () => {
+      const result = await profile(
+        'Cleocin',
+        Array(100).fill({ presentation: 'Other, Cleocin' }),
+        101,
+      );
+      expect(result.structuredContent).toMatchObject({
+        shortage: { namesInput: false, total: 101 },
+        notice: expect.stringContaining('newest 100 of 101'),
+      });
+      expect(textOfResult(result)).toContain('No shortage record among the newest 100 names');
+    });
+  });
+
   // Issue #26 — every section failure used to be swallowed into an empty best-effort
   // result, so an invalid API key was reported as a drug that could not be resolved.
   describe('section failure classification (#26)', () => {
+    it('propagates a configuration error alongside rejected URLs', async () => {
+      const failure = new McpError(JsonRpcErrorCode.ConfigurationError, 'Invalid configuration');
+      mockQuery.mockImplementation(async (endpoint: string) => {
+        if (endpoint === 'drug/shortages') throw failure;
+        throw new McpError(JsonRpcErrorCode.InvalidRequest, 'URI too long', { status: 414 });
+      });
+
+      await expect(drugProfileTool.handler({ drug: 'Cleocin' }, ctx)).rejects.toBe(failure);
+      expect(getEnrichment(ctx).notice).toBeUndefined();
+    });
+
     it('propagates an auth failure instead of reporting an unresolved drug', async () => {
       mockQuery.mockRejectedValue(
         unauthorized('openFDA API key is missing or invalid.', { reason: 'unauthorized' }),
@@ -3211,6 +3321,261 @@ describe('openfda_drug_profile adverse-event total at the HTTP boundary', () => 
 
   afterEach(() => {
     http.restore();
+  });
+
+  describe('profile query length (#139)', () => {
+    const pathIs = (path: string) => (req: Request) => new URL(req.url).pathname === path;
+    const tooLong = () => new Response(null, { status: 414 });
+    const shorter = 'Use a shorter brand or generic name.';
+
+    it('keeps a valid event miss when all other requests return 414', async () => {
+      http.route({ match: isEvent, respond: NO_MATCHES }, { match: () => true, respond: tooLong });
+      const result = await runToolContract(drugProfileTool, {
+        drug: `${'dextrose '.repeat(544)}dext`,
+      });
+      expect(result.structuredContent).toMatchObject({
+        sectionsFound: 0,
+        adverse_events: null,
+        recalls_total: null,
+        degraded: ['identity', 'label', 'recalls', 'approval', 'shortage'].map((section) => ({
+          section,
+          reason: 'query_too_long',
+        })),
+        notice: expect.stringContaining(shorter),
+      });
+      const text = textOfResult(result);
+      expect(text).toContain(shorter);
+      expect(text).toContain('No adverse-event data.');
+      expect(text).toContain('Unknown — the recall search failed');
+      expect(text).not.toMatch(/retry/i);
+    });
+
+    it('preserves populated sections when only approval fails', async () => {
+      http.route(
+        {
+          match: pathIs('/drug/drugsfda.json'),
+          respond: () => new Response('<title>URI Too Long</title>', { status: 414 }),
+        },
+        {
+          match: pathIs('/drug/label.json'),
+          respond: () =>
+            page([{ openfda: { brand_name: ['Cleocin'] }, indications_and_usage: ['Example'] }], 1),
+        },
+        {
+          match: pathIs('/drug/enforcement.json'),
+          respond: () => page([{ recall_number: 'D-99' }], 1),
+        },
+        { match: () => true, respond: NO_MATCHES },
+      );
+      const result = await runToolContract(drugProfileTool, {
+        name: `Cleocin${'-'.repeat(2350)}`,
+      } as never);
+      expect(result.structuredContent).toMatchObject({
+        meta: { resolvedVia: 'label' },
+        label: { indications: 'Example' },
+        recalls_total: 1,
+        degraded: [{ section: 'approval', reason: 'query_too_long' }],
+        notice: expect.stringContaining(shorter),
+      });
+      const text = textOfResult(result);
+      expect(text).toContain('D-99');
+      expect(text).toContain('approval (query_too_long)');
+      expect(text).toContain(shorter);
+      expect(text).not.toMatch(/retry/i);
+    });
+
+    it('rejects a profile when all six sections are blocked by HTTP 414', async () => {
+      http.route({ match: () => true, respond: tooLong });
+      const result = await runToolContract(drugProfileTool, {
+        drug_name: 'dextrose '.repeat(940),
+      } as never);
+      expect(http.calls).toHaveLength(9);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'query_too_long', retryable: false, recovery: { hint: shorter } },
+        },
+      });
+      expect(textOfResult(result)).toContain(shorter);
+      expect(textOfResult(result)).toContain('not retryable');
+    });
+
+    it('preserves an NDC-only identity despite five blocked sections', async () => {
+      http.route(
+        { match: pathIs('/drug/ndc.json'), respond: () => page([{ product_ndc: '0009-3448' }], 1) },
+        { match: () => true, respond: tooLong },
+      );
+      const result = await runToolContract(drugProfileTool, { drug: 'Cleocin' });
+      expect(result.structuredContent).toMatchObject({
+        meta: { resolvedVia: 'ndc' },
+        sectionsFound: 0,
+        notice: expect.stringContaining(shorter),
+      });
+      expect(textOfResult(result)).toContain('0009-3448');
+    });
+
+    it('keeps a mixed failure profile even if every section has a 414', async () => {
+      http.route(
+        {
+          match: pathIs('/drug/label.json'),
+          respond: () => new Response(null, { status: 400 }),
+          once: true,
+        },
+        { match: () => true, respond: tooLong },
+      );
+      const result = await runToolContract(drugProfileTool, { drug: 'Cleocin' });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining(shorter),
+        degraded: expect.arrayContaining([
+          expect.objectContaining({ section: 'label', reason: 'query_too_long' }),
+        ]),
+      });
+      expect(textOfResult(result)).toContain(shorter);
+    });
+
+    it('does not infer 414 from the response text or retry a permanent error', async () => {
+      http.route(
+        {
+          match: pathIs('/drug/shortages.json'),
+          respond: () => new Response('HTTP 414', { status: 418 }),
+        },
+        { match: () => true, respond: NO_MATCHES },
+      );
+      const result = await runToolContract(drugProfileTool, { drug: 'Cleocin' });
+      expect(result.structuredContent).toMatchObject({
+        degraded: [{ section: 'shortage', reason: 'upstream_error' }],
+      });
+      expect(textOfResult(result)).not.toMatch(/shorter|retry/i);
+    });
+
+    it('keeps a fallback label and gives shortening guidance for the failed lookup', async () => {
+      http.route(
+        { match: pathIs('/drug/label.json'), respond: tooLong, once: true },
+        { match: pathIs('/drug/label.json'), respond: () => page([LABELS.humiraCordavis], 1) },
+        { match: () => true, respond: NO_MATCHES },
+      );
+      const result = await runToolContract(drugProfileTool, { drug: 'Humira' });
+      expect(result.structuredContent).toMatchObject({
+        degraded: [],
+        notice: expect.stringContaining(shorter),
+        identity: { application_number: 'BLA125057' },
+      });
+      expect(textOfResult(result)).toContain('original-packager label search (query_too_long)');
+      expect(textOfResult(result)).not.toMatch(/retry/i);
+    });
+
+    it.each([
+      [414, 'query_too_long', true],
+      [414, 'query_too_long', false],
+      [400, 'query_error', true],
+      [400, 'query_error', false],
+    ] as const)(
+      'prioritizes HTTP %i (%s) over a transient event failure (permanent first: %s)',
+      async (status, reason, first) => {
+        vi.useFakeTimers();
+        try {
+          http.route(
+            {
+              match: (req) => isEvent(req) && !paramsOf(req).has('count'),
+              respond: () =>
+                new Promise<Response>((resolve) =>
+                  setTimeout(() => resolve(new Response(null, { status })), first ? 0 : 12_000),
+                ),
+            },
+            {
+              match: (req) => isEvent(req) || pathIs('/drug/shortages.json')(req),
+              respond: () => new Response('Unavailable', { status: 503 }),
+            },
+            { match: () => true, respond: NO_MATCHES },
+          );
+          const pending = runToolContract(drugProfileTool, { drug: 'Aspirin' });
+          await vi.runAllTimersAsync();
+          const result = await pending;
+          expect(eventRequests()).toHaveLength(9);
+          expect(result.structuredContent).toMatchObject({
+            adverse_events: null,
+            degraded: [
+              { section: 'adverse_events', reason },
+              { section: 'shortage', reason: 'upstream_error' },
+            ],
+            notice: expect.stringContaining('Retry for shortage.'),
+          });
+          const text = textOfResult(result);
+          expect(text).toContain('Unknown — the adverse-event search failed');
+          expect(text).toContain(`adverse_events (${reason})`);
+          expect(text).toContain('Retry for shortage.');
+          if (status === 414) {
+            expect(result.structuredContent).toMatchObject({
+              notice: expect.stringContaining(shorter),
+            });
+            expect(text).toContain(shorter);
+          } else {
+            expect(text).not.toContain(shorter);
+          }
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each([true, false])('keeps 414 ahead of a query error (414 first: %s)', async (first) => {
+      vi.useFakeTimers();
+      try {
+        http.route(
+          {
+            match: (req) => isEvent(req) && !paramsOf(req).has('count'),
+            respond: () =>
+              new Promise<Response>((resolve) =>
+                setTimeout(() => resolve(tooLong()), first ? 0 : 1000),
+              ),
+          },
+          {
+            match: isEvent,
+            respond: () =>
+              new Promise<Response>((resolve) =>
+                setTimeout(() => resolve(new Response(null, { status: 400 })), first ? 1000 : 0),
+              ),
+          },
+          { match: () => true, respond: NO_MATCHES },
+        );
+        const pending = runToolContract(drugProfileTool, { drug: 'Zyrtec' });
+        await vi.runAllTimersAsync();
+        const result = await pending;
+        expect(eventRequests()).toHaveLength(3);
+        expect(result.structuredContent).toMatchObject({
+          adverse_events: null,
+          degraded: [{ section: 'adverse_events', reason: 'query_too_long' }],
+          notice: expect.stringContaining(shorter),
+        });
+        const text = textOfResult(result);
+        expect(text).toContain(shorter);
+        expect(text).not.toMatch(/retry/i);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('normalizes a long name before building queries and preserves the raw echo', async () => {
+      http.route(
+        {
+          match: pathIs('/drug/label.json'),
+          respond: () => page([{ openfda: { brand_name: ['Cleocin'] } }], 1),
+        },
+        { match: () => true, respond: NO_MATCHES },
+      );
+      const drug = `Cleocin${'®'.repeat(4900)}`;
+      const result = await runToolContract(drugProfileTool, { drug });
+      expect(result.structuredContent).toMatchObject({
+        meta: { drug, resolvedVia: 'label' },
+        degraded: [],
+      });
+      expect(textOfResult(result)).toContain(drug);
+      expect(paramsOf(http.calls[0]!.request).get('search')).toBe(
+        `(${flaggedLabelSearch('Cleocin')})`,
+      );
+    });
   });
 
   it('reads total from a limit=0 search for the same match, on both surfaces', async () => {

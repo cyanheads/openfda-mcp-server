@@ -23,7 +23,7 @@ import type { OpenFdaQueryParams, OpenFdaResponse } from '@/services/openfda/typ
 
 /**
  * What a cursor is bound to: the endpoint, `search`, and `sort` exactly as the
- * call sends them to the service — after the schema's normalization and any
+ * call sends them to the service — after search normalization and any
  * default sort the tool applies. Build it once per call and pass the same
  * object to {@link resolveCursor}, {@link nextCursorField}, and the request.
  */

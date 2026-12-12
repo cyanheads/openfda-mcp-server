@@ -211,8 +211,7 @@ describe('openfda_search_drug_shortages', () => {
   /*
    * #102 — a calendar date on one of the four date fields reaches openFDA as
    * YYYY-MM-DD. Assertions name the date sent and the form that must be gone, not
-   * the bytes around it, so they hold whether or not the shared search schema
-   * quotes an unquoted hyphenated value first.
+   * the bytes around it, so date formatting and term quoting are independent.
    */
   describe('date rewrite (#102)', () => {
     const MATCHED = {
@@ -324,7 +323,7 @@ describe('openfda_search_drug_shortages', () => {
       results: [],
     };
     const clause = (field: string) =>
-      `Dates inside the ${field}:(...) group are sent as written, so write each one YYYY-MM-DD.`;
+      `Dates inside the ${field}:(...) group keep their original format, so write each one YYYY-MM-DD.`;
     const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
       (result.structuredContent as { notice?: string }).notice;
     const textOfResult = (result: Awaited<ReturnType<typeof runToolContract>>) =>
@@ -375,7 +374,7 @@ describe('openfda_search_drug_shortages', () => {
       const result = await runToolContract(searchDrugShortagesTool, { search });
 
       expect(noticeOf(result)).toContain('No drug shortage records matched search:');
-      expect(noticeOf(result)).not.toContain('group are sent as written');
+      expect(noticeOf(result)).not.toContain('group keep their original format');
     });
 
     it('says nothing of groups on a page that holds records', async () => {
@@ -388,8 +387,8 @@ describe('openfda_search_drug_shortages', () => {
         search: 'update_date:("2026-11-20" OR "2026-11-19")',
       });
 
-      expect(String(noticeOf(result) ?? '')).not.toContain('group are sent as written');
-      expect(textOfResult(result)).not.toContain('group are sent as written');
+      expect(String(noticeOf(result) ?? '')).not.toContain('group keep their original format');
+      expect(textOfResult(result)).not.toContain('group keep their original format');
     });
 
     it('says nothing of groups on an empty page past the end of a matched set', async () => {
@@ -404,7 +403,7 @@ describe('openfda_search_drug_shortages', () => {
       });
 
       expect(noticeOf(result)).toContain('No records at skip=100: 95 matched');
-      expect(noticeOf(result)).not.toContain('group are sent as written');
+      expect(noticeOf(result)).not.toContain('group keep their original format');
     });
   });
 

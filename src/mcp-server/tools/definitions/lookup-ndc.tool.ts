@@ -15,10 +15,10 @@ import {
   codeLiteral,
   emptyPageBody,
   formatRemainingFields,
-  lineContent,
   projectedRecordLines,
+  recordItem,
+  recordLine,
   searchLead,
-  singleLine,
 } from '@/mcp-server/tools/format-utils.js';
 import {
   type CursorQuery,
@@ -47,8 +47,8 @@ import {
 } from '@/mcp-server/tools/schema-utils.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
@@ -192,15 +192,13 @@ const NSDE_RENDERED = new Set([
  */
 function nsdeRecordLines(r: Record<string, unknown>): string[] {
   const ndcs = [
-    r.package_ndc ? `**Package NDC:** ${r.package_ndc}` : undefined,
-    r.package_ndc11 ? `**NDC11:** ${r.package_ndc11}` : undefined,
+    r.package_ndc ? recordLine`**Package NDC:** ${r.package_ndc}` : undefined,
+    r.package_ndc11 ? recordLine`**NDC11:** ${r.package_ndc11}` : undefined,
   ].filter(Boolean);
   return [
-    singleLine(`### ${r.proprietary_name || r.package_ndc11 || r.package_ndc || 'Unknown'}`),
-    ...(ndcs.length > 0 ? [singleLine(ndcs.join(' | '))] : []),
-    ...(r.marketing_end_date
-      ? [singleLine(`**Marketing end date:** ${r.marketing_end_date}`)]
-      : []),
+    recordLine`### ${r.proprietary_name || r.package_ndc11 || r.package_ndc || 'Unknown'}`,
+    ...(ndcs.length > 0 ? [ndcs.join(' | ')] : []),
+    ...(r.marketing_end_date ? [recordLine`**Marketing end date:** ${r.marketing_end_date}`] : []),
     ...formatRemainingFields(r, NSDE_RENDERED),
   ];
 }
@@ -278,15 +276,15 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    assertSearchDelimitersBalanced(input.search, ctx);
     const { endpoint, schema } = DATASETS[input.dataset];
+    const search = prepareSearch(endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, endpoint, ctx);
-    const query: CursorQuery = { endpoint, search: input.search, sort: input.sort };
+    const query: CursorQuery = { endpoint, search, sort: input.sort };
     const searchAfter = resolveCursor(input, query, ctx);
     const noMatch = () =>
       input.dataset === 'nsde'
         ? NSDE_MISS
-        : `No NDC records matched the query. ${nsdeRoute(input.search) ?? 'Try broadening the search — use brand_name, generic_name, or active_ingredients.name fields.'} ${formatFieldHint('drug/ndc')}`;
+        : `No NDC records matched the query. ${nsdeRoute(search) ?? 'Try broadening the search — use brand_name, generic_name, or active_ingredients.name fields.'} ${formatFieldHint('drug/ndc')}`;
 
     const projection = recordProjection(input.fields, IDENTITY_KEYS);
     const canvas = getCanvas();
@@ -332,7 +330,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
 
     ctx.log.info('NDC lookup completed', {
       endpoint,
-      search: input.search,
+      search,
       total: response.meta.total,
       returned: page.results.length,
     });
@@ -371,24 +369,22 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
         continue;
       }
       const title = r.brand_name ?? r.generic_name ?? r.product_ndc ?? 'Unknown';
-      lines.push(singleLine(`### ${title}`));
+      lines.push(recordLine`### ${title}`);
       lines.push(
-        singleLine(`**NDC:** ${r.product_ndc ?? 'N/A'} | **Labeler:** ${r.labeler_name ?? 'N/A'}`),
+        recordLine`**NDC:** ${r.product_ndc ?? 'N/A'} | **Labeler:** ${r.labeler_name ?? 'N/A'}`,
       );
-      if (r.generic_name && r.brand_name) lines.push(singleLine(`**Generic:** ${r.generic_name}`));
-      if (r.dosage_form) lines.push(singleLine(`**Form:** ${r.dosage_form}`));
+      if (r.generic_name && r.brand_name) lines.push(recordLine`**Generic:** ${r.generic_name}`);
+      if (r.dosage_form) lines.push(recordLine`**Form:** ${r.dosage_form}`);
       if (r.route)
         lines.push(
-          singleLine(`**Route:** ${(Array.isArray(r.route) ? r.route : [r.route]).join(', ')}`),
+          recordLine`**Route:** ${(Array.isArray(r.route) ? r.route : [r.route]).join(', ')}`,
         );
-      if (r.marketing_category) lines.push(singleLine(`**Category:** ${r.marketing_category}`));
+      if (r.marketing_category) lines.push(recordLine`**Category:** ${r.marketing_category}`);
 
       const ingredients = r.active_ingredients ?? [];
       if (ingredients.length > 0) {
         lines.push(
-          singleLine(
-            `**Active ingredients:** ${ingredients.map((i: Record<string, unknown>) => `${i.name}${i.strength ? ` (${i.strength})` : ''}`).join(', ')}`,
-          ),
+          recordLine`**Active ingredients:** ${ingredients.map((i: Record<string, unknown>) => `${i.name}${i.strength ? ` (${i.strength})` : ''}`).join(', ')}`,
         );
       }
 
@@ -396,7 +392,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
       if (packaging.length > 0) {
         lines.push(`**Packaging:**`);
         for (const p of packaging) {
-          lines.push(`- ${lineContent(`${p.package_ndc ?? ''}: ${p.description ?? 'N/A'}`)}`);
+          lines.push(`- ${recordItem(`${p.package_ndc ?? ''}: ${p.description ?? 'N/A'}`)}`);
           // Marketing dates and the sample flag.
           lines.push(...formatRemainingFields(p, new Set(['package_ndc', 'description'])));
         }
@@ -405,7 +401,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
       }
 
       if (r.listing_expiration_date)
-        lines.push(singleLine(`**Listing expires:** ${r.listing_expiration_date}`));
+        lines.push(recordLine`**Listing expires:** ${r.listing_expiration_date}`);
       lines.push(...formatRemainingFields(r, rendered));
       lines.push('');
     }

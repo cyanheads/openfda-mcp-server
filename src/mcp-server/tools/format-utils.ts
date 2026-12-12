@@ -278,6 +278,85 @@ export function singleLine(text: string): string {
 }
 
 /**
+ * Even unmatched delimiters can pair across values and soft breaks. Intraword
+ * underscores and ordinary comparisons, ampersands and backslashes stay raw.
+ * A closing hash run can disappear in an ATX heading.
+ */
+const COMMONMARK_SYNTAX =
+  /^[ \t]|[ \t]$|(?:^|[ \t])#+$|[*`]|\][([]|\\(?=[!-/:-@[-`{-~]|$)|<(?=[A-Za-z/!?])|&(?=#\d+;|#[xX][0-9a-fA-F]+;|[A-Za-z][A-Za-z0-9]*;)|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/;
+
+// GFM also has strikethrough. A bare URL like https://example.org/~user is safe in both.
+const needsCode = (text: string) => text.includes('~') || COMMONMARK_SYNTAX.test(text);
+
+/**
+ * GFM treats a bare URL as one link. CommonMark can pair markers even
+ * across two URLs, so use an explicit autolink for sensitive paths.
+ * Keep sentence punctuation and unmatched closing parentheses outside.
+ */
+function recordAddress(link: string): string {
+  if (!COMMONMARK_SYNTAX.test(link)) return link;
+  if (link.includes('>')) return codeLiteral(link);
+  let balance = 0;
+  for (const c of link) {
+    if (c === '(') balance++;
+    if (c === ')') balance--;
+  }
+  let end = link.length;
+  while (end > 0 && LINK_TRAIL.has(link[end - 1] as string)) {
+    if (link[end - 1] === ')') {
+      if (balance >= 0) break;
+      balance++;
+    }
+    end--;
+  }
+  const address = link.slice(0, end);
+  const trail = link.slice(end);
+  if (!address.startsWith('www.')) return `<${address}>${trail}`;
+  // A scheme-less address needs a link destination, where references and escapes are active.
+  const destination = address.replaceAll('&', '&amp;').replaceAll('\\', '\\\\');
+  return `[${codeLiteral(address)}](<http://${destination}>)${trail}`;
+}
+
+/** Protect a single-line value, keeping bare web addresses outside code spans. */
+export function recordText(value: string): string {
+  const text = singleLine(value);
+  if (!needsCode(text)) return text;
+  let out = '';
+  let from = 0;
+  // Keep whitespace and the '=' in key=value outside code. A URL may itself
+  // contain another URL in a query parameter, so measure each span just once.
+  let span: LinkSpan | undefined;
+  for (const match of text.matchAll(/(?<![^\s=])\(?(?:https?:\/\/|www\.)/gi)) {
+    const start = match.index;
+    if (span && start < span.end) continue;
+    const opener = match[0].startsWith('(') ? match[0].slice(1) : match[0];
+    const at = start + match[0].length - opener.length;
+    span = measureLinkSpan(text, at);
+    if (!exemptLink(text, at, opener, span, false)) continue;
+    const before = text.slice(from, Math.max(from, start - 1));
+    out += needsCode(before) ? codeLiteral(before) : before;
+    out += text.slice(from + before.length, at);
+    out += recordAddress(text.slice(at, span.end));
+    out += text.slice(span.end, span.end + 1);
+    from = span.end + 1;
+  }
+  if (from === 0) return codeLiteral(text);
+  const rest = text.slice(from);
+  return out + (needsCode(rest) ? codeLiteral(rest) : rest);
+}
+
+/** Interpolations are record data. Only the template itself contains Markdown. */
+export function recordLine(parts: TemplateStringsArray, ...values: unknown[]): string {
+  return String.raw({ raw: parts }, ...values.map((value) => recordText(String(value))));
+}
+
+/** Protect list text without escaping the opening backticks of a generated code span. */
+export function recordItem(value: string): string {
+  const text = recordText(value);
+  return text.startsWith('`') ? text : lineContent(text);
+}
+
+/**
  * A block marker opening a line, past up to three columns of indent: an ATX
  * heading, a block quote, a bullet, a `*` or `_` thematic break, a `=` setext
  * underline, a line of only `-`, `:`, `|`, and blanks (a `-` thematic break or
@@ -320,8 +399,7 @@ export function formatCell(value: unknown): string {
  * Render record fields not in the `rendered` set as `**Label:** value` lines.
  * String arrays render as comma-joined values; objects flatten one level into
  * `key=value` pairs; deeper structures fall back to JSON. Skips null, undefined,
- * empty strings, and empty containers. Each line is flattened by
- * {@link singleLine}, so a multi-line value stays on its label line.
+ * empty strings, and empty containers. Each value stays on its label line.
  *
  * `rendered` names only the keys a caller's own lines emit **verbatim and
  * unconditionally** — that is what keeps `content[]` complete against a dynamic
@@ -338,7 +416,7 @@ export function formatRemainingFields(
     if (rendered.has(key)) continue;
     const formatted = renderValue(value);
     if (formatted == null) continue;
-    lines.push(singleLine(`**${humanizeField(key)}:** ${formatted}`));
+    lines.push(recordLine`**${humanizeField(key)}:** ${formatted}`);
   }
   return lines;
 }
@@ -529,7 +607,7 @@ export function projectedRecordLines(
     .map((key) => ({ key, value: renderValue(valuesAt(record, key.split('.'))) }))
     .find((entry) => entry.value !== null);
   return [
-    singleLine(heading ? `### ${heading.key}: ${heading.value}` : '### Record'),
+    heading ? recordLine`### ${heading.key}: ${heading.value}` : '### Record',
     ...formatRemainingFields(record, new Set(heading ? [heading.key] : [])),
   ];
 }

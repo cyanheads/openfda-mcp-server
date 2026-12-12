@@ -13,11 +13,11 @@ import {
   codeLiteral,
   emptyPageBody,
   formatRemainingFields,
-  lineContent,
   projectedRecordLines,
+  recordItem,
+  recordLine,
   renderValue,
   searchLead,
-  singleLine,
 } from '@/mcp-server/tools/format-utils.js';
 import {
   type CursorQuery,
@@ -47,8 +47,8 @@ import {
 import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
@@ -191,21 +191,21 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    assertSearchDelimitersBalanced(input.search, ctx);
+    const search = prepareSearch('animalandveterinary/event', input.search, ctx);
     const size = resolvePageSize(input.limit, 'animalandveterinary/event', ctx);
     const query: CursorQuery = {
       endpoint: 'animalandveterinary/event',
-      search: input.search,
+      search,
       sort: sortOrNewest(input, NEWEST_FIRST),
     };
     const searchAfter = resolveCursor(input, query, ctx);
 
-    const named = input.search ? fieldPathsNamed(input.search) : [];
+    const named = search ? fieldPathsNamed(search) : [];
     const maskedFieldNote = MASKED_FIELDS.some((field) => named.includes(field))
       ? ` ${MASKED_FIELD_GUIDANCE}`
       : '';
     const noMatch = () =>
-      `No animal adverse event reports matched${input.search ? ` search: ${codeLiteral(input.search)}` : ''}. Try broader filters — use animal.species, drug.active_ingredients.name, or reaction.veddra_term_name fields.${maskedFieldNote} ${formatFieldHint('animalandveterinary/event')}`;
+      `No animal adverse event reports matched${search ? ` search: ${codeLiteral(search)}` : ''}. Try broader filters — use animal.species, drug.active_ingredients.name, or reaction.veddra_term_name fields.${maskedFieldNote} ${formatFieldHint('animalandveterinary/event')}`;
 
     const projection = recordProjection(input.fields, IDENTITY_KEYS);
     const canvas = getCanvas();
@@ -270,11 +270,9 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
         lines.push(...projectedRecordLines(r, IDENTITY_KEYS), '');
         continue;
       }
-      lines.push(singleLine(`### Report ${r.unique_aer_id_number ?? 'N/A'}`));
+      lines.push(recordLine`### Report ${r.unique_aer_id_number ?? 'N/A'}`);
       lines.push(
-        singleLine(
-          `**Received:** ${r.original_receive_date ?? 'N/A'} | **Serious:** ${r.serious_ae === 'true' ? 'Yes' : r.serious_ae === 'false' ? 'No' : (r.serious_ae ?? 'N/A')}`,
-        ),
+        recordLine`**Received:** ${r.original_receive_date ?? 'N/A'} | **Serious:** ${r.serious_ae === 'true' ? 'Yes' : r.serious_ae === 'false' ? 'No' : (r.serious_ae ?? 'N/A')}`,
       );
 
       // Animal details
@@ -290,7 +288,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
         ]
           .filter(Boolean)
           .join(', ');
-        if (speciesBreed) lines.push(singleLine(`**Animal:** ${speciesBreed}`));
+        if (speciesBreed) lines.push(recordLine`**Animal:** ${speciesBreed}`);
 
         const age = animal.age as Record<string, unknown> | undefined;
         const weight = animal.weight as Record<string, unknown> | undefined;
@@ -304,7 +302,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
         ]
           .filter(Boolean)
           .join(' | ');
-        if (animalDetails) lines.push(`  ${lineContent(animalDetails)}`);
+        if (animalDetails) lines.push(`  ${recordItem(animalDetails)}`);
         // Breed detail, age/weight qualifiers, physiological status, sex code.
         lines.push(...formatRemainingFields(animal, new Set(['species', 'gender'])));
       }
@@ -316,7 +314,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
           .map((rx) => rx.veddra_term_name)
           .filter(Boolean)
           .join(', ');
-        if (reactionNames) lines.push(singleLine(`**Reactions:** ${reactionNames}`));
+        if (reactionNames) lines.push(recordLine`**Reactions:** ${reactionNames}`);
         for (const rx of reactions) {
           lines.push(...formatRemainingFields(rx, new Set(['veddra_term_name'])));
         }
@@ -346,7 +344,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
           ]
             .filter(Boolean)
             .join('; ');
-          lines.push(`- ${lineContent(`${name}${qualifiers ? ` (${qualifiers})` : ''}`)}`);
+          lines.push(`- ${recordItem(`${name}${qualifiers ? ` (${qualifiers})` : ''}`)}`);
           /**
            * Ingredient doses, lot number, dosage form, manufacturer, ATC code — a
            * masked manufacturer name labelled the way the brand is, never shown as a firm.
@@ -379,16 +377,16 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
           .map((o) => o.medical_status)
           .filter(Boolean)
           .join(', ');
-        if (outcomeStatuses) lines.push(singleLine(`**Outcome:** ${outcomeStatuses}`));
+        if (outcomeStatuses) lines.push(recordLine`**Outcome:** ${outcomeStatuses}`);
         for (const o of outcomes) {
           lines.push(...formatRemainingFields(o, new Set(['medical_status'])));
         }
       }
 
       // Reporter and type
-      if (r.primary_reporter) lines.push(singleLine(`**Reporter:** ${r.primary_reporter}`));
-      if (r.type_of_information) lines.push(singleLine(`**Type:** ${r.type_of_information}`));
-      if (r.foreign_or_domestic) lines.push(singleLine(`**Origin:** ${r.foreign_or_domestic}`));
+      if (r.primary_reporter) lines.push(recordLine`**Reporter:** ${r.primary_reporter}`);
+      if (r.type_of_information) lines.push(recordLine`**Type:** ${r.type_of_information}`);
+      if (r.foreign_or_domestic) lines.push(recordLine`**Origin:** ${r.foreign_or_domestic}`);
 
       /**
        * Render remaining top-level fields — the serious_ae code, receiver,
@@ -411,7 +409,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
       ]
         .filter(Boolean)
         .join(', ');
-      if (numberInfo) lines.push(singleLine(`**Animals:** ${numberInfo}`));
+      if (numberInfo) lines.push(recordLine`**Animals:** ${numberInfo}`);
       rendered.add('number_of_animals_treated');
       rendered.add('number_of_animals_affected');
 

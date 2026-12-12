@@ -39,11 +39,11 @@ import {
   codeLiteral,
   emptyPageBody,
   formatRemainingFields,
-  lineContent,
   projectedRecordLines,
+  recordItem,
+  recordLine,
   renderValue,
   searchLead,
-  singleLine,
 } from '@/mcp-server/tools/format-utils.js';
 import {
   type CursorQuery,
@@ -74,8 +74,8 @@ import {
 import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
@@ -188,13 +188,13 @@ function reactionLines(reactions: Record<string, unknown>[]): string[] {
   if (reactions.length === 0) return [];
   const versions = new Set(reactions.map((rx) => renderValue(rx.reactionmeddraversionpt)));
   const shared = versions.size === 1 ? ([...versions][0] ?? null) : null;
-  const lines = [singleLine(`**Reactions${shared ? ` (MedDRA ${shared})` : ''}:**`)];
+  const lines = [shared ? recordLine`**Reactions (MedDRA ${shared}):**` : '**Reactions:**'];
   for (const rx of reactions) {
     const version = shared ? null : renderValue(rx.reactionmeddraversionpt);
     const outcome = renderValue(codeLabel(REACTION_OUTCOMES, rx.reactionoutcome));
     const term = renderValue(rx.reactionmeddrapt) ?? 'Unknown';
     lines.push(
-      `- ${lineContent(`${term}${version ? ` (MedDRA ${version})` : ''}${outcome ? ` — ${outcome}` : ''}`)}`,
+      `- ${recordItem(`${term}${version ? ` (MedDRA ${version})` : ''}${outcome ? ` — ${outcome}` : ''}`)}`,
     );
     lines.push(...formatRemainingFields(rx, REACTION_ITEM_FIELDS));
   }
@@ -226,19 +226,19 @@ function patientLines(patient: Record<string, unknown>): string[] {
  */
 function cosmeticLines(r: Record<string, unknown>): string[] {
   const id = renderValue(r.report_number);
-  const lines = [singleLine(`### Report${id ? ` ${id}` : ''}`)];
+  const lines = [id ? recordLine`### Report ${id}` : '### Report'];
   const received = [
     ['Initial received', renderValue(r.initial_received_date)],
     ['Latest received', renderValue(r.latest_received_date)],
-  ].flatMap(([label, date]) => (date ? [`**${label}:** ${date}`] : []));
-  if (received.length > 0) lines.push(singleLine(received.join(' | ')));
+  ].flatMap(([label, date]) => (date ? [recordLine`**${label}:** ${date}`] : []));
+  if (received.length > 0) lines.push(received.join(' | '));
   for (const [label, key] of [
     ['Patient', 'patient'],
     ['Reactions', 'reactions'],
     ['Outcomes', 'outcomes'],
   ] as const) {
     const value = renderValue(r[key]);
-    if (value) lines.push(singleLine(`**${label}:** ${value}`));
+    if (value) lines.push(recordLine`**${label}:** ${value}`);
   }
   const rendered = new Set([
     'report_number',
@@ -256,7 +256,7 @@ function cosmeticLines(r: Record<string, unknown>): string[] {
     for (const p of products) {
       const role = renderValue(p.role);
       const item = [renderValue(p.product_name), role ? `(role: ${role})` : null];
-      lines.push(`- ${lineContent(item.filter(Boolean).join(' '))}`);
+      lines.push(`- ${recordItem(item.filter(Boolean).join(' '))}`);
       lines.push(...formatRemainingFields(p, new Set(['product_name', 'role'])));
     }
     // A blank line ends the list, so the fields below stay outside the last product's item.
@@ -352,23 +352,23 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    assertSearchDelimitersBalanced(input.search, ctx);
 
     const endpoint = `${input.category}/event` as const;
+    const search = prepareSearch(endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, endpoint, ctx);
     const query: CursorQuery = {
       endpoint,
-      search: input.search,
+      search,
       sort: sortOrNewest(input, NEWEST_FIRST[input.category]),
     };
     const searchAfter = resolveCursor(input, query, ctx);
     const noMatch = () =>
-      `No adverse event reports matched${input.search ? ` search: ${codeLiteral(input.search)}` : ''} in ${endpoint}. Try broadening filters or checking field names (for product searches use ${PRODUCT_FIELD_HINT[input.category]}). ${formatFieldHint(endpoint)}`;
+      `No adverse event reports matched${search ? ` search: ${codeLiteral(search)}` : ''} in ${endpoint}. Try broadening filters or checking field names (for product searches use ${PRODUCT_FIELD_HINT[input.category]}). ${formatFieldHint(endpoint)}`;
 
     const projection = pageProjection(endpoint, IDENTITY_KEYS, {
       fields: input.fields,
       include: input.include,
-      searched: input.search ? fieldPathsNamed(input.search) : undefined,
+      searched: search ? fieldPathsNamed(search) : undefined,
     });
     const canvas = getCanvas();
     const staging = input.stage || input.canvas_id !== undefined;
@@ -439,19 +439,20 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
        * every device report into the drug renderer.
        */
       if (r.device) {
-        lines.push(singleLine(`### Report ${r.report_number ?? r.mdr_report_key ?? 'N/A'}`));
-        if (r.event_type) lines.push(singleLine(`**Event type:** ${r.event_type}`));
+        lines.push(recordLine`### Report ${r.report_number ?? r.mdr_report_key ?? 'N/A'}`);
+        if (r.event_type) lines.push(recordLine`**Event type:** ${r.event_type}`);
         for (const d of Array.isArray(r.device) ? r.device : []) {
+          const name = d.brand_name ?? d.generic_name ?? 'Unknown';
           lines.push(
-            singleLine(
-              `**Device:** ${d.brand_name ?? d.generic_name ?? 'Unknown'}${d.manufacturer_d_name ? ` by ${d.manufacturer_d_name}` : ''}`,
-            ),
+            d.manufacturer_d_name
+              ? recordLine`**Device:** ${name} by ${d.manufacturer_d_name}`
+              : recordLine`**Device:** ${name}`,
           );
           lines.push(...formatRemainingFields(d, new Set(['brand_name', 'manufacturer_d_name'])));
         }
         for (const t of (r.mdr_text ?? []) as Record<string, unknown>[]) {
           const label = t.text_type_code ? `Narrative (${t.text_type_code})` : 'Narrative';
-          if (t.text) lines.push(singleLine(`**${label}:** ${t.text as string}`));
+          if (t.text) lines.push(recordLine`**${label}:** ${t.text as string}`);
           lines.push(...formatRemainingFields(t, new Set(['text', 'text_type_code'])));
         }
 
@@ -470,17 +471,13 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
       else if (r.patient) {
         const patient = r.patient;
 
-        lines.push(singleLine(`### Report ${r.safetyreportid ?? 'N/A'}`));
+        lines.push(recordLine`### Report ${r.safetyreportid ?? 'N/A'}`);
         lines.push(
-          singleLine(
-            `**Date:** ${r.receivedate ?? 'N/A'} | **Serious:** ${r.serious === '1' ? 'Yes' : r.serious === '2' ? 'No' : (r.serious ?? 'N/A')}`,
-          ),
+          recordLine`**Date:** ${r.receivedate ?? 'N/A'} | **Serious:** ${r.serious === '1' ? 'Yes' : r.serious === '2' ? 'No' : (r.serious ?? 'N/A')}`,
         );
         if (patient.patientsex)
           lines.push(
-            singleLine(
-              `**Patient:** Sex ${patient.patientsex === '1' ? 'Male' : patient.patientsex === '2' ? 'Female' : patient.patientsex}`,
-            ),
+            recordLine`**Patient:** Sex ${patient.patientsex === '1' ? 'Male' : patient.patientsex === '2' ? 'Female' : patient.patientsex}`,
           );
         lines.push(...reactionLines((patient.reaction ?? []) as Record<string, unknown>[]));
 
@@ -507,7 +504,7 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
               .filter(Boolean)
               .join(', ');
             lines.push(
-              `- ${lineContent(`${d.medicinalproduct ?? 'Unknown'}${detail ? ` (${detail})` : ''}`)}`,
+              `- ${recordItem(`${d.medicinalproduct ?? 'Unknown'}${detail ? ` (${detail})` : ''}`)}`,
             );
             lines.push(
               ...formatRemainingFields(
@@ -532,18 +529,14 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
       }
       // Food adverse events
       else if (r.products || r.reactions) {
-        lines.push(singleLine(`### Report ${r.report_number ?? 'N/A'}`));
+        lines.push(recordLine`### Report ${r.report_number ?? 'N/A'}`);
         if (r.reactions)
           lines.push(
-            singleLine(
-              `**Reactions:** ${(Array.isArray(r.reactions) ? r.reactions : [r.reactions]).join(', ')}`,
-            ),
+            recordLine`**Reactions:** ${(Array.isArray(r.reactions) ? r.reactions : [r.reactions]).join(', ')}`,
           );
         if (r.outcomes)
           lines.push(
-            singleLine(
-              `**Outcomes:** ${(Array.isArray(r.outcomes) ? r.outcomes : [r.outcomes]).join(', ')}`,
-            ),
+            recordLine`**Outcomes:** ${(Array.isArray(r.outcomes) ? r.outcomes : [r.outcomes]).join(', ')}`,
           );
         const productsList = (r.products ?? []) as Record<string, unknown>[];
         if (productsList.length > 0) {
@@ -556,7 +549,7 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
             ]
               .filter(Boolean)
               .join(', ');
-            lines.push(`- ${lineContent(`${name}${detail ? ` (${detail})` : ''}`)}`);
+            lines.push(`- ${recordItem(`${name}${detail ? ` (${detail})` : ''}`)}`);
             lines.push(
               ...formatRemainingFields(p, new Set(['name_brand', 'role', 'industry_code'])),
             );

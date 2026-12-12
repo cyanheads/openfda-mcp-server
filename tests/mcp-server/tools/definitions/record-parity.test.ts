@@ -8,8 +8,10 @@
  * @module tests/mcp-server/tools/definitions/record-parity.test
  */
 
+import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { dataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
+import { drugProfileTool } from '@/mcp-server/tools/definitions/drug-profile.tool.js';
 import { getDrugLabelTool } from '@/mcp-server/tools/definitions/get-drug-label.tool.js';
 import { lookupNdcTool } from '@/mcp-server/tools/definitions/lookup-ndc.tool.js';
 import { searchAdverseEventsTool } from '@/mcp-server/tools/definitions/search-adverse-events.tool.js';
@@ -19,8 +21,10 @@ import { searchDrugApprovalsTool } from '@/mcp-server/tools/definitions/search-d
 import { searchDrugShortagesTool } from '@/mcp-server/tools/definitions/search-drug-shortages.tool.js';
 import { searchRecallsTool } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { searchTobaccoReportsTool } from '@/mcp-server/tools/definitions/search-tobacco-reports.tool.js';
+import { initOpenFdaService } from '@/services/openfda/openfda-service.js';
 import { LIVE_CLASSIFICATION, SPARSE_CLASSIFICATION } from '../../../fixtures/device-records.js';
 import { FOOTNOTE_REF, LIST_IN_CELL, WARFARIN_DOSING } from '../../../fixtures/spl-tables.js';
+import { codeLiteralsIn, renderCommonMark } from '../../../helpers/commonmark.js';
 import { toolsWithInput } from '../../../helpers/tool-registry.js';
 
 /** Every scalar leaf under `value`, keyed by its dotted path. */
@@ -878,6 +882,131 @@ function renderRewritten(
 
 /** The text a line's block content opens with, past one list marker or its indent. */
 const blockStart = (line: string) => line.replace(/^- /, '').trimStart();
+
+describe('literal values inside record Markdown (#137)', () => {
+  it.each([
+    ['device', 'code_info', '*+M405M163I*', false],
+    ['food', 'product_description', '***PRODUCE OF MEXICO***JAMMIN PEPPERS***', false],
+    ['drug', 'product_description', '3MG/ML **5ML**', false],
+    ['drug', 'product_description', '3MG/ML **5ML**', true],
+  ] as const)(
+    'preserves %s %s %j on both surfaces (projected=%s)',
+    async (category, key, text, projected) => {
+      const record = { [key]: text };
+      const http = createFetchMock([
+        {
+          match: () => true,
+          respond: () => Response.json({ meta: { results: META }, results: [record] }),
+        },
+      ]);
+      initOpenFdaService();
+      http.install();
+      try {
+        const result = await runToolContract(searchRecallsTool, {
+          category,
+          ...(category === 'device' ? { endpoint: 'recall', search: 'code_info:"M405M163I"' } : {}),
+          ...(projected ? { fields: [key] } : {}),
+        });
+        expect(result.structuredContent).toMatchObject({ results: [record] });
+        const blocks = result.content.filter((b) => b.type === 'text').map((b) => b.text);
+        expect(blocks.join('\n')).toContain(text);
+        expect(blocks.flatMap((block) => codeLiteralsIn(renderCommonMark(block)))).toContain(text);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it.each([...CASES.filter((c) => 'results' in (c.result as object)), ...PROJECTED_CASES])(
+    '$name preserves each occurrence, including repeated leaves in titles and summaries',
+    (testCase) => {
+      let i = 0;
+      const raw = renderRewritten(testCase, () => `**item${++i}**`).join('\n');
+      const sentinels = /\*\*item\d+\*\*/g;
+      const expected = raw.match(sentinels);
+      expect(expected).not.toBeNull();
+      expect(renderCommonMark(raw).match(sentinels)).toEqual(expected);
+    },
+  );
+
+  it('keeps the drug profile’s authored labels, lists and caller literals', () => {
+    const blocks = drugProfileTool.format!({
+      meta: { drug: '*drug*', resolvedVia: 'label', fanOutKey: 'drug' },
+      identity: {
+        brand_names: ['*one', 'two*'],
+        generic_name: null,
+        manufacturer: '*maker*',
+        product_ndc: null,
+        application_number: null,
+        is_original_packager: null,
+        rxcui: null,
+        spl_set_id: null,
+      },
+      label: { indications: '**pain**', warnings: null, dosage: null },
+      adverse_events: { total: 1, seriousCount: 0, topReactions: [{ term: '*rash*', count: 1 }] },
+      recalls: [
+        {
+          recall_number: '*id*',
+          reason: '*reason*',
+          status: null,
+          classification: null,
+          recalling_firm: null,
+          date: null,
+        },
+      ],
+      recalls_total: 1,
+      approval: {
+        applicationNumber: null,
+        sponsor: '*firm*',
+        marketingStatus: null,
+        approvalDate: null,
+        reviewPriority: null,
+        submissionClass: null,
+        brandNames: [],
+        candidates: 1,
+      },
+      shortage: {
+        status: null,
+        availability: null,
+        product: '*product*',
+        company: null,
+        presentation: null,
+        namesInput: true,
+        total: 1,
+        statusCounts: [{ status: '*status*', count: 1 }],
+      },
+      degraded: [],
+    });
+    const html = blocks.map((b) => (b.type === 'text' ? renderCommonMark(b.text) : '')).join('');
+    expect(html).toContain('<h1>Drug profile: <code>*drug*</code></h1>');
+    expect(html).toContain('<strong>Manufacturer:</strong>');
+    expect(html).toContain('<li><code>*rash*</code>: 1</li>');
+    for (const value of [
+      '*one',
+      'two*',
+      '*maker*',
+      '**pain**',
+      '*id*',
+      '*reason*',
+      '*firm*',
+      '*product*',
+      '*status*',
+    ]) {
+      expect(html).toContain(value);
+    }
+  });
+});
+
+it('keeps ordinary record text and separators copyable', () => {
+  const lines = renderRewritten(
+    CASES.find((c) => c.name === 'openfda_search_recalls')!,
+    () => 'recall_number p<0.05 AT&T CARBIDOPA\\LEVODOPA',
+  );
+  expect(lines).toContain('Product: recall_number p<0.05 AT&T CARBIDOPA\\LEVODOPA');
+  expect(lines).toContain(
+    'Status: recall_number p<0.05 AT&T CARBIDOPA\\LEVODOPA | recall_number p<0.05 AT&T CARBIDOPA\\LEVODOPA',
+  );
+});
 
 /**
  * #67 — upstream text cannot change the block structure `content[]` builds around

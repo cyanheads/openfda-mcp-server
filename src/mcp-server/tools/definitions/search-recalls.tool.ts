@@ -17,8 +17,8 @@ import {
   emptyPageBody,
   formatRemainingFields,
   projectedRecordLines,
+  recordLine,
   searchLead,
-  singleLine,
 } from '@/mcp-server/tools/format-utils.js';
 import {
   type CursorQuery,
@@ -48,8 +48,8 @@ import {
 import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
@@ -278,9 +278,11 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    assertSearchDelimitersBalanced(input.search, ctx);
 
     const endpointValue = input.endpoint ?? 'enforcement';
+    const resolvedEndpoint =
+      endpointValue === 'recall' ? 'device/recall' : (`${input.category}/enforcement` as const);
+    const search = prepareSearch(resolvedEndpoint, input.search, ctx);
 
     if (endpointValue === 'recall' && input.category !== 'device') {
       throw ctx.fail(
@@ -289,13 +291,10 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
       );
     }
 
-    // The recall endpoint is device-only, checked above.
-    const resolvedEndpoint =
-      endpointValue === 'recall' ? 'device/recall' : (`${input.category}/enforcement` as const);
     const size = resolvePageSize(input.limit, resolvedEndpoint, ctx);
     const query: CursorQuery = {
       endpoint: resolvedEndpoint,
-      search: input.search,
+      search,
       sort: sortOrNewest(
         input,
         endpointValue === 'recall' ? NEWEST_DEVICE_RECALL : NEWEST_ENFORCEMENT,
@@ -305,12 +304,12 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
     // A device/recall record carries no `classification`; its class is `openfda.device_class`.
     const classField = endpointValue === 'recall' ? 'openfda.device_class' : 'classification';
     const noMatch = () =>
-      `No recall/enforcement records matched${input.search ? ` search: ${codeLiteral(input.search)}` : ''} in ${resolvedEndpoint}. Try broadening filters or check field names (e.g. ${classField}, recalling_firm, reason_for_recall). ${formatFieldHint(resolvedEndpoint)}`;
+      `No recall/enforcement records matched${search ? ` search: ${codeLiteral(search)}` : ''} in ${resolvedEndpoint}. Try broadening filters or check field names (e.g. ${classField}, recalling_firm, reason_for_recall). ${formatFieldHint(resolvedEndpoint)}`;
 
     const projection = pageProjection(resolvedEndpoint, IDENTITY_KEYS, {
       fields: input.fields,
       include: input.include,
-      searched: input.search ? fieldPathsNamed(input.search) : undefined,
+      searched: search ? fieldPathsNamed(search) : undefined,
     });
     const canvas = getCanvas();
     const staging = input.stage || input.canvas_id !== undefined;
@@ -404,17 +403,17 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
       const deviceRecall = r.product_res_number != null;
       const lines = [
         deviceRecall
-          ? `**Recall #${r.product_res_number}**`
-          : `**Recall #${r.recall_number ?? 'N/A'}** — ${r.classification ?? 'Unclassified'}`,
-        `Firm: ${r.recalling_firm ?? 'N/A'}`,
-        `Product: ${(r.product_description as string | undefined) || 'N/A'}`,
-        `Reason: ${(r.reason_for_recall as string | undefined) || 'N/A'}`,
+          ? recordLine`**Recall #${r.product_res_number}**`
+          : recordLine`**Recall #${r.recall_number ?? 'N/A'}** — ${r.classification ?? 'Unclassified'}`,
+        recordLine`Firm: ${r.recalling_firm ?? 'N/A'}`,
+        recordLine`Product: ${(r.product_description as string | undefined) || 'N/A'}`,
+        recordLine`Reason: ${(r.reason_for_recall as string | undefined) || 'N/A'}`,
         deviceRecall
-          ? `Status: ${r.recall_status ?? 'N/A'}`
-          : `Status: ${r.status ?? 'N/A'} | ${r.voluntary_mandated ?? 'N/A'}`,
-      ].map(singleLine);
+          ? recordLine`Status: ${r.recall_status ?? 'N/A'}`
+          : recordLine`Status: ${r.status ?? 'N/A'} | ${r.voluntary_mandated ?? 'N/A'}`,
+      ];
       if (r.distribution_pattern) {
-        lines.push(singleLine(`Distribution: ${r.distribution_pattern}`));
+        lines.push(recordLine`Distribution: ${r.distribution_pattern}`);
       }
       lines.push(
         ...formatRemainingFields(r, deviceRecall ? renderedDeviceRecall : renderedEnforcement),

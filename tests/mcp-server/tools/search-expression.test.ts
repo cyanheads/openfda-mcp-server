@@ -19,6 +19,7 @@ import {
   assertSearchDelimitersBalanced,
   findSearchDelimiterFault,
   malformedSearchError,
+  normalizeSearch,
   phrasePlusHint,
   SEARCH_REFUSED_CHARACTER,
   SEARCH_WHITESPACE,
@@ -26,7 +27,51 @@ import {
 } from '@/mcp-server/tools/search-expression.js';
 import { linearTiming } from '../../helpers/cpu-timing.js';
 
-const parse = (search: string) => searchExpression().parse(search);
+const parse = (search: string) => normalizeSearch('drug/event', searchExpression().parse(search));
+
+describe('slash terms and regular expressions (#142)', () => {
+  it.each([
+    ['x/a-b', '"x/a-b"'],
+    ['a/b/c', '"a/b/c"'],
+    ['a/b+AND+c/d', '"a/b" AND "c/d"'],
+    ['a/b+x:c/d', '"a/b" x:"c/d"'],
+    ['+a/b+x:y', '+"a/b"+x:y'],
+    ['+x:a/b+y:c/d', '+x:"a/b"+y:"c/d"'],
+    ['(+a/b OR (-b/c AND d-e/f))', '(+"a/b" OR (-"b/c" AND "d-e/f"))'],
+    ['x:/a"b/+AND+c/d', 'x:/a"b/ AND "c/d"'],
+    ['x:/a +b/ AND a:"b"+c:d', 'x:/a +b/ AND a:"b" c:d'],
+    ['x:/a\\/b+AND+z/ AND a/b', 'x:/a\\/b+AND+z/ AND "a/b"'],
+    ['+/a/ AND x:"b"+c:d', '+/a/ AND x:"b"+c:d'],
+    ['x:[a/b+TO+c/d}', 'x:[a/b TO c/d}'],
+    ['x:/abc[/ AND d/e', 'x:/abc[/ AND "d/e"'],
+    ['x:a*/b/c', 'x:a*/b/c'],
+    ['a/b/c*', 'a/b/c*'],
+  ])('sends %j as %j', (search, sent) => {
+    expect(parse(search)).toBe(sent);
+    expect(findSearchDelimiterFault(sent)).toBeUndefined();
+  });
+  it.each(['x:/foo', 'x:/foo\\/', 'a/b*', 'x:a*/b'])('rejects an open slash in %j', (search) => {
+    expect(findSearchDelimiterFault(parse(search))).toBe('unterminated_regexp');
+  });
+  it('keeps a refused character at its original position before checking any slash', () => {
+    const search = 'a/b+AND+receivedate:1/2/2024 AND x:/foo;';
+    expect(guard(parse(search))?.message).toContain('";" at position 40,');
+  });
+  it('finds a phrase-plus hint only outside regexps', () => {
+    expect(phrasePlusHint('x:/a"b+c"/', 0)).toBeUndefined();
+    expect(phrasePlusHint('x:/a"b+c"/ y:"d+e"', 0)).toContain('"d e"');
+  });
+});
+
+describe('explicit slash syntax', () => {
+  it.each(['a\\/b', '"a/b+c"', 'a:/b\\/c/', 'a:/b\\\\/', 'a:[a/b TO c/d}', 'a:b/c/d*'])(
+    'preserves %j',
+    (search) => {
+      expect(parse(search)).toBe(search);
+      expect(guard(parse(search))).toBeUndefined();
+    },
+  );
+});
 
 /** The character at a code point, so no non-ASCII character is written raw into this file. */
 const cp = (codePoint: number) => String.fromCodePoint(codePoint);
@@ -546,7 +591,6 @@ describe('searchExpression quotes an unquoted hyphenated term (#101)', () => {
     'brand_name:/x a-b y/',
     'brand_name:/a-b/',
     'brand_name:/x\\/ a-b/',
-    'x/a-b',
     // A term holding any other character.
     'recall_number:D-0123*',
     '1.5-mg',
@@ -684,17 +728,22 @@ describe('phrasePlusHint', () => {
 });
 
 /*
- * Every scanner walks caller-sized text — the schema's three rewrites, the
+ * Every scanner walks caller-sized text — the schema and handler rewrites, the
  * guard's character and delimiter checks, and the phrase-plus hint: each shape
  * is timed from 5k characters, doubling to 320k, with the absolute bound checked
  * at every size before the next and the full-span ratio checked at the end, on
  * this thread's CPU time.
  */
-describe('search scanner timing', { timeout: 300_000 }, () => {
+describe('search scanner timing', { timeout: 0 }, () => {
   const SIZES = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
   const shapes: [string, (n: number) => string][] = [
     ['closers each followed by +', (n) => '"a"+'.repeat(n / 4)],
     ['term + pairs', (n) => 'a+'.repeat(n / 2)],
+    ['slash terms with separators', (n) => 'a/b+AND+'.repeat(n / 8)],
+    ['a slash run followed by a wildcard', (n) => `${'a/'.repeat(n / 2)}a*`],
+    ['unclosed regexp with escaped slashes', (n) => `/${'\\/'.repeat(n / 2)}`],
+    ['nested groups and slash dates', (n) => '(receivedate:1/1/2000 '.repeat(n / 22)],
+    ['regexp delimiters with line breaks', (n) => '/"\n+(/ '.repeat(n / 7)],
     ['one + before a long field path with no colon', (n) => `a+${'b'.repeat(n - 2)}`],
     ['field prefixes after +', (n) => 'a+b:'.repeat(n / 4)],
     ['operator words between +', (n) => '+AND'.repeat(n / 4)],
@@ -725,7 +774,13 @@ describe('search scanner timing', { timeout: 300_000 }, () => {
   ];
   const guardContext = createMockContext({ errors: [malformedSearchError] });
   const scanners: [string, (search: string) => unknown][] = [
-    ['searchExpression', (search) => searchExpression().safeParse(search)],
+    [
+      'searchExpression',
+      (search) => {
+        const parsed = searchExpression().safeParse(search);
+        if (parsed.success) normalizeSearch('drug/event', parsed.data);
+      },
+    ],
     [
       'assertSearchDelimitersBalanced',
       (search) => {

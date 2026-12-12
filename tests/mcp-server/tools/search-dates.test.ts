@@ -1,19 +1,20 @@
 /**
- * @fileoverview Tests for the drug/shortages date rewrite: the value table for
+ * @fileoverview Tests for the search date rewrite: the value table for
  * one date value, the positions a date takes in a query, the empty-result hint
  * for a date-field group the rewrite leaves as written, and the timing bounds.
- * @module tests/mcp-server/tools/shortage-dates.test
+ * @module tests/mcp-server/tools/search-dates.test
  */
 
 import { describe, expect, it } from 'vitest';
 import {
-  canonicalShortageDate,
-  rewriteShortageDates,
+  canonicalSearchDate,
+  rewriteSearchDates,
   shortageDateGroupHint,
-} from '@/mcp-server/tools/shortage-dates.js';
+} from '@/mcp-server/tools/search-dates.js';
+import { normalizeSearch } from '@/mcp-server/tools/search-expression.js';
 import { linearTiming } from '../../helpers/cpu-timing.js';
 
-describe('canonicalShortageDate', () => {
+describe('canonicalSearchDate', () => {
   it.each([
     ['YYYYMMDD', '20261120', '2026-11-20'],
     ['YYYYMMDD on the first of a month', '20260101', '2026-01-01'],
@@ -28,11 +29,11 @@ describe('canonicalShortageDate', () => {
     ['29 February in a century divisible by 400', '2/29/2000', '2000-02-29'],
     ['31 December', '2026-12-31', '2026-12-31'],
   ])('rewrites %s', (_name, value, expected) => {
-    expect(canonicalShortageDate(value)).toBe(expected);
+    expect(canonicalSearchDate(value)).toBe(expected);
   });
 
   it('leaves an already-correct YYYY-MM-DD value as written', () => {
-    expect(canonicalShortageDate('2026-11-20')).toBe('2026-11-20');
+    expect(canonicalSearchDate('2026-11-20')).toBe('2026-11-20');
   });
 
   it.each([
@@ -61,7 +62,7 @@ describe('canonicalShortageDate', () => {
     ['an empty value', ''],
     ['non-ASCII digits', '２０２６１１２０'],
   ])('leaves %s as written', (_name, value) => {
-    expect(canonicalShortageDate(value)).toBe(value);
+    expect(canonicalSearchDate(value)).toBe(value);
   });
 
   it.each([
@@ -69,13 +70,53 @@ describe('canonicalShortageDate', () => {
     ['line breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
     ['repeated date-shaped runs', (n: number) => '2026-1-1/'.repeat(Math.ceil(n / 9))],
   ])('stays linear on %s', (_name, build) => {
-    const { t5k, t320k } = linearTiming(canonicalShortageDate, build(5_000), build(320_000));
+    const { t5k, t320k } = linearTiming(canonicalSearchDate, build(5_000), build(320_000));
     expect(t320k / t5k).toBeLessThan(256);
     expect(t320k).toBeLessThan(500_000);
   });
 });
 
-describe('rewriteShortageDates', () => {
+describe('slash dates on cataloged fields (#143)', () => {
+  it.each([
+    ['receivedate:"1/2/2024"', 'receivedate:"2024-01-02"'],
+    ['+receivedate:1/2/2024+x:a/b', '+receivedate:"2024-01-02"+x:"a/b"'],
+    ['-receivedate : 01/2/2024', '-receivedate : "2024-01-02"'],
+    ['receivedate:[* TO 2/29/2000}', 'receivedate:[* TO 2000-02-29}'],
+    ['receivedate:{"1/2/2024" TO *]', 'receivedate:{"2024-01-02" TO *]'],
+    ['receivedate:[2/29/1900 TO "3/01/1900"]', 'receivedate:[2/29/1900 TO "1900-03-01"]'],
+    ['receivedate:(1/2/2024 OR (3/4/2024))', 'receivedate:("1/2/2024" OR ("3/4/2024"))'],
+    [
+      '((x:a/b OR y:c/d) AND receivedate:1/2/2024)',
+      '((x:"a/b" OR y:"c/d") AND receivedate:"2024-01-02")',
+    ],
+    ['receivedate:2/30/2024', 'receivedate:"2/30/2024"'],
+    ['receivedate.exact:1/2/2024', 'receivedate.exact:"1/2/2024"'],
+    ['RECEIVEDATE:1/2/2024', 'RECEIVEDATE:"1/2/2024"'],
+    ['receiptdate:1/2/2024', 'receiptdate:"1/2/2024"'],
+    ['receivedate:2024-1-2', 'receivedate:"2024-1-2"'],
+  ])('sends %j as %j', (search, expected) => {
+    expect(normalizeSearch('drug/event', search)).toBe(expected);
+  });
+
+  it.each([
+    ['drug/event', 'receivedate:[now-30d/d TO now]'],
+    ['drug/event', 'receivedate:[20240101 TO 2024-1-2]'],
+    ['drug/event', 'receivedate:20240102'],
+    ['drug/event', 'receivedate:/1\\/2\\/2024/'],
+    ['drug/event', 'receivedate:1\\/2\\/2024'],
+    ['drug/event', 'receivedate:"1/2/2024+1d"'],
+    ['drug/event', 'x:/receivedate:1\\/2\\/2024/'],
+    ['drug/event', 'x:"receivedate:1/2/2024"'],
+    ['drug/event', 'receivedate:"2/30/2024"'],
+    ['cosmetic/event', 'event_date:"1/2/2024"'],
+    ['device/event', 'receivedate:"1/2/2024"'],
+    ['other/unknown', 'receivedate:"1/2/2024"'],
+  ])('leaves %s %j alone', (endpoint, search) => {
+    expect(normalizeSearch(endpoint, search)).toBe(search);
+  });
+});
+
+describe('rewriteSearchDates', () => {
   it.each([
     ['a bare term, sent quoted', 'update_date:20261120', 'update_date:"2026-11-20"'],
     ['a quoted term, quotes kept', 'update_date:"11/20/2026"', 'update_date:"2026-11-20"'],
@@ -144,7 +185,7 @@ describe('rewriteShortageDates', () => {
       'update_date:[2026-01-01 TO *] AND discontinued_date:"2026-02-24" OR change_date:"2026-11-04"',
     ],
   ])('rewrites %s', (_name, search, expected) => {
-    expect(rewriteShortageDates(search)).toBe(expected);
+    expect(rewriteSearchDates('drug/shortages', search)).toBe(expected);
   });
 
   it.each([
@@ -169,7 +210,7 @@ describe('rewriteShortageDates', () => {
     ['a bare value with no field', '20261120'],
     ['a query with no date field', 'status:"Current" AND therapeutic_category:"Oncology"'],
   ])('leaves %s as written', (_name, search) => {
-    expect(rewriteShortageDates(search)).toBe(search);
+    expect(rewriteSearchDates('drug/shortages', search)).toBe(search);
   });
 
   // The guard rejects such a query before any request and names the character's position in it.
@@ -179,11 +220,13 @@ describe('rewriteShortageDates', () => {
     ['inside a range on a date field', 'update_date:[20260101 TO 2026~1231]'],
     ['outside ASCII', 'update_date:20261120 AND generic_name:café'],
   ])('leaves a query holding a character openFDA refuses as written: %s', (_name, search) => {
-    expect(rewriteShortageDates(search)).toBe(search);
+    expect(normalizeSearch('drug/shortages', search)).toBe(search);
   });
 
   it('rewrites inside an unclosed phrase without throwing, for the delimiter guard to reject', () => {
-    expect(rewriteShortageDates('update_date:"20261120')).toBe('update_date:"2026-11-20');
+    expect(rewriteSearchDates('drug/shortages', 'update_date:"20261120')).toBe(
+      'update_date:"2026-11-20',
+    );
   });
 
   const clauses = (clause: string, separator: string) => (n: number) =>
@@ -202,7 +245,11 @@ describe('rewriteShortageDates', () => {
     ['clauses on other fields', clauses('generic_name:20261120', ' AND ')],
     ['unterminated slash runs', (n: number) => `update_date:${'1/'.repeat(n / 2)}`],
   ])('stays linear on %s', (_name, build) => {
-    const { t5k, t320k } = linearTiming(rewriteShortageDates, build(5_000), build(320_000));
+    const { t5k, t320k } = linearTiming(
+      (value: string) => rewriteSearchDates('drug/shortages', value),
+      build(5_000),
+      build(320_000),
+    );
     expect(t320k / t5k).toBeLessThan(256);
     expect(t320k).toBeLessThan(500_000);
   });
@@ -216,7 +263,7 @@ describe('rewriteShortageDates', () => {
  */
 describe('shortageDateGroupHint', () => {
   const hint = (field: string) =>
-    `Dates inside the ${field}:(...) group are sent as written, so write each one YYYY-MM-DD.`;
+    `Dates inside the ${field}:(...) group keep their original format, so write each one YYYY-MM-DD.`;
 
   it.each(['initial_posting_date', 'update_date', 'discontinued_date', 'change_date'])(
     'names a group on %s',

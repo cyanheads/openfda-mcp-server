@@ -485,7 +485,7 @@ describe('openfda_count_values', () => {
   /**
    * #102 — `drug/shortages` reads an eight-digit date on its four date fields as
    * epoch milliseconds, so a calendar date on one is sent as `YYYY-MM-DD`. The
-   * rewrite's forms are tabled at its seam (`shortage-dates.test.ts`); these
+   * rewrite's forms are tabled at its seam (`search-dates.test.ts`); these
    * prove the wiring on this tool.
    */
   describe('shortage dates in search (#102)', () => {
@@ -508,6 +508,45 @@ describe('openfda_count_values', () => {
       expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({
         search: 'initial_posting_date:[2026-01-01 TO 2026-12-31]',
       });
+    });
+
+    it('normalizes a count-only endpoint filter in the request and miss notice (#143)', async () => {
+      mockQuery.mockResolvedValue(EMPTY);
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'device/covid19serology',
+        count: 'date_performed',
+        search: 'date_performed:01/02/2024+AND+a/b',
+      });
+      const sent = 'date_performed:"2024-01-02" AND "a/b"';
+      expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({ search: sent });
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(sent) });
+      expect(textOf(result.content, result.content.length - 1)).toContain(sent);
+    });
+
+    it('uses the normalized search in a future-window recipe (#143)', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-12-11' },
+        results: [
+          { time: '20240120', count: 1 },
+          { time: '62000401', count: 2 },
+        ],
+      });
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-12-11T12:00:00Z'));
+        const result = await runToolContract(countValuesTool, {
+          endpoint: 'drug/event',
+          count: 'receivedate',
+          search: 'receivedate:1/20/2024 OR a/b',
+          limit: 1,
+          interval: 'year',
+        });
+        const recipe = '(receivedate:"2024-01-20" OR "a/b") AND receivedate:[20240101 TO 20261211]';
+        expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(recipe) });
+        expect(textOf(result.content, result.content.length - 1)).toContain(recipe);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('leaves a YYYYMMDD range on another endpoint as written', async () => {
@@ -554,7 +593,7 @@ describe('openfda_count_values', () => {
 
       const notice = String((result.structuredContent as { notice?: string }).notice);
       expect(notice).toBe(
-        '`status` is countable on drug/shortages, but nothing matched search: `update_date:(20261120 OR 20261119)`. Dates inside the update_date:(...) group are sent as written, so write each one YYYY-MM-DD. Broaden or drop the search filter; call openfda_describe_fields for the endpoint field list.',
+        '`status` is countable on drug/shortages, but nothing matched search: `update_date:(20261120 OR 20261119)`. Dates inside the update_date:(...) group keep their original format, so write each one YYYY-MM-DD. Broaden or drop the search filter; call openfda_describe_fields for the endpoint field list.',
       );
       expect(textOf(result.content, result.content.length - 1)).toContain(`> ${notice}`);
     });

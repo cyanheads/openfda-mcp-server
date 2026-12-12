@@ -1264,8 +1264,8 @@ describe('openfda_count_values — empty periods in an interval rollup (#133)', 
  * The window a truncated rollup keeps ends at the newest period with records, so
  * one record dated in the future (`drug/event` `receiptdate` holds stray values
  * centuries ahead) fills the window with empty periods past the real series. The
- * notice says so and gives the whole search that ends the window at today, the
- * caller's clauses grouped before the bound. Raising `limit` lists every period
+ * notice offers a search ending today only when it would keep a readable day,
+ * grouping the caller's clauses before the bound. Raising `limit` lists every period
  * only while at most 1000 were counted.
  */
 describe('openfda_count_values — window notices past the real series', () => {
@@ -1353,6 +1353,61 @@ describe('openfda_count_values — window notices past the real series', () => {
       'The newest period with records, 2055Q2, is after today, so the window ends there. To end it at today, search `receivedate:[20240101 TO 20261211]`.',
     );
   });
+
+  it.each([
+    ['month', '20261201'],
+    ['quarter', '20261001'],
+    ['year', '20260101'],
+  ])('offers a %s bound when the earliest readable day is today', async (interval, start) => {
+    http.route({
+      match: () => true,
+      respond: daysResponse([
+        { time: '20261211', count: 3 },
+        { time: '20301001', count: 1 },
+      ]),
+    });
+
+    const result = await run({ interval, limit: 2, search: 'serious:1 OR serious:2' });
+    const recipe = `To end it at today, search \`(serious:1 OR serious:2) AND receivedate:[${start} TO 20261211]\`.`;
+    expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(recipe) });
+    expect(textOfResult(result)).toContain(recipe);
+  });
+
+  it.each([
+    ['month', '2030-09', '2030-10'],
+    ['quarter', '2030Q3', '2030Q4'],
+    ['year', '2029', '2030'],
+  ])(
+    'keeps a future-only %s window without suggesting an empty search',
+    async (interval, gap, last) => {
+      for (const first of ['20270101', '20261212']) {
+        http.route({
+          match: () => true,
+          once: true,
+          respond: daysResponse([
+            { time: '20260230', count: 9 },
+            { time: first, count: 3 },
+            { time: '20301001', count: 1 },
+          ]),
+        });
+
+        const result = await run({ interval, limit: 2 });
+        expect(result.structuredContent).toMatchObject({
+          results: [
+            { term: gap, count: 0 },
+            { term: last, count: 1 },
+          ],
+          truncated: true,
+        });
+        const { notice } = z.object({ notice: z.string() }).parse(result.structuredContent);
+        for (const surface of [notice, textOfResult(result)]) {
+          expect(surface).toContain('All readable dates are in the future.');
+          expect(surface).toContain('1 count row with an invalid date');
+          expect(surface).not.toContain('receivedate:[');
+        }
+      }
+    },
+  );
 
   it('adds nothing when the newest period with records is the current one', async () => {
     http.route({

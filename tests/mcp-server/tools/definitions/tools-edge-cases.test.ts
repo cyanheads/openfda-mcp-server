@@ -29,7 +29,7 @@ import {
   type SearchDelimiterFault,
 } from '@/mcp-server/tools/search-expression.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { textOf } from '../../../helpers/content.js';
+import { textOf, textOfResult } from '../../../helpers/content.js';
 import { toolsWithInput } from '../../../helpers/tool-registry.js';
 
 const mockQuery = vi.fn();
@@ -991,6 +991,7 @@ describe('search delimiter precheck (#38)', () => {
 
   /** [search, expected message fragment] — each refused upstream. */
   const MALFORMED = [
+    ['x:/foo', /unterminated regular expression/i],
     ['recalling_firm:"pfizer AND product_type:drugs', /unterminated double quote/i],
     ['product_description:"foo \\" bar', /unterminated double quote/i],
     ['recalling_firm:foo"bar', /unterminated double quote/i],
@@ -1010,6 +1011,9 @@ describe('search delimiter precheck (#38)', () => {
 
   /** Exotic but valid — each returns a real answer from api.fda.gov. */
   const VALID = [
+    'reason_for_recall:/undeclared)/',
+    'x:/a"b/',
+    'x:/a+AND+b/',
     'product_description:"Packaged as a) 4 FL OZ"', // paren inside a phrase is literal data
     'product_description:"foo \\" bar"', // backslash-escaped quote inside a phrase
     'reason_for_recall:foo\\(bar', // backslash-escaped paren outside a phrase
@@ -1036,8 +1040,8 @@ describe('search delimiter precheck (#38)', () => {
   for (const [label, toolDef, base] of SEARCH_TOOLS) {
     /**
      * The handler on the input the framework hands it: parsed through the tool's
-     * schema, so defaults (`dataset`, `skip`) are set and `search` is the string
-     * openFDA would be sent. Every MALFORMED value passes the schema and is
+     * schema, so defaults (`dataset`, `skip`) are set and separators spaced.
+     * Every MALFORMED value passes the schema and is
      * refused by the handler's delimiter guard.
      */
     const call = (search: string) => {
@@ -1108,6 +1112,77 @@ describe('search delimiter precheck (#38)', () => {
   it('openfda_drug_profile declares no malformed_search reason', () => {
     const reasons = drugProfileTool.errors?.map((e) => e.reason);
     expect(reasons).not.toContain('malformed_search');
+  });
+
+  it('reports the open slash and recovery on both surfaces before I/O (#142)', async () => {
+    const result = await runToolContract(lookupNdcTool, { search: 'x:/foo' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('/'),
+        data: {
+          reason: 'malformed_search',
+          recovery: { hint: expect.stringContaining('regular expression') },
+        },
+      },
+    });
+    expect(textOf(result.content as never)).toMatch(/close.*\/.*quote/i);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [searchAdverseEventsTool, { category: 'drug' }, 'receivedate'],
+    [searchAdverseEventsTool, { category: 'cosmetic' }, 'latest_received_date'],
+    [searchRecallsTool, { category: 'device', endpoint: 'recall' }, 'event_date_posted'],
+    [getDrugLabelTool, {}, 'effective_time'],
+    [lookupNdcTool, { dataset: 'nsde' }, 'marketing_start_date'],
+    [searchDrugApprovalsTool, { dataset: 'orangebook' }, 'patents.expiration_date'],
+    [searchDrugShortagesTool, {}, 'update_date'],
+    [searchDeviceClearancesTool, { pathway: 'pma' }, 'decision_date'],
+    [searchAnimalEventsTool, {}, 'original_receive_date'],
+    [searchTobaccoReportsTool, {}, 'date_submitted'],
+  ] as const)(
+    'sends and echoes slash terms and dates #%# (#142, #143)',
+    async (tool, base, field) => {
+      const result = await runToolContract(tool, {
+        ...base,
+        search: `a/b+AND+${field}:1/20/2024+AND+c/d`,
+      } as never);
+      const sent = `"a/b" AND ${field}:"2024-01-20" AND "c/d"`;
+      expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({ search: sent });
+      expect(result.structuredContent).toMatchObject({ effectiveQuery: sent });
+      expect(textOfResult(result)).toContain(sent);
+    },
+  );
+
+  it('binds the cursor to the quoted term and ISO date (#142, #143)', async () => {
+    mockQuery.mockResolvedValueOnce({
+      meta: { total: 2, skip: 0, limit: 1, lastUpdated: '2026-01-01' },
+      results: [{ safetyreportid: '1' }],
+      nextSearchAfter: 'opaque',
+    });
+    const base = { category: 'drug', limit: 1 } as const;
+    const first = await runToolContract(searchAdverseEventsTool, {
+      ...base,
+      search: 'x:a/b+AND+receivedate:1/20/2024',
+    });
+    const cursor = (first.structuredContent as { next_cursor?: string }).next_cursor;
+    expect(cursor).toBeTypeOf('string');
+    const search = 'x:"a/b" AND receivedate:"2024-01-20"';
+    const next = await runToolContract(searchAdverseEventsTool, { ...base, search, cursor });
+    expect(next.isError).toBeFalsy();
+    expect(mockQuery.mock.calls[1]?.[1]).toMatchObject({
+      search,
+      searchAfter: { value: 'opaque' },
+    });
+    const changed = await runToolContract(searchAdverseEventsTool, {
+      ...base,
+      cursor,
+      search: 'x:a/b+AND+receivedate:1/21/2024',
+    });
+    expect(changed.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor' } },
+    });
+    expect(mockQuery).toHaveBeenCalledTimes(2);
   });
 
   // #103 — through the production argument path, onto both surfaces.

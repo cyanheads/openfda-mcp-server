@@ -14,10 +14,10 @@ import {
   codeLiteral,
   emptyPageBody,
   formatRemainingFields,
-  lineContent,
   projectedRecordLines,
+  recordItem,
+  recordLine,
   searchLead,
-  singleLine,
 } from '@/mcp-server/tools/format-utils.js';
 import {
   type CursorQuery,
@@ -45,8 +45,8 @@ import {
 } from '@/mcp-server/tools/schema-utils.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
@@ -163,17 +163,17 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    assertSearchDelimitersBalanced(input.search, ctx);
+    const search = prepareSearch('tobacco/problem', input.search, ctx);
     const size = resolvePageSize(input.limit, 'tobacco/problem', ctx);
     const query: CursorQuery = {
       endpoint: 'tobacco/problem',
-      search: input.search,
+      search,
       sort: sortOrNewest(input, NEWEST_FIRST),
     };
     const searchAfter = resolveCursor(input, query, ctx);
 
     const noMatch = () =>
-      `No tobacco problem reports matched${input.search ? ` search: ${codeLiteral(input.search)}` : ''}. Try broader filters — use tobacco_products, reported_health_problems, or nonuser_affected fields. ${formatFieldHint('tobacco/problem')}`;
+      `No tobacco problem reports matched${search ? ` search: ${codeLiteral(search)}` : ''}. Try broader filters — use tobacco_products, reported_health_problems, or nonuser_affected fields. ${formatFieldHint('tobacco/problem')}`;
 
     const projection = recordProjection(input.fields, IDENTITY_KEYS);
     const canvas = getCanvas();
@@ -250,11 +250,9 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
         lines.push(...projectedRecordLines(r, IDENTITY_KEYS), '');
         continue;
       }
-      lines.push(singleLine(`### Report ${r.report_id ?? 'N/A'}`));
+      lines.push(recordLine`### Report ${r.report_id ?? 'N/A'}`);
       lines.push(
-        singleLine(
-          `**Submitted:** ${r.date_submitted ?? 'N/A'} | **Non-user affected:** ${r.nonuser_affected ?? 'N/A'}`,
-        ),
+        recordLine`**Submitted:** ${r.date_submitted ?? 'N/A'} | **Non-user affected:** ${r.nonuser_affected ?? 'N/A'}`,
       );
 
       // Product types
@@ -262,7 +260,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
       if (products.length > 0) {
         lines.push('**Products:**');
         for (const p of products) {
-          lines.push(`- ${lineContent(String(p))}`);
+          lines.push(`- ${recordItem(String(p))}`);
         }
         // A blank line ends the list; without it the next line continues the last item.
         lines.push('');
@@ -271,7 +269,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
       // Health problems
       const healthProblems = (r.reported_health_problems as string[] | undefined) ?? [];
       if (healthProblems.length > 0) {
-        lines.push(singleLine(`**Health problems:** ${healthProblems.join(', ')}`));
+        lines.push(recordLine`**Health problems:** ${healthProblems.join(', ')}`);
       }
 
       /**
@@ -281,7 +279,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
        */
       const productProblems = (r.reported_product_problems as string[] | undefined) ?? [];
       if (productProblems.length > 0) {
-        lines.push(singleLine(`**Product problems:** ${productProblems.join(', ')}`));
+        lines.push(recordLine`**Product problems:** ${productProblems.join(', ')}`);
       }
 
       // Counts — a zero is reported data, not an absent field.
@@ -294,7 +292,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
       ]
         .filter(Boolean)
         .join(', ');
-      if (counts) lines.push(singleLine(`**Counts:** ${counts}`));
+      if (counts) lines.push(recordLine`**Counts:** ${counts}`);
 
       lines.push(...formatRemainingFields(r, rendered));
       lines.push('');

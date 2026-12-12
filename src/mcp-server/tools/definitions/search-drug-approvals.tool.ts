@@ -18,11 +18,12 @@ import {
   emptyPageBody,
   formatRemainingFields,
   humanizeField,
-  lineContent,
   projectedRecordLines,
+  recordItem,
+  recordLine,
+  recordText,
   renderValue,
   searchLead,
-  singleLine,
 } from '@/mcp-server/tools/format-utils.js';
 import {
   type CursorQuery,
@@ -53,8 +54,8 @@ import {
 } from '@/mcp-server/tools/schema-utils.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
@@ -209,7 +210,10 @@ function listBlock(
   return [
     `**${label}:**`,
     ...entries.flatMap((entry) => [
-      `- ${lineContent(lead(entry).filter(Boolean).join(' | '))}`,
+      `- ${lead(entry)
+        .filter(Boolean)
+        .map((part, index) => (index === 0 ? recordItem(String(part)) : recordText(String(part))))
+        .join(' | ')}`,
       ...formatRemainingFields(entry, own),
     ]),
     '',
@@ -252,17 +256,15 @@ function applicationLines(r: UpstreamRecord): string[] {
   const productBrand = r.products?.[0]?.brand_name ?? '';
   const title = brandName || productBrand || genericName || r.application_number || 'Unknown';
 
-  lines.push(singleLine(`### ${title}`));
+  lines.push(recordLine`### ${title}`);
   lines.push(
-    singleLine(
-      `**Application:** ${r.application_number ?? 'N/A'} | **Sponsor:** ${r.sponsor_name ?? 'N/A'}`,
-    ),
+    recordLine`**Application:** ${r.application_number ?? 'N/A'} | **Sponsor:** ${r.sponsor_name ?? 'N/A'}`,
   );
   if (brandName && genericName)
-    lines.push(singleLine(`**Brand:** ${brandName} | **Generic:** ${genericName}`));
-  if (openfda.route) lines.push(singleLine(`**Route:** ${(openfda.route as string[]).join(', ')}`));
+    lines.push(recordLine`**Brand:** ${brandName} | **Generic:** ${genericName}`);
+  if (openfda.route) lines.push(recordLine`**Route:** ${(openfda.route as string[]).join(', ')}`);
   if (openfda.product_type)
-    lines.push(singleLine(`**Type:** ${(openfda.product_type as string[]).join(', ')}`));
+    lines.push(recordLine`**Type:** ${(openfda.product_type as string[]).join(', ')}`);
 
   /**
    * Remaining openfda fields — brand_name/generic_name included, since the
@@ -317,7 +319,7 @@ function orangeBookLines(r: UpstreamRecord): string[] {
     .join(', ');
   const title = [product.brand_name, id].filter(Boolean).join(' — ') || 'Orange Book product';
   return [
-    singleLine(`### ${title}`),
+    recordLine`### ${title}`,
     ...formatRemainingFields(r, new Set(['products', 'patents', 'exclusivity'])),
     ...productsBlock(r.products ?? []),
     ...listBlock(
@@ -356,7 +358,7 @@ function letterLines(r: UpstreamRecord): string[] {
   const title = heading.filter(Boolean).join(' — ') || 'Letter';
   const blocks = LETTER_BLOCKS.filter((key) => typeof r[key] === 'string' && r[key] !== '');
   return [
-    singleLine(`### ${title}`),
+    recordLine`### ${title}`,
     ...formatRemainingFields(
       r,
       new Set(['application_number', 'letter_type', 'letter_date', ...blocks]),
@@ -454,12 +456,12 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    assertSearchDelimitersBalanced(input.search, ctx);
     const { endpoint, miss, newest, schema } = DATASETS[input.dataset];
+    const search = prepareSearch(endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, endpoint, ctx);
     const query: CursorQuery = {
       endpoint,
-      search: input.search,
+      search,
       sort: sortOrNewest(input, newest),
     };
     const searchAfter = resolveCursor(input, query, ctx);
@@ -510,7 +512,7 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
 
     ctx.log.info('Drug approval search completed', {
       dataset: input.dataset,
-      search: input.search,
+      search,
       total: response.meta.total,
       returned: page.results.length,
     });

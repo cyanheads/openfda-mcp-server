@@ -14,8 +14,8 @@ import {
   emptyPageBody,
   formatRemainingFields,
   projectedRecordLines,
+  recordLine,
   searchLead,
-  singleLine,
 } from '@/mcp-server/tools/format-utils.js';
 import {
   type CursorQuery,
@@ -41,14 +41,14 @@ import {
   sortExpression,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
+import { shortageDateGroupHint } from '@/mcp-server/tools/search-dates.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
-import { rewriteShortageDates, shortageDateGroupHint } from '@/mcp-server/tools/shortage-dates.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import {
   CANVAS_DISABLED_MESSAGE,
@@ -120,7 +120,6 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
 
   input: z.object({
     search: searchExpression()
-      .overwrite(rewriteShortageDates)
       .optional()
       .describe(
         `openFDA search query, e.g. status:"Current", therapeutic_category:"Oncology", generic_name:"carboplatin", company_name:"pfizer", update_date:[2026-01-01 TO 2026-12-31]. Dates on initial_posting_date, update_date, discontinued_date, and change_date are stored MM/DD/YYYY and written YYYY-MM-DD; one written YYYYMMDD, M/D/YYYY, or YYYY-M-D is rewritten to YYYY-MM-DD. Omit to browse newest first. ${SEARCH_SYNTAX_NOTE} Call openfda_describe_fields({ endpoint: "drug/shortages" }) for the complete field list.`,
@@ -182,18 +181,18 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    assertSearchDelimitersBalanced(input.search, ctx);
+    const search = prepareSearch('drug/shortages', input.search, ctx);
     const size = resolvePageSize(input.limit, 'drug/shortages', ctx);
     const query: CursorQuery = {
       endpoint: 'drug/shortages',
-      search: input.search,
+      search,
       sort: sortOrNewest(input, NEWEST_FIRST),
     };
     const searchAfter = resolveCursor(input, query, ctx);
 
     const noMatch = () => {
-      const groupHint = shortageDateGroupHint(input.search);
-      return `No drug shortage records matched${input.search ? ` search: ${codeLiteral(input.search)}` : ''}.${groupHint ? ` ${groupHint}` : ''} Try broader filters or check field names. ${formatFieldHint('drug/shortages')}`;
+      const groupHint = shortageDateGroupHint(search);
+      return `No drug shortage records matched${search ? ` search: ${codeLiteral(search)}` : ''}.${groupHint ? ` ${groupHint}` : ''} Try broader filters or check field names. ${formatFieldHint('drug/shortages')}`;
     };
 
     const projection = recordProjection(input.fields, IDENTITY_KEYS);
@@ -239,7 +238,7 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
     };
 
     ctx.log.info('Drug shortage search completed', {
-      search: input.search,
+      search,
       total: response.meta.total,
       returned: page.results.length,
     });
@@ -275,22 +274,20 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
         lines.push(...projectedRecordLines(r, IDENTITY_KEYS), '');
         continue;
       }
-      const name = (r.generic_name as string | undefined) ?? 'Unknown';
-      const status = (r.status as string | undefined) ?? 'N/A';
-      lines.push(singleLine(`### ${name}`));
-      lines.push(singleLine(`**Status:** ${status}`));
+      lines.push(recordLine`### ${r.generic_name ?? 'Unknown'}`);
+      lines.push(recordLine`**Status:** ${r.status ?? 'N/A'}`);
 
-      if (r.availability) lines.push(singleLine(`**Availability:** ${r.availability as string}`));
+      if (r.availability) lines.push(recordLine`**Availability:** ${r.availability}`);
       // openFDA sends therapeutic_category as an array; a bare string is rendered as is.
       const category = r.therapeutic_category as string[] | string | undefined;
       if (category) {
         const categories = Array.isArray(category) ? category.join(', ') : category;
-        lines.push(singleLine(`**Therapeutic category:** ${categories}`));
+        lines.push(recordLine`**Therapeutic category:** ${categories}`);
       }
-      if (r.dosage_form) lines.push(singleLine(`**Dosage form:** ${r.dosage_form}`));
-      if (r.presentation) lines.push(singleLine(`**Presentation:** ${r.presentation}`));
-      if (r.company_name) lines.push(singleLine(`**Manufacturer:** ${r.company_name}`));
-      if (r.contact_info) lines.push(singleLine(`**Contact:** ${r.contact_info as string}`));
+      if (r.dosage_form) lines.push(recordLine`**Dosage form:** ${r.dosage_form}`);
+      if (r.presentation) lines.push(recordLine`**Presentation:** ${r.presentation}`);
+      if (r.company_name) lines.push(recordLine`**Manufacturer:** ${r.company_name}`);
+      if (r.contact_info) lines.push(recordLine`**Contact:** ${r.contact_info}`);
 
       const dates = [
         r.initial_posting_date ? `first posted ${r.initial_posting_date}` : null,
@@ -299,7 +296,7 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
       ]
         .filter(Boolean)
         .join(' | ');
-      if (dates) lines.push(singleLine(`**Timeline:** ${dates}`));
+      if (dates) lines.push(recordLine`**Timeline:** ${dates}`);
 
       // OpenFDA cross-links (brand name, NDC, RxCUI for chaining)
       const openfda = r.openfda as Record<string, unknown> | undefined;
@@ -314,7 +311,7 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
         ]
           .filter(Boolean)
           .join(' | ');
-        if (crossLinks) lines.push(singleLine(`**OpenFDA:** ${crossLinks}`));
+        if (crossLinks) lines.push(recordLine`**OpenFDA:** ${crossLinks}`);
         /**
          * Remaining openfda leaves — the full NDC/RxCUI lists, spl ids, substance,
          * product type, route, UNII, application number — each labeled

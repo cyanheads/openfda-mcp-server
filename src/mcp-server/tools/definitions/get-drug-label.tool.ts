@@ -25,6 +25,7 @@ import {
   emptyResultMessage,
   formatCell,
   humanizeField,
+  recordLine,
   resultHeader,
   singleLine,
 } from '@/mcp-server/tools/format-utils.js';
@@ -58,9 +59,9 @@ import {
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import {
-  assertSearchDelimitersBalanced,
   malformedSearchError,
   phrasePlusHint,
+  prepareSearch,
   SEARCH_SYNTAX_NOTE,
   searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
@@ -419,9 +420,9 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    assertSearchDelimitersBalanced(input.search, ctx);
+    const search = prepareSearch(ENDPOINT, input.search, ctx);
     const size = resolvePageSize(input.limit, ENDPOINT, ctx);
-    const query: CursorQuery = { endpoint: ENDPOINT, search: input.search, sort: input.sort };
+    const query: CursorQuery = { endpoint: ENDPOINT, search, sort: input.sort };
     const searchAfter = resolveCursor(input, query, ctx);
 
     const service = getOpenFdaService();
@@ -442,13 +443,13 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
     const page = { ...response, ...continuation };
 
     ctx.log.info('Drug label lookup completed', {
-      search: input.search,
+      search,
       total: response.meta.total,
       returned: response.results.length,
     });
 
     ctx.enrich({ totalResults: response.meta.total });
-    ctx.enrich.echo(input.search);
+    ctx.enrich.echo(search);
 
     const morePages =
       response.results.length > 0 &&
@@ -456,16 +457,16 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
     let pageLead: string | undefined;
     if (response.results.length === 0) {
       const fieldHint = formatFieldHint('drug/label');
-      const plusHint = phrasePlusHint(input.search, response.meta.total);
+      const plusHint = phrasePlusHint(search, response.meta.total);
       pageLead = emptyResultMessage(
         response.meta.skip,
         response.meta.total,
-        `No labels matched search: ${codeLiteral(input.search)}. Try broader terms or check field names (e.g. openfda.brand_name, openfda.generic_name, openfda.manufacturer_name). openFDA fills the openfda block only on labels it linked to a product, so when an openfda field finds nothing, search the label's own product text with spl_product_data_elements (e.g. spl_product_data_elements:"lisinopril"). ${fieldHint}${plusHint ? ` ${plusHint}` : ''}`,
+        `No labels matched search: ${codeLiteral(search)}. Try broader terms or check field names (e.g. openfda.brand_name, openfda.generic_name, openfda.manufacturer_name). openFDA fills the openfda block only on labels it linked to a product, so when an openfda field finds nothing, search the label's own product text with spl_product_data_elements (e.g. spl_product_data_elements:"lisinopril"). ${fieldHint}${plusHint ? ` ${plusHint}` : ''}`,
         response.meta.totalUnverified,
         searchAfter !== undefined,
       );
     } else if (morePages) {
-      pageLead = moreLabelsLead(page, input.search);
+      pageLead = moreLabelsLead(page, search);
     }
     /** Page guidance, joined with the section or outline guidance below (`notice` is last-wins). */
     const pageNotice = [
@@ -578,11 +579,17 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
       const genericName = ((openfda.generic_name as string[]) ?? [])[0];
       const manufacturer = ((openfda.manufacturer_name as string[]) ?? [])[0];
 
-      lines.push(singleLine(`### ${brandName}${genericName ? ` (${genericName})` : ''}`));
-      if (manufacturer) lines.push(singleLine(`**Manufacturer:** ${manufacturer}`));
-      if (r.effective_time) lines.push(singleLine(`**Effective date:** ${r.effective_time}`));
+      lines.push(
+        genericName ? recordLine`### ${brandName} (${genericName})` : recordLine`### ${brandName}`,
+      );
+      if (manufacturer) lines.push(recordLine`**Manufacturer:** ${manufacturer}`);
+      if (r.effective_time) lines.push(recordLine`**Effective date:** ${r.effective_time}`);
       if (r.set_id)
-        lines.push(singleLine(`**Set ID:** ${r.set_id}${r.version ? ` (v${r.version})` : ''}`));
+        lines.push(
+          r.version
+            ? recordLine`**Set ID:** ${r.set_id} (v${r.version})`
+            : recordLine`**Set ID:** ${r.set_id}`,
+        );
 
       /**
        * Every openfda field, whole — the header above shows only the first
@@ -592,7 +599,7 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
       for (const [key, val] of Object.entries(openfda)) {
         if (val == null) continue;
         const display = Array.isArray(val) ? (val as string[]).join(', ') : String(val);
-        if (display) lines.push(singleLine(`**${humanizeField(key)}:** ${display}`));
+        if (display) lines.push(recordLine`**${humanizeField(key)}:** ${display}`);
       }
 
       /**

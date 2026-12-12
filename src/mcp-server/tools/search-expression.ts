@@ -1,13 +1,6 @@
 /**
- * @fileoverview The shared caller-supplied `search` input and its guards:
- * `searchExpression()`, which reads whitespace and openFDA's URL-form `+`
- * separators as spaces and quotes an unquoted hyphenated term openFDA would
- * otherwise split into its parts; the guard that rejects a character openFDA
- * refuses, an unclosed quote, group, or range, or a trailing backslash, before
- * an upstream request is spent, with its `malformed_search` contract entry; the
- * exported definition of the characters openFDA refuses; the `search`
- * description clause every tool shares; and the empty-result hint for a `+`
- * inside a quoted phrase.
+ * @fileoverview Caller-authored Lucene searches. The schema spaces separators.
+ * Handlers resolve dates and quote joined terms before the local syntax guard.
  * @module mcp-server/tools/search-expression
  */
 
@@ -15,6 +8,8 @@ import type { TypedFail } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
 import { nonBlankString } from '@/mcp-server/tools/schema-utils.js';
+import { delimiterAt, joinedTermEnd, startsField } from '@/mcp-server/tools/search-clauses.js';
+import { rewriteSearchDates } from '@/mcp-server/tools/search-dates.js';
 
 /* --- characters openFDA refuses --- */
 
@@ -112,11 +107,12 @@ function refusedCharacterMessage(character: string, index: number): string {
  * rejects a fault before the request and {@link malformedSearchError} states it.
  */
 export const SEARCH_SYNTAX_NOTE =
-  'A "+" between clauses reads as a space; inside a quoted phrase it is a literal plus.';
+  'Between clauses, "+" means a space. Quotes and /regular expressions/ keep it.';
 
 /** The delimiter faults {@link findSearchDelimiterFault} can detect. */
 export type SearchDelimiterFault =
   | 'unterminated_quote'
+  | 'unterminated_regexp'
   | 'unopened_paren'
   | 'unclosed_paren'
   | 'unopened_range'
@@ -127,7 +123,7 @@ export type SearchDelimiterFault =
  * Report the first delimiter fault in an openFDA `search` query, or `undefined`
  * when every delimiter it opens is closed.
  *
- * Three Lucene contexts, because a delimiter's meaning depends on the one it sits
+ * Four Lucene contexts, because a delimiter's meaning depends on the one it sits
  * in — every boundary below is the upstream's own answer, not an assumption:
  *
  * - **Normal.** `"` opens a phrase, `[` or `{` opens a range, `(`/`)` group. A
@@ -135,6 +131,7 @@ export type SearchDelimiterFault =
  *   a bare `[` or `]` inside a term (`reason_for_recall:foo[bar` answers
  *   `parse_exception`, since openFDA reads `[` as a range opener wherever it
  *   appears unquoted).
+ * - **Inside a regexp** only an unescaped slash ends the expression.
  * - **Inside a phrase** every other delimiter is literal data.
  *   `product_description:"Packaged as a) 4 FL OZ"` carries one `)` and no `(` and
  *   matches a real `drug/enforcement` record.
@@ -172,7 +169,10 @@ export function findSearchDelimiterFault(search: string): SearchDelimiterFault |
       if (char === ']' || char === '}') inRange = false;
       continue;
     }
-    if (char === '"') inPhrase = true;
+    if (char === '/') {
+      i = delimiterAt(search, i + 1, search.length, '/');
+      if (i === search.length) return 'unterminated_regexp';
+    } else if (char === '"') inPhrase = true;
     else if (char === '[' || char === '{') inRange = true;
     else if (char === ']' || char === '}') return 'unopened_range';
     else if (char === '(') depth += 1;
@@ -189,6 +189,8 @@ export function findSearchDelimiterFault(search: string): SearchDelimiterFault |
 }
 
 const SEARCH_FAULT_MESSAGE: Record<SearchDelimiterFault, string> = {
+  unterminated_regexp:
+    'Search query has an unterminated regular expression. Close it with / or quote the whole term to search for a literal slash.',
   unterminated_quote:
     'Search query has an unterminated double quote — a phrase is opened and never closed. Close it, or write a literal quote inside a phrase as \\".',
   unopened_paren:
@@ -213,9 +215,9 @@ const SEARCH_FAULT_MESSAGE: Record<SearchDelimiterFault, string> = {
 export const malformedSearchError = {
   reason: 'malformed_search',
   code: JsonRpcErrorCode.ValidationError,
-  when: 'search leaves a double quote, parenthesis, or range bracket unclosed, ends on a backslash, or holds a character openFDA refuses.',
+  when: 'search has an unbalanced quote, group, range or regular expression, a trailing backslash, or a character openFDA refuses.',
   recovery:
-    'Close the unterminated quote, group, or range, write a literal " ( ) [ ] or backslash escaped with a backslash, or replace the character the message names as the message says.',
+    'Close the unterminated quote, group, range, or regular expression, write a literal " ( ) [ ] or backslash escaped with a backslash, or replace the character the message names as the message says.',
   thrownBy: 'service',
 } as const;
 
@@ -282,43 +284,25 @@ const OPERATOR_BOUNDARY = /[\s+"()[\]{}]/;
 const NON_TERM_CHAR = /[\s+\-!(){}[\]^"~:\\/&|]/;
 
 const UPPERCASE = /[A-Z]/;
-const FIELD_START = /[A-Za-z_]/;
-const FIELD_CHAR = /[A-Za-z0-9_.]/;
 
 /** What can open a clause after a required-operator `+`: a field or term, a phrase, a group, or a range. */
-const CLAUSE_START = /[A-Za-z0-9_"([{]/;
+const CLAUSE_START = /[A-Za-z0-9_"/([{]/;
 
-/**
- * Whether the query marks a clause required in Lucene's own syntax: an
- * unescaped, unquoted `+` at the start or after whitespace or `(`, directly
- * before a clause. URL form has no use for a `+` there — it would be a leading
- * space — so such a query is written with `+` as the required operator, and a
- * `+` between two of its clauses (`+a:"x"+b:"y"`) is that operator too.
- */
-function marksRequiredClause(search: string): boolean {
-  let inPhrase = false;
-  let escapedAt = -1;
-  for (let i = 0; i < search.length; i += 1) {
-    const char = search[i];
-    if (char === '\\') {
-      i += 1;
-      escapedAt = i;
-      continue;
-    }
-    if (inPhrase) {
-      if (char === '"') inPhrase = false;
-      continue;
-    }
-    if (char === '"') inPhrase = true;
-    else if (
-      char === '+' &&
-      (i === 0 || (escapedAt !== i - 1 && /[\s(]/.test(search[i - 1] ?? ''))) &&
-      CLAUSE_START.test(search[i + 1] ?? '')
-    ) {
-      return true;
-    }
-  }
-  return false;
+/** Return the whole joined term opening here. A leading modifier belongs to its clause. */
+function joinedTermAt(search: string, i: number, escapedAt: number, spacing: boolean) {
+  const previous = search[i - 1];
+  const bounded =
+    i === 0 ||
+    (escapedAt !== i - 1 && (TERM_BOUNDARY.test(previous ?? '') || (spacing && previous === '+')));
+  if (!bounded && (previous !== ':' || escapedAt === i - 1)) return;
+  const start = bounded && (search[i] === '-' || search[i] === '+') ? i + 1 : i;
+  const end = joinedTermEnd(
+    search,
+    start,
+    spacing ? (index) => isSeparatorPlus(search, index, escapedAt, false) : undefined,
+  );
+  if (end === undefined) return;
+  return { start, end };
 }
 
 /**
@@ -373,10 +357,7 @@ function isSeparatorPlus(
   // scan stops at the first non-path character, and a `+` is one, so no stretch
   // of the query is scanned for two different `+`.
   if (prev === undefined || (!prevEscaped && NON_TERM_CHAR.test(prev))) return false;
-  if (!FIELD_START.test(search[index + 1] ?? '')) return false;
-  let fieldEnd = index + 2;
-  while (fieldEnd < search.length && FIELD_CHAR.test(search[fieldEnd] ?? '')) fieldEnd += 1;
-  return search[fieldEnd] === ':';
+  return startsField(search, index + 1);
 }
 
 /**
@@ -399,158 +380,136 @@ function isSeparatorPlus(
  *
  * The last two positions are also where Lucene's required operator goes, so they
  * are read as separators only in a query that does not otherwise use that
- * operator ({@link marksRequiredClause}): `+a:"x"+b:"y"` keeps its AND, answered
+ * operator: `+a:"x"+b:"y"` keeps its AND, answered
  * as sent, where reading the middle `+` as a space would make `b` optional.
  *
  * A `+` before `(` after a bare term stays literal, and a keyword-shaped literal
  * value ending in an operator word (`brand_name.exact:x+AND`) reads as a separator:
  * neither occurs in the data, and a caller can always write a space or `\+`.
  *
- * Two passes, with a constant-size look-around per `+` and a field-prefix scan no
- * two `+` share, so the cost is linear in the length of the query.
+ * Collect candidates first: a required clause anywhere can disambiguate an
+ * earlier plus. Slash terms must be recognized here too, or the slashes of
+ * two terms could hide their separator inside an apparent regexp.
  */
 function normalizeSearchSeparators(search: string): string {
   if (!search.includes('+')) return search;
-  const requiredStyle = marksRequiredClause(search);
-  let out = '';
-  let copiedTo = 0;
-  let inPhrase = false;
+  const candidates: { index: number; escapedAt: number }[] = [];
+  let required = false;
   let escapedAt = -1;
-
+  let range = false;
+  let quoted = false;
   for (let i = 0; i < search.length; i += 1) {
     const char = search[i];
     if (char === '\\') {
-      i += 1; // The escaped character is literal, in a phrase or out of one.
+      i += 1;
       escapedAt = i;
       continue;
     }
-    if (inPhrase) {
-      if (char === '"') inPhrase = false;
+    if (range && (char === ']' || char === '}')) {
+      range = false;
+      quoted = false;
       continue;
     }
-    if (char === '"') inPhrase = true;
-    else if (char === '+' && isSeparatorPlus(search, i, escapedAt, requiredStyle)) {
-      out += `${search.slice(copiedTo, i)} `;
-      copiedTo = i + 1;
+    if (char === '"') {
+      quoted = !quoted;
+      continue;
     }
+    if (quoted) continue;
+    if (!range && (char === '[' || char === '{')) range = true;
+    if (!range && char === '/') {
+      i = delimiterAt(search, i + 1, search.length, '/');
+      continue;
+    }
+    if (char === '+') {
+      if (
+        !range &&
+        (i === 0 || (escapedAt !== i - 1 && /[\s(]/.test(search[i - 1] ?? ''))) &&
+        CLAUSE_START.test(search[i + 1] ?? '')
+      ) {
+        required = true;
+      }
+      candidates.push({ index: i, escapedAt });
+    }
+    if (!range) {
+      const term = joinedTermAt(search, i, escapedAt, true);
+      if (term) i = term.end - 1;
+    }
+  }
+  let out = '';
+  let copiedTo = 0;
+  for (const candidate of candidates) {
+    const { index } = candidate;
+    if (!isSeparatorPlus(search, index, candidate.escapedAt, required)) continue;
+    out += `${search.slice(copiedTo, index)} `;
+    copiedTo = index + 1;
   }
   return out + search.slice(copiedTo);
 }
 
-/* --- unquoted hyphenated terms --- */
-
-/** A whole term of letters and digits joined by hyphens: `0003-0894`, `D-0123-2024`, `COVID-19`. */
-const HYPHENATED_TERM = /[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+/y;
+/* --- unquoted joined terms --- */
 
 /** What ends a term on either side, besides the start or end of the query: whitespace or a group paren. */
 const TERM_BOUNDARY = /[\s()]/;
 
-/** The Lucene context a character sits in, as {@link findSearchDelimiterFault} reads them, plus a `/…/` regexp. */
-type TermContext = 'normal' | 'phrase' | 'range' | 'regexp';
-
-/**
- * Send each unquoted whole term of letters and digits joined by hyphens as a
- * quoted phrase: `0003-0894` → `"0003-0894"`, `recall_number:D-0123-2024` →
- * `recall_number:"D-0123-2024"`, `-0003-0894` → `-"0003-0894"`.
- *
- * Lucene reads a hyphen inside a term as part of it, so `D-0123-2024` is one
- * term; openFDA's analyzer then splits it into `d`, `0123`, and `2024` and ORs
- * them, so the term matches any record holding any part. On `drug/enforcement`
- * `recall_number:D-0123-2024` answers the 18,148 records of
- * `recall_number:(D OR 0123 OR 2024)` and the quoted form answers 1; on
- * `drug/ndc` `0003-0894` answers 259, led by other labelers' products, and the
- * quoted form answers 1. Keyword and date fields are not split, and answer the
- * same either way (`product_ndc:0003-0894`, `update_date:2026-11-20`). A notice
- * would leave the unrelated records ranked first, so the term is quoted.
- *
- * Only a whole term is quoted: one bounded by the start or end of the query,
- * whitespace, or a group paren, or opening a `field:` value; a leading `-` or `+`
- * operator before a bounded term stays outside the quotes. A term holding any
- * other character (`D-0123*`, `1.5-mg`, `a\-b`) is left as written, and so is
- * everything inside a quoted phrase, a `[…]`/`{…}` range, or a `/…/` regexp,
- * which Lucene reads to the next unescaped slash. The quotes added always
- * balance, so the delimiter guard's verdict is the caller's text's.
- *
- * A query holding a {@link SEARCH_REFUSED_CHARACTER} is left as written: the
- * guard rejects it before any request, and the position its message names is
- * then exact in the caller's own text.
- *
- * One pass. The term match runs only where a term can start, never inside a
- * run it already read, so the cost is linear in the length of the query.
- */
-function quoteHyphenatedTerms(search: string): string {
-  if (!search.includes('-') || SEARCH_REFUSED_CHARACTER.test(search)) return search;
+/** Quoting a whole joined term prevents openFDA from splitting identifiers or reading slashes as regexp syntax. */
+function quoteJoinedTerms(search: string): string {
+  if (!search.includes('-') && !search.includes('/')) return search;
   let out = '';
   let copiedTo = 0;
-  let context: TermContext = 'normal';
   let escapedAt = -1;
-
   for (let i = 0; i < search.length; i += 1) {
     const char = search[i];
     if (char === '\\') {
-      i += 1; // The escaped character is literal — never a boundary or a delimiter.
+      i += 1;
       escapedAt = i;
-      continue;
-    }
-    if (context !== 'normal') {
-      if (
-        (context === 'phrase' && char === '"') ||
-        (context === 'range' && (char === ']' || char === '}')) ||
-        (context === 'regexp' && char === '/')
-      ) {
-        context = 'normal';
-      }
-      continue;
-    }
-    if (char === '"') context = 'phrase';
-    else if (char === '[' || char === '{') context = 'range';
-    else if (char === '/') context = 'regexp';
-    else {
-      const prevLiteral = escapedAt === i - 1;
-      const afterField = !prevLiteral && search[i - 1] === ':';
-      const bounded = i === 0 || (!prevLiteral && TERM_BOUNDARY.test(search[i - 1] ?? ''));
-      if (!afterField && !bounded) continue;
-
-      const start = bounded && (char === '-' || char === '+') ? i + 1 : i;
-      HYPHENATED_TERM.lastIndex = start;
-      const term = HYPHENATED_TERM.exec(search)?.[0];
-      if (term === undefined) continue;
-      const end = start + term.length;
-      // A matched run holds no delimiter or boundary, so the scan resumes after it either way.
-      if (end === search.length || TERM_BOUNDARY.test(search[end] ?? '')) {
-        out += `${search.slice(copiedTo, start)}"${term}"`;
-        copiedTo = end;
-      }
-      i = end - 1;
+    } else if (char === '"' || char === '/') {
+      i = delimiterAt(search, i + 1, search.length, char);
+    } else if (char === '[' || char === '{') {
+      i = delimiterAt(search, i + 1, search.length, ']}');
+    } else {
+      const term = joinedTermAt(search, i, escapedAt, false);
+      if (!term) continue;
+      out += `${search.slice(copiedTo, term.start)}"${search.slice(term.start, term.end)}"`;
+      copiedTo = term.end;
+      i = term.end - 1;
     }
   }
   return out + search.slice(copiedTo);
 }
 
-/**
- * The shared caller-supplied `search` input: {@link nonBlankString}, then, in
- * order, each {@link SEARCH_WHITESPACE} character read as one space (inside a
- * phrase and after a backslash too, so no position shifts), the URL-form `+`
- * normalization of {@link normalizeSearchSeparators}, and the quoting of
- * {@link quoteHyphenatedTerms}, which needs the separators already spaced.
- * Applied with `.overwrite()` inside the schema — as `sortExpression` in
- * `schema-utils.ts` normalizes sort directions — so the handler, the delimiter
- * guard, the staged path, the mirror gate, and the echoed query all receive the
- * string openFDA is sent.
- *
- * Wiring: replace a tool's `search: nonBlankString()` with
- * `search: searchExpression()`, keeping its `.optional()` and `.describe(...)`
- * chain. The advertised JSON Schema is unchanged (`minLength: 1` and the
- * non-blank `pattern`), and no value that parsed before is rejected: the rewrite
- * runs after both checks, turns only whitespace and `+` into spaces, and only
- * adds quotes, so a non-whitespace character survives and the result is never
- * blank. For the caller's own `search` only — a server-composed query
- * (`openfda_drug_profile`) puts a drug name inside a phrase, where a `+` is data.
- */
+/** Keep character positions intact until the endpoint is known. */
 export function searchExpression() {
   return nonBlankString().overwrite((search) =>
-    quoteHyphenatedTerms(normalizeSearchSeparators(search.replace(EVERY_WHITESPACE, ' '))),
+    normalizeSearchSeparators(search.replace(EVERY_WHITESPACE, ' ')),
   );
+}
+
+/** Length-changing rewrites must leave refused characters at their original positions. */
+export function normalizeSearch(endpoint: string, search: string): string {
+  if (SEARCH_REFUSED_CHARACTER.test(search)) return search;
+  return quoteJoinedTerms(rewriteSearchDates(endpoint, search));
+}
+
+/** The single caller filter for the service, cursor binding, staging, and notices. */
+export function prepareSearch(
+  endpoint: string,
+  search: string,
+  ctx: MalformedSearchContext,
+): string;
+export function prepareSearch(
+  endpoint: string,
+  search: string | undefined,
+  ctx: MalformedSearchContext,
+): string | undefined;
+export function prepareSearch(
+  endpoint: string,
+  search: string | undefined,
+  ctx: MalformedSearchContext,
+) {
+  if (search === undefined) return;
+  const normalized = normalizeSearch(endpoint, search);
+  assertSearchDelimitersBalanced(normalized, ctx);
+  return normalized;
 }
 
 /**
@@ -593,6 +552,8 @@ function firstPhraseWithPlus(search: string): { spaced: string; text: string } |
     const char = search[i] ?? '';
     if (phraseStart === -1) {
       if (char === '\\') i += 1;
+      else if (char === '/') i = delimiterAt(search, i + 1, search.length, '/');
+      else if (char === '[' || char === '{') i = delimiterAt(search, i + 1, search.length, ']}');
       else if (char === '"') {
         phraseStart = i + 1;
         spaced = '';

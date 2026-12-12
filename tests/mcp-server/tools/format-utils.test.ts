@@ -281,6 +281,110 @@ describe('formatRemainingFields', () => {
   });
 });
 
+describe('record Markdown', () => {
+  it('isolates adjacent values in headings, arrays, pairs and JSON without losing bold labels', () => {
+    const lines = projectedRecordLines(
+      {
+        id: '**5ML**',
+        first: '*one',
+        second: 'two*',
+        tags: ['_one', 'two_'],
+        data: { name: '<E050800>', phrase: ['&amp;', 'a\\*b'] },
+        children: [{ note: '[text](url)' }],
+      },
+      ['id'],
+    );
+    const html = renderCommonMark(lines.join('\n'));
+    expect(html).toContain('<h3>id: <code>**5ML**</code></h3>');
+    expect(html).toContain('<strong>First:</strong> <code>*one</code>');
+    expect(html).toContain('<strong>Second:</strong> <code>two*</code>');
+    expect(html).not.toMatch(/<em>|<a /);
+    expect(codeLiteralsIn(html)).toEqual([
+      '**5ML**',
+      '*one',
+      'two*',
+      '_one, two_',
+      'name=<E050800>; phrase=&amp;, a\\*b',
+      '[{"note":"[text](url)"}]',
+    ]);
+  });
+
+  it('preserves edge spaces, escaped punctuation, character references and backticks after flattening', () => {
+    const values = ['  ', ' a ', 'x ', ' `a``b` ', 'a\\', 'a\\\\b', '&#42;', 'a\r\n*b*\rc\nd'];
+    const lines = formatRemainingFields(Object.fromEntries(values.entries()), new Set());
+    expect(codeLiteralsIn(renderCommonMark(lines.join('\n')))).toEqual([
+      '  ',
+      ' a ',
+      'x ',
+      ' `a``b` ',
+      'a\\',
+      'a\\\\b',
+      '&#42;',
+      'a *b* c d',
+    ]);
+  });
+
+  it('leaves bare addresses outside code, with whitespace on either side', () => {
+    const mixed = '**5ML** https://example.com/~user and www.example.com *more*';
+    expect(formatRemainingFields({ mixed }, new Set())).toEqual([
+      '**Mixed:** `**5ML**` https://example.com/~user and www.example.com `*more*`',
+    ]);
+  });
+
+  it('leaves a residual key=value URL outside a neighboring code span', () => {
+    const info = { name: '**5ML**', url: 'https://example.com/~user' };
+    expect(formatRemainingFields({ info }, new Set())).toEqual([
+      '**Info:** `name=**5ML**; url`=https://example.com/~user',
+    ]);
+  });
+
+  it('keeps Markdown punctuation inside web addresses literal across a whole record', () => {
+    const lines = formatRemainingFields(
+      {
+        first: '**Dose** https://example.org/a**b**c, see also',
+        second: '(https://example.org/a_b_c?x=1&amp;y=2)',
+        fourth: 'www.example.org/a**b**c?x=1&amp;y=2',
+        fifth: '(https://example.org/a*b(foo)).',
+        sixth: 'https://example.org/a*b>',
+        third: 'https://example.org/a*one and https://example.org/two*b',
+      },
+      new Set(),
+    );
+    const html = renderCommonMark(lines.join('\n'));
+    expect(html).toContain('<code>**Dose**</code> ');
+    for (const path of ['a**b**c', 'a_b_c?x=1&amp;amp;y=2', 'a*one', 'two*b']) {
+      const url = `https://example.org/${path}`;
+      expect(html).toContain(`<a href="${url}">${url}</a>`);
+    }
+    expect(html).toContain('<a href="http://www.example.org/a**b**c?x=1&amp;amp;y=2">');
+    expect(html).toContain(
+      '<a href="https://example.org/a*b(foo)">https://example.org/a*b(foo)</a>).',
+    );
+    expect(codeLiteralsIn(html)).toContain('https://example.org/a*b>');
+    expect(html).toContain('</a>, see also');
+    expect(html).toContain('</a>)');
+  });
+
+  it('keeps a parenthesized link bare and protects a URL-shaped Markdown literal', () => {
+    const lines = formatRemainingFields(
+      {
+        text: '**5ML** (https://example.com/~user)',
+        tag: 'https://example.com/<E050800>',
+        entity: 'https://example.com/&amp;',
+        link: '[text](https://example.com/~user)',
+      },
+      new Set(),
+    );
+    expect(lines[0]).toBe('**Text:** `**5ML**` (https://example.com/~user)');
+    expect(codeLiteralsIn(renderCommonMark(lines.join('\n')))).toEqual([
+      '**5ML**',
+      'https://example.com/<E050800>',
+      'https://example.com/&amp;',
+      '[text](https://example.com/~user)',
+    ]);
+  });
+});
+
 describe('emptyResultMessage', () => {
   it('returns base hint when skip is 0 and nothing matched', () => {
     const msg = emptyResultMessage(0, 0, 'Try different filters.');
