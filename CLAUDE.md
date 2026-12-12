@@ -210,12 +210,12 @@ src/
       field-catalog.ts                  # Searchable field paths per endpoint + live-verified count form per field
       default-sort.ts                   # Newest-first default sort for a bare search-tool browse
       drug-profile-sections.ts          # openfda_drug_profile selection logic: Drugs@FDA application ranking, approval and shortage sections, plus `originalPackager` (shared with the label tool)
-      format-utils.ts                   # Shared format() helpers + codeLiteral (caller text in notices and format() prose)
+      format-utils.ts                   # Shared format() helpers, single-line record values and codeLiteral for caller text
       schema-utils.ts                   # Shared input schemas + handler guards (per-endpoint page sizes and the limit clamp, skip ceiling, `sort` and `fields` grammars)
-      search-expression.ts              # Shared `search` input: whitespace, `+` separator, and hyphenated-term normalization; the guard that rejects refused characters and unbalanced delimiters (`malformed_search`)
+      search-expression.ts              # Caller search normalization, term quoting, refused characters and delimiter checks (`malformed_search`)
       search-clauses.ts                 # Reads a `search` string's field clauses; the cross-entry notice and per-entry SQL for AND-ed clauses under one array of objects
       search-enrichment.ts              # `enrichSearchPage`: the notice list every search tool's inline or staged page carries, in one order
-      shortage-dates.ts                 # Rewrites `drug/shortages` dates in a `search` to `YYYY-MM-DD`
+      search-dates.ts                   # Rewrites slash dates on cataloged date fields and compact or unpadded dates on `drug/shortages`
       pagination-cursor.ts              # `cursor` input, `next_cursor` output, and the token that continues a walk past the skip ceiling (`invalid_cursor`)
       adverse-event-canvas-schemas.ts   # Staged table columns per openfda_search_adverse_events category
       spl-table.ts                      # SPL *_table markup → GFM table, for openfda_get_drug_label content[]
