@@ -15,7 +15,10 @@ import {
 } from '@/mcp-server/tools/field-catalog.js';
 import { codeLiteral, escapeTableCell, singleLine } from '@/mcp-server/tools/format-utils.js';
 import {
+  blankAsUnset,
+  blankSearchNotice,
   CONJOINED_ARRAY_NOTICE_TOPIC,
+  hasBlankSearch,
   nonBlankString,
   PAGE_SIZES,
   pageLimit,
@@ -25,13 +28,16 @@ import {
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { arrayTieNotice } from '@/mcp-server/tools/search-clauses.js';
-import { shortageDateGroupHint } from '@/mcp-server/tools/search-dates.js';
+import {
+  shortageDateGroupHint,
+  uncatalogedSlashDateHint,
+} from '@/mcp-server/tools/search-dates.js';
 import {
   malformedSearchError,
+  optionalSearchInput,
   phrasePlusHint,
   prepareSearch,
   SEARCH_SYNTAX_NOTE,
-  searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 
@@ -76,6 +82,9 @@ const MONTHS_PER_PERIOD = { month: 1, quarter: 3, year: 12 } as const satisfies 
 /** Calendar `YYYYMMDD` date as openFDA returns it in date-count `{ time, count }` buckets. */
 const YYYYMMDD = /^(\d{4})(\d{2})(\d{2})$/;
 
+/** ISO `YYYY-MM-DD` date as openFDA returns it in `meta.last_updated`. */
+const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
 /**
  * The ordinal of the period a `YYYYMMDD` date falls in — consecutive periods
  * have consecutive ordinals — or `undefined` when the string is not a valid
@@ -105,6 +114,44 @@ function periodStart(ordinal: number, interval: CountInterval): { year: string; 
     year: String(Math.floor(firstMonth / 12)).padStart(4, '0'),
     month: (firstMonth % 12) + 1,
   };
+}
+
+/** Last calendar day (`YYYYMMDD`) of a period ordinal. */
+function periodEndYmd(ordinal: number, interval: CountInterval): string {
+  const next = periodStart(ordinal + 1, interval);
+  const lastDay = new Date(Date.UTC(Number(next.year), next.month - 1, 0));
+  return [
+    String(lastDay.getUTCFullYear()).padStart(4, '0'),
+    String(lastDay.getUTCMonth() + 1).padStart(2, '0'),
+    String(lastDay.getUTCDate()).padStart(2, '0'),
+  ].join('');
+}
+
+/**
+ * Notice when a returned interval period contains the dataset's `lastUpdated`
+ * date (or UTC today when `lastUpdated` is unknown) and ends after it, so its
+ * tally is partial. Silent for periods ending on or before that date and for
+ * future-dated periods beyond it.
+ */
+function partialPeriodNotice(
+  windowFirst: number,
+  windowLast: number,
+  interval: CountInterval,
+  lastUpdated: string,
+  todayIso: string,
+): string | undefined {
+  const isoMatch = ISO_DATE.exec(lastUpdated);
+  const lastUpdatedYmd = isoMatch ? `${isoMatch[1]}${isoMatch[2]}${isoMatch[3]}` : undefined;
+  const validLastUpdated =
+    lastUpdatedYmd !== undefined && periodOrdinal(lastUpdatedYmd, interval) !== undefined;
+  const asOfYmd = validLastUpdated ? lastUpdatedYmd : todayIso.replaceAll('-', '');
+  const asOfPeriod = periodOrdinal(asOfYmd, interval);
+  if (asOfPeriod === undefined || asOfPeriod < windowFirst || asOfPeriod > windowLast) return;
+  if (asOfYmd >= periodEndYmd(asOfPeriod, interval)) return;
+  const through = validLastUpdated
+    ? `the ${lastUpdated} update`
+    : `${todayIso} (dataset update date unknown)`;
+  return `${periodTerm(asOfPeriod, interval)} holds records only through ${through}, so its count is partial.`;
 }
 
 /** The term naming a period ordinal: `YYYY`, `YYYYQ1`–`YYYYQ4`, or `YYYY-MM`. */
@@ -154,19 +201,17 @@ export const countValuesTool = tool('openfda_count_values', {
       .enum(ENDPOINTS)
       .describe('Full openFDA endpoint path (e.g. "drug/event", "device/classification")'),
     count: nonBlankString().describe(
-      'Field to count. openfda_describe_fields gives the verified expression per field as countAs (null = not countable in any form). Otherwise: append .exact for whole-phrase counting of free-text fields (e.g. "patient.reaction.reactionmeddrapt.exact"); count identifier fields openFDA already indexes as keywords (product_ndc, application_number, pma_number) bare — .exact on those is rejected as not countable. A date field (receivedate, report_date, decision_date) is counted bare and yields one term per distinct YYYYMMDD date.',
+      'Field to count. For cataloged fields (openfda_describe_fields), bare or .exact both work — the server applies the verified countAs form (null = not countable). Otherwise: append .exact for free-text fields, count keyword identifiers bare, and count date fields bare (one YYYYMMDD term per day).',
     ),
-    search: searchExpression()
-      .optional()
-      .describe(
-        `Filter query to scope the count (e.g. patient.drug.medicinalproduct:"metformin"). Omit to count across every record in the endpoint. ${SEARCH_SYNTAX_NOTE}`,
-      ),
-    interval: z
-      .enum(INTERVALS)
-      .optional()
-      .describe(
-        'Date-field rollup: sum daily buckets by month (YYYY-MM), quarter (YYYYQ1-YYYYQ4), or year (YYYY), ascending from the first period with records to the last, an empty one as 0 (keeps newest limit periods).',
-      ),
+    search: optionalSearchInput('openfda_count_values').describe(
+      `Filter query to scope the count (e.g. patient.drug.medicinalproduct:"metformin"). Omit to count across every record in the endpoint. ${SEARCH_SYNTAX_NOTE}`,
+    ),
+    interval: blankAsUnset(z.enum(INTERVALS).optional(), {
+      field: 'interval',
+      tool: 'openfda_count_values',
+    }).describe(
+      'Date-field rollup: sum daily buckets by month (YYYY-MM), quarter (YYYYQ1-YYYYQ4), or year (YYYY), ascending from the first period with records to the last, an empty one as 0 (keeps newest limit periods; flags a period partial through meta.lastUpdated).',
+    ),
     limit: pageLimit(
       'count',
       `Number of top terms to return. truncated reports whether more distinct terms exist beyond it, except at ${OPENFDA_MAX_COUNT_TERMS} — openFDA's own count maximum — where openFDA offers no way to tell. A date field is the exception: openFDA sends every date, so the tool ranks them all and truncated is exact at any limit; scope search to at most limit dates to list each one.`,
@@ -238,9 +283,9 @@ export const countValuesTool = tool('openfda_count_values', {
     {
       reason: 'not_aggregatable',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'openFDA cannot aggregate the count expression as written — an analyzed text field, .exact on a field already indexed as a keyword, or a field with no countable form.',
+      when: 'openFDA cannot aggregate the field: it has no countable form, or an uncataloged field was passed in the wrong form.',
       recovery:
-        'Use the countAs expression openfda_describe_fields lists for the field, or a different field when it is null. For a field outside that list, add .exact to tally whole values of an analyzed text field, or drop .exact from an identifier field openFDA already indexes as a keyword.',
+        'For cataloged fields, bare and .exact both work; pick another field when countAs is null in openfda_describe_fields. For uncataloged fields, add .exact on analyzed text or drop .exact on keyword identifiers.',
       thrownBy: 'service',
     },
     {
@@ -253,7 +298,7 @@ export const countValuesTool = tool('openfda_count_values', {
   ],
 
   async handler(input, ctx) {
-    const search = prepareSearch(input.endpoint, input.search, ctx);
+    const { search, foldNotice } = prepareSearch(input.endpoint, input.search, ctx);
     if (input.interval !== undefined && isCatalogedNonDateField(input.endpoint, input.count)) {
       throw ctx.fail(
         'interval_requires_date_field',
@@ -282,9 +327,14 @@ export const countValuesTool = tool('openfda_count_values', {
       ctx,
     );
 
+    const effectiveCount = response.rewrittenCount?.to ?? input.count;
+    const countRewriteNote = response.rewrittenCount
+      ? `Counted "${response.rewrittenCount.to}": openFDA aggregates this field only in that form.`
+      : undefined;
+
     ctx.log.info('Count query completed', {
       endpoint: input.endpoint,
-      count: input.count,
+      count: effectiveCount,
       terms: response.results.length,
       ...(input.interval !== undefined ? { interval: input.interval } : {}),
     });
@@ -300,6 +350,8 @@ export const countValuesTool = tool('openfda_count_values', {
     let unreadable: number;
     /** Explain a future window and offer a usable upper bound when possible. */
     let futureNote: string | undefined;
+    /** Flag a returned period that holds meta.lastUpdated (or today if unknown) and ends after it. */
+    let partialNote: string | undefined;
 
     if (interval !== undefined) {
       if (!dated && rows.some((row) => row !== undefined && 'term' in row)) {
@@ -311,7 +363,8 @@ export const countValuesTool = tool('openfda_count_values', {
 
       const totals = new Map<number, number>();
       const now = new Date();
-      const today = now.toISOString().slice(0, 10).replaceAll('-', '');
+      const todayIso = now.toISOString().slice(0, 10);
+      const today = todayIso.replaceAll('-', '');
       let hasDayThroughToday = false;
       let validRows = 0;
       let first = Number.POSITIVE_INFINITY;
@@ -336,11 +389,21 @@ export const countValuesTool = tool('openfda_count_values', {
       counted = validRows > 0 ? last - first + 1 : 0;
       moreExist = counted > limit;
       const kept = Math.min(counted, limit);
+      const windowFirst = last - kept + 1;
       results = Array.from({ length: kept }, (_, i) => {
-        const period = last - kept + 1 + i;
+        const period = windowFirst + i;
         return { term: periodTerm(period, interval), count: totals.get(period) ?? 0 };
       });
       unreadable = rows.length - validRows;
+      if (kept > 0) {
+        partialNote = partialPeriodNotice(
+          windowFirst,
+          last,
+          interval,
+          response.meta.lastUpdated,
+          todayIso,
+        );
+      }
       /**
        * The window ends at the newest period with records, so one record dated in
        * the future (`drug/event` `receiptdate` holds stray values centuries ahead)
@@ -354,7 +417,7 @@ export const countValuesTool = tool('openfda_count_values', {
         const windowEnd = `The newest period with records, ${periodTerm(last, interval)}, is after today, so the window ends there.`;
         if (hasDayThroughToday) {
           const start = periodStart(first, interval);
-          const bound = `${input.count}:[${start.year}${String(start.month).padStart(2, '0')}01 TO ${today}]`;
+          const bound = `${effectiveCount}:[${start.year}${String(start.month).padStart(2, '0')}01 TO ${today}]`;
           const bounded = search ? `(${search}) AND ${bound}` : bound;
           futureNote = `${windowEnd} To end it at today, search ${codeLiteral(bounded)}.`;
         } else {
@@ -381,7 +444,7 @@ export const countValuesTool = tool('openfda_count_values', {
         : undefined;
     const idNote =
       results.length > 0
-        ? perRecordIdGuidance(input.endpoint, input.count, { search, markdown: true })
+        ? perRecordIdGuidance(input.endpoint, effectiveCount, { search, markdown: true })
         : undefined;
     /**
      * Conjoined clauses under one array of objects can be met by different
@@ -406,12 +469,15 @@ export const countValuesTool = tool('openfda_count_values', {
      * every branch they apply to, so each branch sends its own text joined with
      * them.
      */
+    const blankSearchNote = blankSearchNotice(hasBlankSearch(input), 'count');
     const clampNote = pageSizeNotice(size);
     const withNotes = (...texts: (string | undefined)[]) =>
-      [...texts, idNote, clampNote, tieNote].filter(Boolean).join(' ');
+      [blankSearchNote, foldNotice, countRewriteNote, ...texts, idNote, clampNote, tieNote]
+        .filter(Boolean)
+        .join(' ');
 
     // Caller text in a notice rides as a code literal, so it reads back as sent.
-    const field = codeLiteral(input.count);
+    const field = codeLiteral(effectiveCount);
     const quotedSearch = search && codeLiteral(search);
 
     ctx.enrich({ termCount: results.length });
@@ -423,12 +489,13 @@ export const countValuesTool = tool('openfda_count_values', {
       );
     } else if (results.length === 0) {
       const hint = phrasePlusHint(search, response.results.length);
+      const slashHint = uncatalogedSlashDateHint(input.endpoint, search, response.results.length);
       const groupHint =
         input.endpoint === 'drug/shortages' ? shortageDateGroupHint(search) : undefined;
       ctx.enrich.notice(
         withNotes(
           unreadableNote ??
-            `${field} is countable on ${input.endpoint}, but nothing matched${quotedSearch ? ` search: ${quotedSearch}` : ''}.${groupHint ? ` ${groupHint}` : ''} Broaden or drop the search filter; call openfda_describe_fields for the endpoint field list.${hint ? ` ${hint}` : ''}`,
+            `${field} is countable on ${input.endpoint}, but nothing matched${quotedSearch ? ` search: ${quotedSearch}` : ''}.${groupHint ? ` ${groupHint}` : ''} Broaden or drop the search filter; call openfda_describe_fields for the endpoint field list.${hint ? ` ${hint}` : ''}${slashHint ? ` ${slashHint}` : ''}`,
         ),
       );
     } else if (moreExist) {
@@ -441,6 +508,7 @@ export const countValuesTool = tool('openfda_count_values', {
           cap: limit,
           guidance: withNotes(
             `Showing the most recent ${limit} ${shownLabel} of the ${counted} ${interval}s counted. ${raise ? `Raise limit (max ${OPENFDA_MAX_COUNT_TERMS}) or narrow` : 'Narrow'} search to at most ${limit} ${shownLabel} to list every one.`,
+            partialNote,
             futureNote,
             unreadableNote,
           ),
@@ -468,8 +536,17 @@ export const countValuesTool = tool('openfda_count_values', {
           unreadableNote,
         ),
       );
-    } else if (unreadableNote || idNote || clampNote || tieNote) {
-      ctx.enrich.notice(withNotes(unreadableNote));
+    } else if (
+      blankSearchNote ||
+      foldNotice ||
+      countRewriteNote ||
+      partialNote ||
+      unreadableNote ||
+      idNote ||
+      clampNote ||
+      tieNote
+    ) {
+      ctx.enrich.notice(withNotes(partialNote, unreadableNote));
     }
 
     return {

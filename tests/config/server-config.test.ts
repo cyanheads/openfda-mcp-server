@@ -108,4 +108,52 @@ describe('getServerConfig', { timeout: 20_000 }, () => {
     const { getServerConfig } = await import('@/config/server-config.js');
     expect(() => getServerConfig()).toThrow(/OPENFDA_CLAMP_LIMITS/);
   });
+
+  // #148 — empty optional strings are treated as unset by default unless turned off.
+  it('treats blank optional inputs as unset by default', async () => {
+    vi.stubEnv('OPENFDA_API_KEY', '');
+    const { getServerConfig } = await import('@/config/server-config.js');
+    expect(getServerConfig().blankAsUnset).toBe(true);
+  });
+
+  it.each([
+    ['false', false],
+    ['0', false],
+    ['true', true],
+    ['1', true],
+  ])('reads OPENFDA_BLANK_AS_UNSET=%s strictly as %s', async (value, expected) => {
+    vi.stubEnv('OPENFDA_API_KEY', '');
+    vi.stubEnv('OPENFDA_BLANK_AS_UNSET', value);
+    const { getServerConfig } = await import('@/config/server-config.js');
+    expect(getServerConfig().blankAsUnset).toBe(expected);
+  });
+
+  it('rejects an OPENFDA_BLANK_AS_UNSET value that is not a boolean word', async () => {
+    vi.stubEnv('OPENFDA_API_KEY', '');
+    vi.stubEnv('OPENFDA_BLANK_AS_UNSET', 'maybe');
+    const { getServerConfig } = await import('@/config/server-config.js');
+    expect(() => getServerConfig()).toThrow(/OPENFDA_BLANK_AS_UNSET/);
+  });
+
+  it('rejects "" on optional string inputs when OPENFDA_BLANK_AS_UNSET=false (#148)', async () => {
+    vi.stubEnv('OPENFDA_API_KEY', '');
+    vi.stubEnv('OPENFDA_BLANK_AS_UNSET', 'false');
+    const { searchRecallsTool } = await import(
+      '@/mcp-server/tools/definitions/search-recalls.tool.js'
+    );
+    const { countValuesTool } = await import('@/mcp-server/tools/definitions/count-values.tool.js');
+    const { searchDrugApprovalsTool } = await import(
+      '@/mcp-server/tools/definitions/search-drug-approvals.tool.js'
+    );
+
+    expect(() => searchRecallsTool.input.parse({ category: 'drug', search: '' })).toThrow();
+    expect(() => searchRecallsTool.input.parse({ category: 'drug', sort: '' })).toThrow();
+    expect(() => searchRecallsTool.input.parse({ category: 'drug', cursor: '' })).toThrow();
+    expect(() => searchRecallsTool.input.parse({ category: 'drug', canvas_id: '' })).toThrow();
+    expect(() => searchRecallsTool.input.parse({ category: 'drug', endpoint: '' })).toThrow();
+    expect(() =>
+      countValuesTool.input.parse({ endpoint: 'drug/event', count: 'receivedate', interval: '' }),
+    ).toThrow();
+    expect(() => searchDrugApprovalsTool.input.parse({ dataset: '' })).toThrow();
+  });
 });

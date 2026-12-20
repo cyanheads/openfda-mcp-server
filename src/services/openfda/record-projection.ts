@@ -63,12 +63,15 @@ export function recordProjection(
  * endpoint: the bulk of a default page where one block or list fills each record
  * (2026-11-22: `patient.drug.openfda` 92% of a drug/event page; `code_info` and
  * `more_code_info` 89% of a device/enforcement page; `code_info` and the three
- * product-code lists 78% of a device/recall page). The drug is already named by
- * `medicinalproduct` and `activesubstance`; device `code_info` is a lot and
- * serial list; the device/recall `openfda` lists cover every registrant and
- * 510(k) of the product code, not the recall, so that block's small scalars stay
- * — `device_class` is the only class a device recall carries. Every other
- * endpoint's default page stays under 85 KB and keeps whole records.
+ * product-code lists 78% of a device/recall page; 2026-12-17:
+ * `openfda.registration_number` and `openfda.fei_number` 95% of a `device/510k`
+ * LLZ page). The drug is already named by `medicinalproduct` and
+ * `activesubstance`; device `code_info` is a lot and serial list; the device
+ * `openfda` registrant lists cover every establishment registered under the
+ * product code, not the record's own applicant or recall, so that block's small
+ * scalars stay (`device_class`, `device_name`, `regulation_number`).
+ * `device/classification` keeps whole records because there the record is the
+ * product code those lists describe.
  */
 const LEFT_OUT_BY_DEFAULT = {
   'drug/event': ['patient.drug.openfda'],
@@ -79,6 +82,8 @@ const LEFT_OUT_BY_DEFAULT = {
     'openfda.fei_number',
     'openfda.registration_number',
   ],
+  'device/510k': ['openfda.registration_number', 'openfda.fei_number'],
+  'device/pma': ['openfda.registration_number', 'openfda.fei_number'],
 } as const satisfies Record<string, readonly string[]>;
 
 /** An endpoint whose records leave paths out by default. */

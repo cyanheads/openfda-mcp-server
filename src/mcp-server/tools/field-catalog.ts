@@ -381,6 +381,25 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
         },
       ],
     },
+    {
+      label: 'Additional dates',
+      fields: [
+        {
+          path: 'receiptdate',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date of most recent report update received by FDA (YYYYMMDD)',
+        },
+        {
+          path: 'transmissiondate',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the report was transmitted (YYYYMMDD)',
+        },
+      ],
+    },
   ],
 
   'drug/label': [
@@ -731,6 +750,32 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
         },
       ],
     },
+    {
+      label: 'Dates',
+      fields: [
+        {
+          path: 'marketing_start_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Start date of product marketing (YYYYMMDD)',
+        },
+        {
+          path: 'marketing_end_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'End date of product marketing, if discontinued (YYYYMMDD)',
+        },
+        {
+          path: 'listing_expiration_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the product listing expires if not renewed (YYYYMMDD)',
+        },
+      ],
+    },
   ],
 
   'drug/drugsfda': [
@@ -803,6 +848,13 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           countable: 'bare',
           sortable: 'bare',
           note: 'Review priority: "STANDARD", "PRIORITY", "UNKNOWN", "N/A", "901 REQUIRED", or "901 ORDER"',
+        },
+        {
+          path: 'submissions.application_docs.date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date of an application document (letter, label, review) attached to a submission (YYYYMMDD)',
         },
       ],
     },
@@ -1719,6 +1771,48 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           note: 'Report source (e.g. "Health Professional", "Consumer", "User facility", "Company representation", "Distributor", "Foreign")',
         },
+        {
+          path: 'report_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the report was submitted (YYYYMMDD)',
+        },
+        {
+          path: 'date_facility_aware',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the user facility became aware of the event (YYYYMMDD)',
+        },
+        {
+          path: 'date_report',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the initial reporter submitted the report (YYYYMMDD)',
+        },
+        {
+          path: 'date_report_to_fda',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the user facility sent the report to FDA (YYYYMMDD)',
+        },
+        {
+          path: 'date_report_to_manufacturer',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the user facility sent the report to the manufacturer (YYYYMMDD)',
+        },
+        {
+          path: 'date_manufacturer_received',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the manufacturer received the report (YYYYMMDD)',
+        },
       ],
     },
     {
@@ -1942,6 +2036,20 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           note: 'CFR regulation number of the product code (e.g. "880.6250")',
         },
+        {
+          path: 'openfda.registration_number',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Registration numbers of every establishment registered under this product code — identical on every 510(k) of the code, not the applicant; a search matches every 510(k) under each product code the establishment holds, not its own submissions. Left out of default inline pages (use include to return)',
+        },
+        {
+          path: 'openfda.fei_number',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'FEI numbers of every establishment registered under this product code — identical on every 510(k) of the code, not the applicant; a search matches every 510(k) under each product code the establishment holds, not its own submissions. Left out of default inline pages (use include to return)',
+        },
       ],
     },
   ],
@@ -2091,6 +2199,20 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'bare',
           note: 'Harmonized device class of the product code: "1", "2", "3", "U" (unclassified), or "f" (HDE; indexed lowercase, so "F" matches nothing)',
         },
+        {
+          path: 'openfda.registration_number',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Registration numbers of every establishment registered under this product code — identical on every PMA of the code, not the applicant; a search matches every PMA under each product code the establishment holds, not its own submissions. Left out of default inline pages (use include to return)',
+        },
+        {
+          path: 'openfda.fei_number',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'FEI numbers of every establishment registered under this product code — identical on every PMA of the code, not the applicant; a search matches every PMA under each product code the establishment holds, not its own submissions. Left out of default inline pages (use include to return)',
+        },
       ],
     },
   ],
@@ -2214,6 +2336,13 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           countable: 'bare',
           sortable: 'bare',
           note: 'Date FDA terminated the recall — stored YYYY-MM-DD; query as YYYYMMDD',
+        },
+        {
+          path: 'event_date_created',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the recall record was created in FDA RES — stored YYYY-MM-DD; query as YYYYMMDD',
         },
       ],
     },
@@ -2585,6 +2714,13 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'none',
           note: 'PMA number, when the listed device was approved via PMA',
         },
+        {
+          path: 'products.created_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the product listing was created — stored YYYY-MM-DD; query as YYYYMMDD',
+        },
       ],
     },
   ],
@@ -2714,6 +2850,39 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           countable: 'bare',
           sortable: 'none',
           note: '"true" if the device is sterile',
+        },
+      ],
+    },
+    {
+      label: 'Dates',
+      fields: [
+        {
+          path: 'publish_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the GUDID record was first published (YYYY-MM-DD; query as YYYYMMDD)',
+        },
+        {
+          path: 'public_version_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date of the current public version of the GUDID record (YYYY-MM-DD; query as YYYYMMDD)',
+        },
+        {
+          path: 'commercial_distribution_end_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date commercial distribution ended, if discontinued (YYYY-MM-DD; query as YYYYMMDD)',
+        },
+        {
+          path: 'identifiers.package_discontinue_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date a package identifier was discontinued (YYYY-MM-DD; query as YYYYMMDD)',
         },
       ],
     },
@@ -2882,6 +3051,13 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'bare',
           note: 'Foreign or domestic report — "Domestic" on every record, so a "Foreign" filter matches nothing',
         },
+        {
+          path: 'onset_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date the adverse event began (YYYYMMDD)',
+        },
       ],
     },
     {
@@ -2954,6 +3130,27 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           countable: 'exact',
           sortable: 'exact',
           note: 'Who administered the drug',
+        },
+        {
+          path: 'drug.first_exposure_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date of first exposure to the drug (YYYYMMDD)',
+        },
+        {
+          path: 'drug.last_exposure_date',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Date of last exposure to the drug (YYYYMMDD)',
+        },
+        {
+          path: 'drug.lot_expiration',
+          type: 'date',
+          countable: 'bare',
+          sortable: 'bare',
+          note: 'Expiration date of the administered drug lot (YYYYMMDD)',
         },
       ],
     },
@@ -3572,6 +3769,14 @@ export function perRecordIdGuidance(
   const scope = options?.search ? ' with the same search' : '';
   const totalLabel = options?.search ? 'the total matching records' : 'the total record count';
   return `${fieldLabel} identifies individual ${key} records rather than returning a match total. To get ${totalLabel}, call ${route.tool} (${args.join(', ')})${scope} and read meta.total.`;
+}
+
+/**
+ * True when `expression` (bare or `.exact`) is listed in the field catalog for
+ * `endpoint`, regardless of its type.
+ */
+export function isCatalogedField(endpoint: string, expression: string): boolean {
+  return findCatalogField(endpoint, expression) !== undefined;
 }
 
 /**

@@ -1185,6 +1185,104 @@ describe('search delimiter precheck (#38)', () => {
     expect(mockQuery).toHaveBeenCalledTimes(2);
   });
 
+  it('folds smart punctuation, echoes folded form, and notices every fold (#147)', async () => {
+    mockQuery.mockResolvedValue({
+      meta: { total: 1, skip: 0, limit: 5, lastUpdated: '2026-12-17' },
+      results: [{ safetyreportid: '1' }],
+    });
+    const curlySearch = `patient.reaction.reactionmeddrapt:${String.fromCodePoint(0x201c)}liver injury${String.fromCodePoint(0x201d)}`;
+    const r1 = await runToolContract(searchAdverseEventsTool, {
+      category: 'drug',
+      search: curlySearch,
+    });
+    expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({
+      search: 'patient.reaction.reactionmeddrapt:"liver injury"',
+    });
+    expect(r1.structuredContent).toMatchObject({
+      effectiveQuery: 'patient.reaction.reactionmeddrapt:"liver injury"',
+      notice: 'Folded smart punctuation to ASCII (U+201C -> ", U+201D -> ").',
+    });
+
+    mockQuery.mockClear();
+    const dashSearch = `recall_number:D${String.fromCodePoint(0x2013)}0140${String.fromCodePoint(0x2013)}2027`;
+    const r2 = await runToolContract(searchRecallsTool, {
+      category: 'drug',
+      search: dashSearch,
+    });
+    expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({
+      search: 'recall_number:"D-0140-2027"',
+    });
+    expect(r2.structuredContent).toMatchObject({
+      effectiveQuery: 'recall_number:"D-0140-2027"',
+      notice: 'Folded smart punctuation to ASCII (U+2013 -> -).',
+    });
+
+    mockQuery.mockClear();
+    const asciiRes = await runToolContract(searchRecallsTool, {
+      category: 'drug',
+      search: 'recall_number:"D-0140-2027"',
+    });
+    expect((asciiRes.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    // Unfolded single quotes & leading dash stay rejected before I/O with contextual advice.
+    mockQuery.mockClear();
+    const singleQuoted = await runToolContract(searchAdverseEventsTool, {
+      category: 'drug',
+      search: `patient.reaction.reactionmeddrapt:${String.fromCodePoint(0x2018)}liver injury${String.fromCodePoint(0x2019)}`,
+    });
+    expect(singleQuoted.isError).toBe(true);
+    expect(textOfResult(singleQuoted)).toContain('"liver injury"');
+
+    const leadingDash = await runToolContract(searchAdverseEventsTool, {
+      category: 'drug',
+      search: `${String.fromCodePoint(0x2013)}serious:1`,
+    });
+    expect(leadingDash.isError).toBe(true);
+    expect(textOfResult(leadingDash)).toContain('NOT serious:1');
+    expect(mockQuery).not.toHaveBeenCalled();
+
+    // Also wired on get-drug-label and count-values.
+    const labelRes = await runToolContract(getDrugLabelTool, {
+      search: `openfda.brand_name:${String.fromCodePoint(0x201c)}Motrin${String.fromCodePoint(0x201d)}`,
+    });
+    expect((labelRes.structuredContent as { notice?: string }).notice).toContain(
+      'Folded smart punctuation to ASCII (U+201C -> ", U+201D -> ").',
+    );
+
+    mockQuery.mockResolvedValueOnce({
+      meta: { total: 0, skip: 0, limit: 100, lastUpdated: '2026-12-17' },
+      results: [{ term: 'X', count: 1 }],
+    });
+    const countRes = await runToolContract(countValuesTool, {
+      endpoint: 'drug/event',
+      count: 'serious',
+      search: `patient.reaction.reactionmeddrapt:${String.fromCodePoint(0x201c)}liver injury${String.fromCodePoint(0x201d)}`,
+    });
+    expect((countRes.structuredContent as { notice?: string }).notice).toContain(
+      'Folded smart punctuation to ASCII (U+201C -> ", U+201D -> ").',
+    );
+  });
+
+  it('adds uncataloged slash-date hint on empty drug/label and count-values results (#145)', async () => {
+    mockQuery.mockResolvedValue({
+      meta: { total: 0, skip: 0, limit: 5, lastUpdated: '2026-12-17' },
+      results: [],
+    });
+    const labelMiss = await runToolContract(getDrugLabelTool, {
+      search: 'custom_date:1/15/2024',
+    });
+    expect((labelMiss.structuredContent as { notice?: string }).notice).toContain('YYYYMMDD');
+    expect((labelMiss.structuredContent as { notice?: string }).notice).toContain('custom_date');
+
+    const countMiss = await runToolContract(countValuesTool, {
+      endpoint: 'drug/event',
+      count: 'serious',
+      search: 'custom_date:1/15/2024',
+    });
+    expect((countMiss.structuredContent as { notice?: string }).notice).toContain('YYYYMMDD');
+    expect((countMiss.structuredContent as { notice?: string }).notice).toContain('custom_date');
+  });
+
   // #103 — through the production argument path, onto both surfaces.
   it('renders a refused character on structuredContent and content[] alike', async () => {
     const result = await runToolContract(lookupNdcTool, { search: 'brand_name:"Tylenol; Extra"' });
@@ -1470,6 +1568,7 @@ describe('record headings and list items stay on one line (#67)', () => {
                 status: 'Ongoing\r\n- x',
                 classification: 'Class II\n- x',
                 recalling_firm: null,
+                product: 'Prod\n# x',
                 date: null,
                 reason: 'r\n# x',
               },
@@ -1483,6 +1582,7 @@ describe('record headings and list items stay on one line (#67)', () => {
       [
         '- NAUSEA - x: 1',
         '- **Recall number:** D-1 # x · **Status:** Ongoing - x · **Classification:** Class II - x · **Recalling firm:** n/a · **Date:** n/a',
+        '  **Product:** Prod # x',
         '  **Reason:** r # x',
       ],
     ],

@@ -1961,24 +1961,24 @@ describe('OpenFdaService', () => {
     /** label, endpoint, sort, status, body, field, diagnosis, recovery hint */
     const REFUSALS: Array<[string, string, string, number, string, string, string, string]> = [
       [
-        'a bare first key openFDA will not sort by (400, cataloged exact)',
+        'an uncataloged bare first key openFDA will not sort by (400)',
         'drug/ndc',
-        'brand_name:asc',
+        'brand_name_base:asc',
         400,
-        NON_ANALYZED_400('brand_name'),
-        'brand_name',
-        'openFDA cannot sort drug/ndc by "brand_name" as written: it sorts by non-analyzed fields only.',
-        'Sort on "brand_name.exact" instead.',
+        NON_ANALYZED_400('brand_name_base'),
+        'brand_name_base',
+        'openFDA cannot sort drug/ndc by "brand_name_base" as written: it sorts by non-analyzed fields only.',
+        `Sort on "brand_name_base.exact" instead; ${BOTH_WAYS}`,
       ],
       [
-        'analyzed text past the first key (5xx illegal_argument_exception, cataloged exact)',
+        'uncataloged analyzed text past the first key (5xx illegal_argument_exception)',
         'drug/enforcement',
-        'report_date:desc, classification:asc',
+        'report_date:desc, code_info:asc',
         500,
-        ANALYZED_500('classification'),
-        'classification',
-        'openFDA cannot sort drug/enforcement by "classification": it is an analyzed text field.',
-        'Sort on "classification.exact" instead.',
+        ANALYZED_500('code_info'),
+        'code_info',
+        'openFDA cannot sort drug/enforcement by "code_info": it is an analyzed text field.',
+        `Sort on "code_info.exact" instead; ${BOTH_WAYS}`,
       ],
       [
         'an uncataloged .exact form the field lacks (5xx query_shard_exception)',
@@ -2041,14 +2041,21 @@ describe('OpenFdaService', () => {
 
     // The sort grammar takes a key with no direction, and openFDA's refusal names it as sent.
     it.each([
-      ['a first key', 'drug/ndc', 'brand_name', 400, NON_ANALYZED_400('brand_name'), 'brand_name'],
+      [
+        'a first key',
+        'drug/ndc',
+        'brand_name_base',
+        400,
+        NON_ANALYZED_400('brand_name_base'),
+        'brand_name_base',
+      ],
       [
         'a later key',
         'drug/enforcement',
-        'report_date:desc,classification',
+        'report_date:desc,code_info',
         500,
-        ANALYZED_500('classification'),
-        'classification',
+        ANALYZED_500('code_info'),
+        'code_info',
       ],
     ])(
       'raises not_sortable naming %s sent with no direction',
@@ -2152,41 +2159,96 @@ describe('OpenFdaService', () => {
       },
     );
 
-    describe('from the field catalog (#117)', () => {
-      it('names the verified .exact form definitively for drug/label openfda.is_original_packager', async () => {
-        mockFetch.mockResolvedValue(
-          mockResponse(400, NON_ANALYZED_400('openfda.is_original_packager')),
+    describe('from the field catalog (#117, #151)', () => {
+      it('auto-rewrites bare-to-exact and exact-to-bare sort keys, preserving direction and multi-key order (#151)', async () => {
+        const okPage = () =>
+          mockResponse(
+            200,
+            JSON.stringify({
+              meta: { last_updated: '2026-12-01', results: { skip: 0, limit: 1, total: 1 } },
+              results: [{ id: '1' }],
+            }),
+          );
+
+        mockFetch.mockResolvedValueOnce(okPage());
+        const exactRes = await service.query(
+          'drug/label',
+          { sort: 'openfda.is_original_packager:asc', limit: 1 },
+          ctx,
         );
-
-        const err = await refusal('drug/label', { sort: 'openfda.is_original_packager:asc' });
-
-        expect(err.data).toEqual({
-          reason: 'not_sortable',
-          endpoint: 'drug/label',
-          field: 'openfda.is_original_packager',
-          recovery: { hint: 'Sort on "openfda.is_original_packager.exact" instead.' },
+        expect(new URL(mockFetch.mock.calls[0]![0] as string).searchParams.get('sort')).toBe(
+          'openfda.is_original_packager.exact:asc',
+        );
+        expect(exactRes.rewrittenSort).toEqual({
+          from: 'openfda.is_original_packager:asc',
+          rewrittenKeys: ['openfda.is_original_packager.exact'],
+          to: 'openfda.is_original_packager.exact:asc',
         });
-        expect(err.message).toBe(
-          'openFDA cannot sort drug/label by "openfda.is_original_packager" as written: it sorts by non-analyzed fields only. Sort on "openfda.is_original_packager.exact" instead.',
+
+        mockFetch.mockResolvedValueOnce(okPage());
+        const bareRes = await service.query(
+          'drug/event',
+          { sort: 'receivedate.exact:desc', limit: 1 },
+          ctx,
         );
-        expect(err.message).not.toContain(BOTH_WAYS);
+        expect(new URL(mockFetch.mock.calls[1]![0] as string).searchParams.get('sort')).toBe(
+          'receivedate:desc',
+        );
+        expect(bareRes.rewrittenSort).toEqual({
+          from: 'receivedate.exact:desc',
+          rewrittenKeys: ['receivedate'],
+          to: 'receivedate:desc',
+        });
+
+        mockFetch.mockResolvedValueOnce(okPage());
+        const multiRes = await service.query(
+          'drug/enforcement',
+          { sort: 'report_date:desc,classification:asc,status:desc', limit: 1 },
+          ctx,
+        );
+        expect(new URL(mockFetch.mock.calls[2]![0] as string).searchParams.get('sort')).toBe(
+          'report_date:desc,classification.exact:asc,status.exact:desc',
+        );
+        expect(multiRes.rewrittenSort).toEqual({
+          from: 'report_date:desc,classification:asc,status:desc',
+          rewrittenKeys: ['classification.exact', 'status.exact'],
+          to: 'report_date:desc,classification.exact:asc,status.exact:desc',
+        });
+
+        // Already-valid sort passes through untouched with no rewrittenSort.
+        mockFetch.mockResolvedValueOnce(okPage());
+        const validRes = await service.query(
+          'drug/enforcement',
+          { sort: 'report_date:desc,classification.exact:asc', limit: 1 },
+          ctx,
+        );
+        expect(validRes.rewrittenSort).toBeUndefined();
       });
 
-      it('names the verified bare form definitively when .exact is sent on a bare-sortable field', async () => {
-        mockFetch.mockResolvedValue(
-          mockResponse(500, NO_MAPPING_500('receivedate.exact', 'drugevent')),
+      it('uses the openfda_describe_fields fallback (never flipping back) when a substituted sort key fails upstream (#151)', async () => {
+        mockFetch.mockResolvedValueOnce(
+          mockResponse(500, NO_MAPPING_500('openfda.is_original_packager.exact', 'druglabel')),
         );
+        const exactFailed = await refusal('drug/label', {
+          sort: 'openfda.is_original_packager:asc',
+        });
+        expect(exactFailed.data).toMatchObject({
+          reason: 'not_sortable',
+          endpoint: 'drug/label',
+          field: 'openfda.is_original_packager.exact',
+        });
+        expect(exactFailed.message).toContain('openfda_describe_fields for drug/label');
+        expect(exactFailed.message).not.toContain('Sort on "openfda.is_original_packager" instead');
 
-        const err = await refusal('drug/event', { sort: 'receivedate.exact:desc' });
-
-        expect(err.data).toEqual({
+        mockFetch.mockResolvedValueOnce(mockResponse(400, NON_ANALYZED_400('receivedate')));
+        const bareFailed = await refusal('drug/event', { sort: 'receivedate.exact:desc' });
+        expect(bareFailed.data).toMatchObject({
           reason: 'not_sortable',
           endpoint: 'drug/event',
-          field: 'receivedate.exact',
-          recovery: { hint: 'Sort on "receivedate" instead.' },
+          field: 'receivedate',
         });
-        expect(err.message).toContain('Sort on "receivedate" instead.');
-        expect(err.message).not.toContain(BOTH_WAYS);
+        expect(bareFailed.message).toContain('openfda_describe_fields for drug/event');
+        expect(bareFailed.message).not.toContain('Sort on "receivedate.exact" instead');
       });
 
       it.each([
@@ -2398,62 +2460,74 @@ describe('OpenFdaService', () => {
       expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
-    it('names the recorded .exact form for a bare analyzed field', async () => {
-      mockFetch.mockResolvedValue(mockResponse(500, AGGREGATION_500));
+    it('auto-rewrites cataloged wrong-form count expressions before sending upstream (#151)', async () => {
+      const okCount = () =>
+        mockResponse(
+          200,
+          JSON.stringify({
+            meta: { last_updated: '2026-12-01' },
+            results: [{ term: 'Class I', count: 42 }],
+          }),
+        );
 
-      const err = await failure('drug/enforcement', 'classification');
-
-      expect(err.data).toMatchObject({ reason: 'not_aggregatable', count: 'classification' });
-      expect(err.message).toContain('Count "classification.exact" instead');
-      expect(err.message).not.toMatch(/if that reports nothing to count/i);
-      expect(err.message).not.toMatch(/fielddata/i);
-      const hint = (err.data as { recovery?: { hint?: string } }).recovery?.hint ?? '';
-      expect(hint).toContain('classification.exact');
-    });
-
-    it('names the recorded bare form for .exact on a keyword field', async () => {
-      mockFetch.mockResolvedValue(mockResponse(404, NOTHING_TO_COUNT_404));
-
-      const err = await failure('drug/ndc', 'product_ndc.exact');
-
-      expect(err.data).toMatchObject({ reason: 'not_aggregatable', count: 'product_ndc.exact' });
-      expect(err.message).toContain('Count "product_ndc" instead');
-      expect(err.message).not.toMatch(/if the bare field fails too/i);
-      expect(err.message).not.toContain('meta.total');
-    });
-
-    it('attaches search-tool meta.total guidance on wrong-form 500 for safetyreportid (#119)', async () => {
-      mockFetch.mockResolvedValue(mockResponse(500, AGGREGATION_500));
-
-      const scoped = await failure(
-        'drug/event',
-        'safetyreportid',
-        'patient.drug.medicinalproduct:"sumatriptan"',
+      mockFetch.mockResolvedValueOnce(okCount());
+      const bareToExact = await service.query(
+        'drug/enforcement',
+        { count: 'classification', limit: 3 },
+        ctx,
       );
-      expect(scoped.data).toMatchObject({ reason: 'not_aggregatable', count: 'safetyreportid' });
-      expect(scoped.message).toContain('Count "safetyreportid.exact" instead.');
-      expect(scoped.message).toContain('openfda_search_adverse_events');
-      expect(scoped.message).toContain('with the same search');
-      expect(scoped.message).toContain('meta.total');
-      const scopedHint = (scoped.data as { recovery?: { hint?: string } }).recovery?.hint ?? '';
-      expect(scopedHint).toContain('Count "safetyreportid.exact" instead.');
-      expect(scopedHint).toContain('openfda_search_adverse_events');
-      expect(scopedHint).toContain('meta.total');
+      expect(new URL(mockFetch.mock.calls[0]![0] as string).searchParams.get('count')).toBe(
+        'classification.exact',
+      );
+      expect(bareToExact.rewrittenCount).toEqual({
+        from: 'classification',
+        to: 'classification.exact',
+      });
 
-      const unscoped = await failure('drug/event', 'safetyreportid');
-      expect(unscoped.message).toContain('openfda_search_adverse_events');
-      expect(unscoped.message).not.toContain('with the same search');
+      mockFetch.mockResolvedValueOnce(okCount());
+      const exactToBare = await service.query(
+        'drug/ndc',
+        { count: 'product_ndc.exact', limit: 3 },
+        ctx,
+      );
+      expect(new URL(mockFetch.mock.calls[1]![0] as string).searchParams.get('count')).toBe(
+        'product_ndc',
+      );
+      expect(exactToBare.rewrittenCount).toEqual({
+        from: 'product_ndc.exact',
+        to: 'product_ndc',
+      });
+
+      // Already-valid and `both` forms pass through unchanged without rewrittenCount.
+      mockFetch.mockResolvedValueOnce(okCount());
+      const valid = await service.query(
+        'drug/enforcement',
+        { count: 'classification.exact', limit: 3 },
+        ctx,
+      );
+      expect(valid.rewrittenCount).toBeUndefined();
     });
 
-    it('omits _exists_ on scoped wrong-form error for search-required drug/label set_id (#119)', async () => {
-      mockFetch.mockResolvedValue(mockResponse(404, NOTHING_TO_COUNT_404));
+    it('falls back to openfda_describe_fields (never flipping back) when a substituted count fails upstream (#151)', async () => {
+      mockFetch.mockResolvedValueOnce(mockResponse(500, AGGREGATION_500));
+      const exactFailed = await failure('drug/enforcement', 'classification');
+      expect(exactFailed.data).toMatchObject({
+        reason: 'not_aggregatable',
+        count: 'classification.exact',
+      });
+      expect(exactFailed.message).toContain('openfda_describe_fields for drug/enforcement');
+      expect(exactFailed.message).not.toContain('Count "classification" instead');
+      expect(exactFailed.message).not.toContain('.exact.exact');
 
-      const err = await failure('drug/label', 'set_id.exact', 'openfda.brand_name:"advil"');
-
-      expect(err.message).toContain('openfda_get_drug_label');
-      expect(err.message).toContain('with the same search');
-      expect(err.message).toContain('meta.total');
-      expect(err.message).not.toContain('_exists_');
+      mockFetch.mockResolvedValueOnce(mockResponse(404, NOTHING_TO_COUNT_404));
+      const bareFailed = await failure('drug/ndc', 'product_ndc.exact');
+      expect(bareFailed.data).toMatchObject({
+        reason: 'not_aggregatable',
+        count: 'product_ndc',
+      });
+      expect(bareFailed.message).toContain('openfda_describe_fields for drug/ndc');
+      expect(bareFailed.message).not.toContain('Retry with the bare field');
+      expect(bareFailed.message).not.toContain('product_ndc.exact');
     });
 
     // The catalog records `classification.exact` as countable, so a 5xx on it means
@@ -2619,19 +2693,20 @@ describe('OpenFdaService', () => {
       expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
-    it('raises not_aggregatable naming the recorded form for the other suffix', async () => {
+    it('returns an empty tally with rewrittenCount when a rewritten expression hits a scoped 404 (#151)', async () => {
       mockFetch.mockResolvedValue(mockResponse(404, NO_MATCHES_404));
 
-      const err = (await service
-        .query(
-          'drug/ndc',
-          { count: 'product_ndc.exact', search: 'brand_name:"zzznotadrugzzz"', limit: 3 },
-          ctx,
-        )
-        .catch((e: unknown) => e)) as McpError;
+      const result = await service.query(
+        'drug/ndc',
+        { count: 'product_ndc.exact', search: 'brand_name:"zzznotadrugzzz"', limit: 3 },
+        ctx,
+      );
 
-      expect(err.data).toMatchObject({ reason: 'not_aggregatable', count: 'product_ndc.exact' });
-      expect(err.message).toContain('Count "product_ndc" instead');
+      expect(new URL(mockFetch.mock.calls[0]![0] as string).searchParams.get('count')).toBe(
+        'product_ndc',
+      );
+      expect(result.results).toEqual([]);
+      expect(result.rewrittenCount).toEqual({ from: 'product_ndc.exact', to: 'product_ndc' });
     });
 
     it('keeps the empty tally for a recorded countable expression', async () => {
@@ -2645,81 +2720,54 @@ describe('OpenFdaService', () => {
 
       expect(result.results).toEqual([]);
       expect(result.meta.nothingToCount).toBeUndefined();
+      expect(result.rewrittenCount).toBeUndefined();
     });
 
-    // #119 — wrong-form 404 on a primary per-record identifier attaches the
-    // search-tool meta.total guidance (with _exists_:<field> when search is omitted
-    // on a search-required tool, and no search-tool pointer on count-only endpoints).
-    it('attaches per-record ID guidance on wrong-form 404s for primary identifiers (#119)', async () => {
-      mockFetch.mockResolvedValue(mockResponse(404, NO_MATCHES_404));
+    // #151 — primary record identifiers given in the wrong form are rewritten to
+    // their countable form instead of failing; on a scoped 404 they return an
+    // empty tally, and on an unscoped "Nothing to count" (stale catalog) they
+    // fall back to openfda_describe_fields without flipping back.
+    it('rewrites wrong-form primary record identifiers on scoped 404s and unscoped fallbacks (#151)', async () => {
+      mockFetch.mockResolvedValueOnce(mockResponse(404, NO_MATCHES_404));
+      const scoped = await service.query(
+        'drug/event',
+        { count: 'safetyreportid', search: 'patient.drug.medicinalproduct:"zzz"', limit: 3 },
+        ctx,
+      );
+      expect(new URL(mockFetch.mock.calls[0]![0] as string).searchParams.get('count')).toBe(
+        'safetyreportid.exact',
+      );
+      expect(scoped.results).toEqual([]);
+      expect(scoped.rewrittenCount).toEqual({
+        from: 'safetyreportid',
+        to: 'safetyreportid.exact',
+      });
 
-      const err = (await service
-        .query(
-          'drug/event',
-          { count: 'safetyreportid', search: 'patient.drug.medicinalproduct:"zzz"', limit: 3 },
-          ctx,
-        )
-        .catch((e: unknown) => e)) as McpError;
-
-      expect(err.data).toMatchObject({ reason: 'not_aggregatable', count: 'safetyreportid' });
-      expect(err.message).toContain('Count "safetyreportid.exact" instead.');
-      expect(err.message).toContain('openfda_search_adverse_events');
-      expect(err.message).toContain('category: "drug"');
-      expect(err.message).toContain('meta.total');
-      const hint = (err.data as { recovery?: { hint?: string } }).recovery?.hint ?? '';
-      expect(hint).toContain('safetyreportid.exact');
-      expect(hint).toContain('openfda_search_adverse_events');
-      expect(hint).toContain('meta.total');
-    });
-
-    it('suggests _exists_:<field> when search is omitted on search-required endpoints (#119)', async () => {
-      mockFetch.mockResolvedValue(
+      mockFetch.mockResolvedValueOnce(
         mockResponse(
           404,
           JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Nothing to count' } }),
         ),
       );
-
-      const labelErr = (await service
+      const staleLabel = (await service
         .query('drug/label', { count: 'set_id.exact', limit: 3 }, ctx)
         .catch((e: unknown) => e)) as McpError;
+      expect(staleLabel.data).toMatchObject({ reason: 'not_aggregatable', count: 'set_id' });
+      expect(staleLabel.message).toContain('openfda_describe_fields for drug/label');
+      expect(staleLabel.message).not.toContain('set_id.exact');
 
-      expect(labelErr.data).toMatchObject({ reason: 'not_aggregatable', count: 'set_id.exact' });
-      expect(labelErr.message).toContain('openfda_get_drug_label');
-      expect(labelErr.message).toContain('_exists_:set_id');
-      expect(labelErr.message).toContain('meta.total');
-      const labelHint = (labelErr.data as { recovery?: { hint?: string } }).recovery?.hint ?? '';
-      expect(labelHint).toContain('openfda_get_drug_label');
-      expect(labelHint).toContain('_exists_:set_id');
-
-      const nsdeErr = (await service
-        .query('other/nsde', { count: 'package_ndc11.exact', limit: 3 }, ctx)
-        .catch((e: unknown) => e)) as McpError;
-
-      expect(nsdeErr.message).toContain('openfda_lookup_ndc');
-      expect(nsdeErr.message).toContain('dataset: "nsde"');
-      expect(nsdeErr.message).toContain('_exists_:package_ndc11');
-    });
-
-    it('omits any search-tool pointer for count-only other/substance unii (#119)', async () => {
-      mockFetch.mockResolvedValue(
+      mockFetch.mockResolvedValueOnce(
         mockResponse(
           404,
           JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Nothing to count' } }),
         ),
       );
-
-      const err = (await service
+      const staleSubstance = (await service
         .query('other/substance', { count: 'unii.exact', limit: 3 }, ctx)
         .catch((e: unknown) => e)) as McpError;
-
-      expect(err.data).toMatchObject({ reason: 'not_aggregatable', count: 'unii.exact' });
-      expect(err.message).toContain('Count "unii" instead.');
-      expect(err.message).toMatch(/identifies individual other\/substance records/i);
-      expect(err.message).not.toMatch(/openfda_(search|get|lookup)/);
-      const hint = (err.data as { recovery?: { hint?: string } }).recovery?.hint ?? '';
-      expect(hint).toMatch(/identifies individual other\/substance records/i);
-      expect(hint).not.toMatch(/openfda_(search|get|lookup)/);
+      expect(staleSubstance.data).toMatchObject({ reason: 'not_aggregatable', count: 'unii' });
+      expect(staleSubstance.message).toContain('openfda_describe_fields for other/substance');
+      expect(staleSubstance.message).not.toContain('unii.exact');
     });
   });
 

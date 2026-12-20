@@ -15,12 +15,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, type RetryOptions, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
-import {
-  type CountVerdict,
-  countVerdict,
-  perRecordIdGuidance,
-  sortVerdict,
-} from '@/mcp-server/tools/field-catalog.js';
+import { type CountVerdict, countVerdict, sortVerdict } from '@/mcp-server/tools/field-catalog.js';
 import { OPENFDA_MAX_SKIP } from '@/mcp-server/tools/schema-utils.js';
 import { decodeEntities } from './html-entities.js';
 import { getMirror, planMirrorLookup, runMirrorLookup } from './mirror/index.js';
@@ -367,6 +362,88 @@ function namesNextRel(params: string): boolean {
   });
 }
 
+/** Tracks which query forms were auto-substituted from the field catalog for a call. */
+interface SubstitutedForms {
+  count?: boolean;
+  sortKeys?: ReadonlySet<string>;
+}
+
+/**
+ * Rewrite cataloged `wrong_form` `count` and `sort` expressions to their
+ * verified bare or `.exact` form before sending any request, preserving sort
+ * key order and `:asc`/`:desc` directions. Uncataloged, `both`, already-valid,
+ * and `none` expressions pass through untouched.
+ */
+function rewriteQueryForms(
+  endpoint: string,
+  params: OpenFdaQueryParams,
+): {
+  params: OpenFdaQueryParams;
+  rewrittenCount?: { from: string; to: string } | undefined;
+  rewrittenSort?: { from: string; rewrittenKeys: readonly string[]; to: string } | undefined;
+  substituted: SubstitutedForms;
+} {
+  let nextCount = params.count;
+  let rewrittenCount: { from: string; to: string } | undefined;
+  let substitutedCount = false;
+
+  if (params.count) {
+    const verdict = countVerdict(endpoint, params.count);
+    if (verdict.kind === 'wrong_form') {
+      nextCount = verdict.use;
+      rewrittenCount = { from: params.count, to: verdict.use };
+      substitutedCount = true;
+    }
+  }
+
+  let nextSort = params.sort;
+  let rewrittenSort: { from: string; rewrittenKeys: readonly string[]; to: string } | undefined;
+  let substitutedSortKeys: Set<string> | undefined;
+
+  if (params.sort) {
+    const segments = params.sort.split(',');
+    let changed = false;
+    const keys = new Set<string>();
+    const rewrittenSegments = segments.map((segment) => {
+      const trimmed = segment.trim();
+      const colon = trimmed.indexOf(':');
+      const field = colon === -1 ? trimmed : trimmed.slice(0, colon);
+      const direction = colon === -1 ? '' : trimmed.slice(colon);
+      const verdict = sortVerdict(endpoint, field);
+      if (verdict.kind === 'wrong_form') {
+        changed = true;
+        keys.add(verdict.use);
+        return `${verdict.use}${direction}`;
+      }
+      return trimmed;
+    });
+    if (changed) {
+      nextSort = rewrittenSegments.join(',');
+      rewrittenSort = { from: params.sort, to: nextSort, rewrittenKeys: [...keys] };
+      substitutedSortKeys = keys;
+    }
+  }
+
+  const effectiveParams =
+    rewrittenCount || rewrittenSort
+      ? {
+          ...params,
+          ...(rewrittenCount ? { count: nextCount } : {}),
+          ...(rewrittenSort ? { sort: nextSort } : {}),
+        }
+      : params;
+
+  return {
+    params: effectiveParams,
+    rewrittenCount,
+    rewrittenSort,
+    substituted: {
+      ...(substitutedCount ? { count: true } : {}),
+      ...(substitutedSortKeys ? { sortKeys: substitutedSortKeys } : {}),
+    },
+  };
+}
+
 /**
  * The slice of {@link ServerConfig} the client reads. Mirror settings are
  * optional so a caller that only wants the live client — the default posture —
@@ -403,8 +480,29 @@ export class OpenFdaService {
     options?: OpenFdaQueryOptions,
   ): Promise<OpenFdaResponse<T>> {
     const deadlineAtMs = options?.deadlineAtMs ?? Date.now() + OPENFDA_CALL_DEADLINE_MS;
-    const mirrored = await this.queryMirror<T>(endpoint, params, ctx);
-    return mirrored ?? (await this.queryLive<T>(endpoint, params, ctx, deadlineAtMs));
+    const {
+      params: effectiveParams,
+      rewrittenCount,
+      rewrittenSort,
+      substituted,
+    } = rewriteQueryForms(endpoint, params);
+    const mirrored = await this.queryMirror<T>(endpoint, effectiveParams, ctx);
+    const response =
+      mirrored ??
+      (await this.queryLive<T>(
+        endpoint,
+        effectiveParams,
+        ctx,
+        deadlineAtMs,
+        undefined,
+        substituted,
+      ));
+    if (!rewrittenCount && !rewrittenSort) return response;
+    return {
+      ...response,
+      ...(rewrittenCount ? { rewrittenCount } : {}),
+      ...(rewrittenSort ? { rewrittenSort } : {}),
+    };
   }
 
   /**
@@ -488,6 +586,7 @@ export class OpenFdaService {
     ctx: Context,
     deadlineAtMs: number,
     retry?: Pick<RetryOptions, 'maxRetries'>,
+    substituted?: SubstitutedForms,
   ): Promise<OpenFdaResponse<T>> {
     // A cancelled caller keeps its cancellation; the request path below reports it.
     if (!ctx.signal?.aborted && Date.now() >= deadlineAtMs) {
@@ -522,7 +621,14 @@ export class OpenFdaService {
           );
           text = await response.text();
         } catch (error) {
-          return await this.classifyError<T>(error, endpoint, params, ctx, deadlineAtMs);
+          return await this.classifyError<T>(
+            error,
+            endpoint,
+            params,
+            ctx,
+            deadlineAtMs,
+            substituted,
+          );
         }
         const envelope = parseEnvelope(text, endpoint);
         // Read with the body it came with, so a retried attempt keeps only its own link.
@@ -629,6 +735,7 @@ export class OpenFdaService {
     params: OpenFdaQueryParams,
     ctx: Context,
     deadlineAtMs: number,
+    substituted?: SubstitutedForms,
   ): Promise<OpenFdaResponse<T>> {
     if (!(error instanceof McpError)) throw error;
 
@@ -646,11 +753,17 @@ export class OpenFdaService {
     if (status === 404) {
       if (params.count) {
         // openFDA answers a search that matched nothing before it reads the count
-        // expression, so an expression the catalog records as failing can reach
-        // either 404 — and it fails as written whatever the search matches.
+        // expression, so an expression the catalog records as failing (`none`) can
+        // reach either 404 — and it fails as written whatever the search matches.
+        // (`wrong_form` is rewritten by `rewriteQueryForms` before sending.)
         const verdict = countVerdict(endpoint, params.count);
-        if (verdict.kind === 'none' || verdict.kind === 'wrong_form') {
-          throw this.notAggregatableError(endpoint, params.count, 'not_countable', params.search);
+        if (verdict.kind === 'none') {
+          throw this.notAggregatableError(
+            endpoint,
+            params.count,
+            'not_countable',
+            substituted?.count,
+          );
         }
         // Only a count query can produce this marker; keyed on `params.count` so
         // the error can always name the expression it is telling the caller to fix.
@@ -662,6 +775,7 @@ export class OpenFdaService {
             verdict,
             ctx,
             deadlineAtMs,
+            substituted?.count,
           );
         }
       } else if (params.searchAfter || (params.skip ?? 0) > 0) {
@@ -707,7 +821,14 @@ export class OpenFdaService {
         });
       }
       const refused = refusedSortKey(params.sort, OPENFDA_SORT_NON_ANALYZED.exec(message));
-      if (refused) throw this.sortRefusalError(endpoint, refused, 'non_analyzed');
+      if (refused) {
+        throw this.sortRefusalError(
+          endpoint,
+          refused,
+          'non_analyzed',
+          substituted?.sortKeys?.has(refused),
+        );
+      }
       throw validationError(
         `openFDA query error: ${message}. Check field names and query syntax — use AND/OR for boolean operators, quotes for exact match.`,
         { reason: 'query_error', endpoint },
@@ -719,16 +840,35 @@ export class OpenFdaService {
       // can name the expression it is correcting; checked before the generic
       // marker set, which also matches this exception.
       if (params.count && OPENFDA_NOT_AGGREGATABLE_5XX.test(body)) {
-        throw this.notAggregatableError(endpoint, params.count, 'analyzed_text', params.search);
+        throw this.notAggregatableError(
+          endpoint,
+          params.count,
+          'analyzed_text',
+          substituted?.count,
+        );
       }
       // A sort key openFDA refused, ahead of the generic marker set, which matches
       // both exceptions too. Read off the raw capture rather than the parsed
       // message: an over-budget body is kept as head and tail around an elision,
       // and the field sits in the tail.
       const unmapped = refusedSortKey(params.sort, OPENFDA_SORT_NO_MAPPING.exec(body));
-      if (unmapped) throw this.sortRefusalError(endpoint, unmapped, 'no_mapping');
+      if (unmapped) {
+        throw this.sortRefusalError(
+          endpoint,
+          unmapped,
+          'no_mapping',
+          substituted?.sortKeys?.has(unmapped),
+        );
+      }
       const analyzed = refusedSortKey(params.sort, OPENFDA_FIELDDATA_FIELD.exec(body));
-      if (analyzed) throw this.sortRefusalError(endpoint, analyzed, 'analyzed_text');
+      if (analyzed) {
+        throw this.sortRefusalError(
+          endpoint,
+          analyzed,
+          'analyzed_text',
+          substituted?.sortKeys?.has(analyzed),
+        );
+      }
       // openFDA reports deterministic, user-fixable query failures (malformed
       // syntax, aggregation on a non-keyword field) as HTTP 5xx. Reclassify those
       // as non-retryable query errors; genuine outages stay retryable.
@@ -799,11 +939,14 @@ export class OpenFdaService {
     endpoint: string,
     params: OpenFdaQueryParams,
     count: string,
-    verdict: Extract<CountVerdict, { kind: 'countable' | 'uncataloged' }>,
+    verdict: Exclude<CountVerdict, { kind: 'none' }>,
     ctx: Context,
     deadlineAtMs: number,
+    substituted?: boolean,
   ): Promise<OpenFdaResponse<T>> {
-    if (!params.search) throw this.notAggregatableError(endpoint, count);
+    if (!params.search) {
+      throw this.notAggregatableError(endpoint, count, 'not_countable', substituted);
+    }
     if (verdict.kind === 'uncataloged') {
       await this.queryLive(endpoint, { count, limit: 1 }, ctx, deadlineAtMs, SIDE_REQUEST_RETRY);
     }
@@ -855,14 +998,13 @@ export class OpenFdaService {
    * Build the `not_aggregatable` error for a count expression openFDA will not
    * aggregate, always naming the expression and the correction that applies.
    *
-   * A field in the catalog carries its verified count form, so the correction is
-   * definitive: the recorded expression when the caller used the other form, or
-   * a statement that the field has no countable form, listing the endpoint's
-   * countable expressions. Neither suggests a form the catalog records as failing.
-   *
-   * An expression outside the catalog — or a recorded form that itself failed,
-   * meaning openFDA remapped the index — gets the hedged correction, whose
-   * direction `cause` selects:
+   * Cataloged `wrong_form` counts are rewritten before the request is sent
+   * (`rewriteQueryForms`). A field recorded as `none` gets a definitive
+   * statement that it has no countable form, listing the endpoint's countable
+   * expressions. An expression outside the catalog — or a cataloged/substituted
+   * form that failed upstream after an index remap — gets the hedged
+   * correction, whose direction `cause` selects (never flipping a substituted
+   * form back to the caller's original form):
    *
    * - `not_countable` (a `Nothing to count` 404) — the dominant case is `.exact`
    *   on a field openFDA already indexes as keyword-only, so **drop** the suffix.
@@ -880,31 +1022,11 @@ export class OpenFdaService {
     endpoint: string,
     expression: string,
     cause: 'not_countable' | 'analyzed_text' = 'not_countable',
-    search?: string,
+    substituted?: boolean,
   ): McpError {
     const hasExact = expression.endsWith('.exact');
     const verdict = countVerdict(endpoint, expression);
     const data = { reason: 'not_aggregatable', endpoint, count: expression };
-
-    if (verdict.kind === 'wrong_form') {
-      const diagnosis = hasExact
-        ? '.exact is unsupported on a field openFDA indexes as a keyword'
-        : 'it is an analyzed text field';
-      const idGuidance = verdict.uniquePerRecord
-        ? perRecordIdGuidance(endpoint, expression, { search })
-        : undefined;
-      const hint = `Count "${verdict.use}" instead.${idGuidance ? ` ${idGuidance}` : ''}`;
-      const baseField = hasExact ? expression.slice(0, -'.exact'.length) : expression;
-      const existsLiteral = `_exists_:${baseField}`;
-      const options = idGuidance?.includes(existsLiteral)
-        ? { literals: [existsLiteral] }
-        : undefined;
-      return validationError(
-        `openFDA cannot aggregate "${expression}" on ${endpoint}: ${diagnosis}. ${hint}`,
-        { ...data, recovery: { hint } },
-        options,
-      );
-    }
 
     if (verdict.kind === 'none') {
       const field = hasExact ? expression.slice(0, -'.exact'.length) : expression;
@@ -926,15 +1048,17 @@ export class OpenFdaService {
       cause === 'analyzed_text'
         ? {
             diagnosis: 'it is an analyzed text field',
-            correction: hasExact
-              ? describeFields
-              : `Retry with "${expression}.exact" to tally whole values; if that reports nothing to count, the field has no keyword subfield — call openfda_describe_fields for ${endpoint} to pick one that does.`,
+            correction:
+              substituted || hasExact
+                ? describeFields
+                : `Retry with "${expression}.exact" to tally whole values; if that reports nothing to count, the field has no keyword subfield — call openfda_describe_fields for ${endpoint} to pick one that does.`,
           }
         : {
             diagnosis: 'the field is not countable as written',
-            correction: hasExact
-              ? `Retry with the bare field "${expression.slice(0, -'.exact'.length)}" — .exact is unsupported on a field openFDA indexes as a keyword. If the bare field fails too, the field is analyzed text with no keyword subfield; call openfda_describe_fields for ${endpoint} to pick a countable one.`
-              : describeFields,
+            correction:
+              !substituted && hasExact
+                ? `Retry with the bare field "${expression.slice(0, -'.exact'.length)}" — .exact is unsupported on a field openFDA indexes as a keyword. If the bare field fails too, the field is analyzed text with no keyword subfield; call openfda_describe_fields for ${endpoint} to pick a countable one.`
+                : describeFields,
           };
     return validationError(
       `openFDA cannot aggregate "${expression}" on ${endpoint}: ${diagnosis}. ${correction}`,
@@ -947,14 +1071,20 @@ export class OpenFdaService {
    * key, the endpoint, and the correction. The correction closes the message and
    * is the recovery hint, so the wire states it once.
    *
-   * Consults {@link sortVerdict} first so a cataloged field gives a definitive
-   * answer: `wrong_form` names the verified form without hedging, and `none`
-   * states neither form sorts while listing sortable alternatives on the
-   * endpoint. Uncataloged keys — or a recorded-sortable form that failed
-   * upstream after an index remap — keep the hedged fallback without emitting
-   * `.exact.exact`. Non-retryable: the same key fails identically every time.
+   * Cataloged `wrong_form` keys are rewritten before the request is sent
+   * (`rewriteQueryForms`). Consults {@link sortVerdict} first so a field
+   * recorded as `none` states neither form sorts while listing sortable
+   * alternatives on the endpoint. Uncataloged keys — or a cataloged/substituted
+   * form that failed upstream after an index remap — keep the hedged fallback
+   * without emitting `.exact.exact` or flipping back to the caller's original
+   * form. Non-retryable: the same key fails identically every time.
    */
-  private sortRefusalError(endpoint: string, field: string, refusal: SortRefusal): McpError {
+  private sortRefusalError(
+    endpoint: string,
+    field: string,
+    refusal: SortRefusal,
+    substituted?: boolean,
+  ): McpError {
     const diagnosis = (
       {
         non_analyzed: `cannot sort ${endpoint} by "${field}" as written: it sorts by non-analyzed fields only`,
@@ -965,14 +1095,6 @@ export class OpenFdaService {
     const hasExact = field.endsWith('.exact');
     const verdict = sortVerdict(endpoint, field);
     const data = { reason: 'not_sortable', endpoint, field };
-
-    if (verdict.kind === 'wrong_form') {
-      const hint = `Sort on "${verdict.use}" instead.`;
-      return validationError(`openFDA ${diagnosis}. ${hint}`, {
-        ...data,
-        recovery: { hint },
-      });
-    }
 
     if (verdict.kind === 'none') {
       const baseField = hasExact ? field.slice(0, -'.exact'.length) : field;
@@ -991,7 +1113,9 @@ export class OpenFdaService {
 
     const describeFields = `Sort on another field; openfda_describe_fields for ${endpoint} lists each field's sortAs expression.`;
     const correction =
-      (refusal === 'no_mapping' && !hasExact) || (refusal === 'analyzed_text' && hasExact)
+      substituted ||
+      (refusal === 'no_mapping' && !hasExact) ||
+      (refusal === 'analyzed_text' && hasExact)
         ? describeFields
         : `Sort on "${hasExact ? field.slice(0, -'.exact'.length) : `${field}.exact`}" instead; a field that fails both ways cannot be sorted, so sort on another field.`;
     return validationError(`openFDA ${diagnosis}. ${correction}`, {

@@ -22,6 +22,7 @@
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema, type ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { blankAsUnset } from '@/mcp-server/tools/schema-utils.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 import {
@@ -105,7 +106,9 @@ export const stageInput = z
  * would. A malformed id fails `CanvasIdSchema` at argument validation; an
  * unknown one answers {@link canvasNotFoundError}.
  */
-export const canvasIdInput = CanvasIdSchema.optional().describe(
+export const canvasIdInput = blankAsUnset(CanvasIdSchema.optional(), {
+  field: 'canvas_id',
+}).describe(
   'canvas_id from an earlier staged call to openfda_search_* or openfda_lookup_ndc: stages this call onto that canvas too (as stage=true does), so its tables can be joined.',
 );
 
@@ -237,6 +240,8 @@ export interface OpenFdaSpillResult {
    * or absent when the call cut nothing.
    */
   previewProjection?: (OmissionFields & ProjectionFields) | undefined;
+  /** Set when one or more `wrong_form` keys in `sort` were rewritten to their cataloged forms. */
+  rewrittenSort?: OpenFdaResponse['rewrittenSort'];
   /** Pagination offset applied to the inline page. */
   skip: number;
   /** True when rows were registered on the canvas. */
@@ -343,6 +348,7 @@ export async function spillSearch(opts: {
       preview,
       previewOversized,
       previewProjection,
+      rewrittenSort: probe.rewrittenSort,
       skip,
       spilled: false,
       stagedRows: 0,
@@ -449,6 +455,7 @@ export async function spillSearch(opts: {
     preview,
     previewOversized,
     previewProjection,
+    rewrittenSort: probe.rewrittenSort,
     skip,
     spilled: true,
     stagedRows: handle.rowCount,

@@ -559,13 +559,18 @@ describe.each(CURSOR_TOOLS.map((row) => [row.tool.name, row] as const))(
       },
     );
 
-    it('refuses an empty cursor at argument validation', async () => {
-      const result = await runToolContract(tool, { ...input, cursor: '' });
+    it('refuses a whitespace-only cursor at argument validation and treats empty cursor "" as omitted (#148)', async () => {
+      const wsResult = await runToolContract(tool, { ...input, cursor: '   ' });
 
-      expect(result.isError).toBe(true);
-      const { error } = result.structuredContent as unknown as CursorFailure;
+      expect(wsResult.isError).toBe(true);
+      const { error } = wsResult.structuredContent as unknown as CursorFailure;
       expect(error.data?.reason).not.toBe('invalid_cursor');
       expect(mockQuery).not.toHaveBeenCalled();
+
+      answerLikeOpenFda(1);
+      const blankResult = await runToolContract(tool, { ...input, cursor: '' });
+      expect(blankResult.isError).toBeFalsy();
+      expect(mockQuery).toHaveBeenCalledTimes(1);
     });
   },
 );

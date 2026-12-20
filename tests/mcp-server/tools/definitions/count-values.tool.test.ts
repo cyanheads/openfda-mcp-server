@@ -1273,4 +1273,250 @@ describe('openfda_count_values', () => {
       expect(textOf(result.content, 0)).not.toContain('Interval:');
     });
   });
+
+  // #150 — partial interval period disclosure.
+  describe('partial interval period notice (#150)', () => {
+    it('flags the returned period containing meta.lastUpdated when it ends after that date', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-12-09' },
+        results: [
+          { time: '20250601', count: 43422 },
+          { time: '20260601', count: 32025 },
+        ],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'device/event',
+        count: 'date_received',
+        search: 'device.brand_name:"DreamStation"',
+        interval: 'year',
+      });
+
+      const expected =
+        '2026 holds records only through the 2026-12-09 update, so its count is partial.';
+      expect((result.structuredContent as { notice?: string }).notice).toBe(expected);
+      expect(textOf(result.content, result.content.length - 1)).toContain(expected);
+    });
+
+    it('emits no partial notice when the newest returned period ends before meta.lastUpdated', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-10-28' },
+        results: [
+          { time: '20260115', count: 10 },
+          { time: '20260820', count: 20 },
+        ],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'receivedate',
+        interval: 'quarter',
+      });
+
+      expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+
+    it('emits no partial notice when meta.lastUpdated is the exact last day of the period', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-12-31' },
+        results: [{ time: '20260601', count: 15 }],
+      });
+      const yearRes = await runToolContract(countValuesTool, {
+        endpoint: 'device/event',
+        count: 'date_received',
+        interval: 'year',
+      });
+      expect((yearRes.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2024-02-29' },
+        results: [{ time: '20240210', count: 5 }],
+      });
+      const leapRes = await runToolContract(countValuesTool, {
+        endpoint: 'device/event',
+        count: 'date_received',
+        interval: 'month',
+      });
+      expect((leapRes.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+
+    it('flags only the update-date period in a window running past today (#141) and keeps the future note', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-12-09' },
+        results: [
+          { time: '20250601', count: 10 },
+          { time: '20260601', count: 20 },
+          { time: '20270601', count: 1 },
+        ],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'receivedate',
+        interval: 'year',
+        limit: 2,
+      });
+
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('Showing the most recent 2 years of the 3 years counted.');
+      expect(notice).toContain(
+        '2026 holds records only through the 2026-12-09 update, so its count is partial.',
+      );
+      expect(notice).toContain('The newest period with records, 2027, is after today');
+      expect(notice).not.toContain('2027 holds records');
+    });
+
+    it('falls back to today when meta.lastUpdated is unknown and joins with other notices', async () => {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const year = todayIso.slice(0, 4);
+      const isDec31 = todayIso.endsWith('-12-31');
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: 'unknown' },
+        results: [{ time: `${year}0101`, count: 5 }],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'device/event',
+        count: 'date_received',
+        search: '',
+        interval: 'year',
+      });
+
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('Empty search "" was treated as omitted');
+      if (!isDec31) {
+        expect(notice).toContain(
+          `${year} holds records only through ${todayIso} (dataset update date unknown), so its count is partial.`,
+        );
+      }
+    });
+
+    it('is unchanged when interval is omitted', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-12-09' },
+        results: [{ time: '20260601', count: 5 }],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'device/event',
+        count: 'date_received',
+      });
+
+      expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+  });
+
+  // #148 — empty optional search string treated as unset with a caller-visible notice.
+  describe('empty optional search (#148)', () => {
+    it('treats search: "" as unfiltered and surfaces a notice', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-11-25' },
+        results: [{ term: 'ASPIRIN', count: 5 }],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'patient.drug.medicinalproduct.exact',
+        search: '',
+      });
+
+      expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({ search: undefined });
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain(
+        'Empty search "" was treated as omitted, so this tally counts across every record in the endpoint.',
+      );
+      expect(textOf(result.content, result.content.length - 1)).toContain(
+        'Empty search "" was treated as omitted, so this tally counts across every record in the endpoint.',
+      );
+    });
+
+    it('does not emit a blank-search notice when search is omitted', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-11-25' },
+        results: [{ term: 'ASPIRIN', count: 5 }],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'patient.drug.medicinalproduct.exact',
+      });
+
+      expect((result.structuredContent as { notice?: string }).notice ?? '').not.toContain(
+        'search was empty',
+      );
+    });
+  });
+
+  // #151 — automatic wrong_form count rewrite surfaces a notice on both surfaces and keeps #119 guidance.
+  describe('automatic wrong_form count rewrite (#151)', () => {
+    it('surfaces the count rewrite notice on bare-to-exact and exact-to-bare rewrites', async () => {
+      mockQuery.mockResolvedValueOnce({
+        meta: { lastUpdated: '2026-12-01' },
+        results: [{ term: 'MEDTRONIC', count: 120 }],
+        rewrittenCount: { from: 'applicant', to: 'applicant.exact' },
+      });
+
+      const bareResult = await runToolContract(countValuesTool, {
+        endpoint: 'device/510k',
+        count: 'applicant',
+      });
+      const bareNotice = (bareResult.structuredContent as { notice?: string }).notice;
+      expect(bareNotice).toContain(
+        'Counted "applicant.exact": openFDA aggregates this field only in that form.',
+      );
+      expect(textOf(bareResult.content, bareResult.content.length - 1)).toContain(
+        'Counted "applicant.exact": openFDA aggregates this field only in that form.',
+      );
+
+      mockQuery.mockResolvedValueOnce({
+        meta: { lastUpdated: '2026-12-01' },
+        results: [{ term: '0002-1433', count: 1 }],
+        rewrittenCount: { from: 'product_ndc.exact', to: 'product_ndc' },
+      });
+
+      const exactResult = await runToolContract(countValuesTool, {
+        endpoint: 'drug/ndc',
+        count: 'product_ndc.exact',
+      });
+      const exactNotice = (exactResult.structuredContent as { notice?: string }).notice;
+      expect(exactNotice).toContain(
+        'Counted "product_ndc": openFDA aggregates this field only in that form.',
+      );
+    });
+
+    it('emits both the rewrite notice and #119 meta.total guidance for a rewritten primary record ID', async () => {
+      mockQuery.mockResolvedValueOnce({
+        meta: { lastUpdated: '2026-12-01' },
+        results: [{ term: '10000001', count: 1 }],
+        rewrittenCount: { from: 'safetyreportid', to: 'safetyreportid.exact' },
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'safetyreportid',
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain(
+        'Counted "safetyreportid.exact": openFDA aggregates this field only in that form.',
+      );
+      expect(notice).toContain('openfda_search_adverse_events');
+      expect(notice).toContain('meta.total');
+      const trailer = textOf(result.content, result.content.length - 1);
+      expect(trailer).toContain('Counted "safetyreportid.exact"');
+      expect(trailer).toContain('meta.total');
+    });
+
+    it('emits no rewrite notice when the count expression was not rewritten', async () => {
+      mockQuery.mockResolvedValueOnce({
+        meta: { lastUpdated: '2026-12-01' },
+        results: [{ term: 'MEDTRONIC', count: 120 }],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'device/510k',
+        count: 'applicant.exact',
+      });
+      expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+  });
 });

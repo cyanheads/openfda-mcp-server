@@ -259,6 +259,8 @@ describe('pageProjection', () => {
       'device/recall',
       ['code_info', 'openfda.k_number', 'openfda.fei_number', 'openfda.registration_number'],
     ],
+    ['device/510k', ['openfda.registration_number', 'openfda.fei_number']],
+    ['device/pma', ['openfda.registration_number', 'openfda.fei_number']],
   ])('leaves the %s paths out whole by default', (endpoint, paths) => {
     expect(omission(endpoint)).toEqual({
       kind: 'omission',
@@ -271,7 +273,7 @@ describe('pageProjection', () => {
     'food/enforcement',
     'food/event',
     'device/event',
-    'device/510k',
+    'device/classification',
     'drug/label',
     'constructor',
     '__proto__',

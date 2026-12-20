@@ -35,8 +35,10 @@ import {
   assertSkipWithinCeiling,
   fieldSelection,
   fieldsDescription,
+  hasBlankSearch,
   limitAboveCapError,
   notSortableError,
+  optionalSortExpression,
   type PageKind,
   pageLimitBy,
   pageMetaOutput,
@@ -46,15 +48,15 @@ import {
   searchNoticeField,
   skipInput,
   sortDescription,
-  sortExpression,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
+import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
   malformedSearchError,
+  optionalSearchInput,
   prepareSearch,
   SEARCH_SYNTAX_NOTE,
-  searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import {
@@ -72,7 +74,13 @@ import {
 } from '@/services/openfda/canvas-spill.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 import { inlinePage, oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
-import { projectionOutputShape, recordProjection } from '@/services/openfda/record-projection.js';
+import {
+  includeDescription,
+  LEFT_OUT_NOTICE_TOPIC,
+  omissionOutputShape,
+  pageProjection,
+  projectionOutputShape,
+} from '@/services/openfda/record-projection.js';
 
 /** The sort a bare 510(k) or PMA browse sends: newest FDA decision first. */
 const NEWEST_FIRST = 'decision_date:desc';
@@ -229,18 +237,14 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
       .describe(
         "Premarket pathway. 510(k) is the most common; PMA is for higher-risk devices; classification is the product-code registry: each device type's class and the submission it requires.",
       ),
-    search: searchExpression()
-      .optional()
-      .describe(
-        `openFDA search query, e.g. applicant:"medtronic", advisory_committee_description:"Cardiovascular", product_code:"DXN", openfda.device_name:"catheter"; on classification, device_class:"3" or submission_type_id:"4" (510(k) exempt). Omit to browse newest first (unsorted on classification). ${SEARCH_SYNTAX_NOTE}`,
-      ),
-    sort: sortExpression()
-      .optional()
-      .describe(
-        sortDescription({
-          newest: `${NEWEST_FIRST} (classification records carry no date, so a classification browse is unsorted)`,
-        }),
-      ),
+    search: optionalSearchInput('openfda_search_device_clearances').describe(
+      `openFDA search query, e.g. applicant:"medtronic", advisory_committee_description:"Cardiovascular", product_code:"DXN", openfda.device_name:"catheter"; on classification, device_class:"3" or submission_type_id:"4" (510(k) exempt). Omit to browse newest first (unsorted on classification). ${SEARCH_SYNTAX_NOTE}`,
+    ),
+    sort: optionalSortExpression('openfda_search_device_clearances').describe(
+      sortDescription({
+        newest: `${NEWEST_FIRST} (classification records carry no date, so a classification browse is unsorted)`,
+      }),
+    ),
     limit: pageLimitBy(
       'pathway',
       [
@@ -262,6 +266,14 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
           ['decision_date', 'applicant'],
         ),
       ),
+    include: fieldSelection()
+      .optional()
+      .describe(
+        includeDescription([
+          ['510k', 'device/510k'],
+          ['pma', 'device/pma'],
+        ]),
+      ),
     stage: stageInput,
     canvas_id: canvasIdInput,
   }),
@@ -276,6 +288,7 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
     ...cursorOutputShape,
     ...oversizedRecordOutputShape,
     ...projectionOutputShape,
+    ...omissionOutputShape,
     ...canvasOutputShape,
   }),
 
@@ -285,7 +298,7 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
       .string()
       .optional()
       .describe('Search filter applied to the device query, as submitted to openFDA'),
-    notice: searchNoticeField(),
+    notice: searchNoticeField([LEFT_OUT_NOTICE_TOPIC]),
   },
 
   errors: [
@@ -313,7 +326,7 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
     assertSkipWithinCeiling(input.skip, ctx);
 
     const pathway = PATHWAYS[input.pathway];
-    const search = prepareSearch(pathway.endpoint, input.search, ctx);
+    const { search, foldNotice } = prepareSearch(pathway.endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, pathway.endpoint, ctx);
     const query: CursorQuery = {
       endpoint: pathway.endpoint,
@@ -325,7 +338,11 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
 
     const noMatch = () => `${pathway.emptyHint} ${formatFieldHint(pathway.endpoint)}`;
 
-    const projection = recordProjection(input.fields, pathway.identityKeys);
+    const projection = pageProjection(pathway.endpoint, pathway.identityKeys, {
+      fields: input.fields,
+      include: input.include,
+      searched: search ? fieldPathsNamed(search) : undefined,
+    });
     const canvas = getCanvas();
     const staging = input.stage || input.canvas_id !== undefined;
     if (staging && !canvas) {
@@ -345,7 +362,15 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
         ctx,
       });
       const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { query, page: staged, size, noMatch, spill });
+      enrichSearchPage(ctx, {
+        blankSearch: hasBlankSearch(input),
+        foldNotice,
+        query,
+        page: staged,
+        size,
+        noMatch,
+        spill,
+      });
       return staged;
     }
 
@@ -373,7 +398,16 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
       returned: page.results.length,
     });
 
-    enrichSearchPage(ctx, { query, page, size, noMatch, response, searchAfter });
+    enrichSearchPage(ctx, {
+      blankSearch: hasBlankSearch(input),
+      foldNotice,
+      query,
+      page,
+      size,
+      noMatch,
+      response,
+      searchAfter,
+    });
     return page;
   },
 

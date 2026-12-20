@@ -34,6 +34,16 @@ export interface OpenFdaResponse<T = Record<string, unknown>> {
   nextSearchAfter?: string;
   results: T[];
   /**
+   * Set when a cataloged `wrong_form` `count` expression was rewritten to its
+   * verified bare or `.exact` form before querying openFDA.
+   */
+  rewrittenCount?: { from: string; to: string } | undefined;
+  /**
+   * Set when one or more cataloged `wrong_form` keys in `sort` were rewritten
+   * to their verified bare or `.exact` forms before querying openFDA.
+   */
+  rewrittenSort?: { from: string; rewrittenKeys: readonly string[]; to: string } | undefined;
+  /**
    * Set in place of {@link nextSearchAfter} when openFDA linked a next page the
    * walk cannot follow, naming why: `missing_sort_value` when its `search_after`
    * carries a sort key's missing-value marker (a sorted walk reached the records

@@ -261,7 +261,7 @@ describe('openfda_describe_fields', () => {
       );
     });
 
-    it('queryTips points at the per-field count and sort expressions', async () => {
+    it('queryTips points at the per-field count and sort expressions and notes automatic form rewrite (#151)', async () => {
       const { queryTips } = await describeFieldsTool.handler(
         describeFieldsTool.input.parse({ endpoint: 'drug/enforcement' }),
         ctx,
@@ -269,6 +269,7 @@ describe('openfda_describe_fields', () => {
 
       expect(queryTips).toMatch(/countAs/);
       expect(queryTips).toMatch(/sortAs/);
+      expect(queryTips).toMatch(/either bare or \.exact works/i);
     });
 
     // #89 — the Drugs@FDA product name, which openfda.brand_name misses on every
@@ -438,22 +439,36 @@ describe('openfda_describe_fields', () => {
   describe.each<[string, number, [string, string, string | null, string | null][]]>([
     [
       'device/510k',
-      19,
+      21,
       [
         ['date_received', 'date', 'date_received', 'date_received'],
         ['advisory_committee', 'string', 'advisory_committee.exact', 'advisory_committee.exact'],
         ['country_code', 'string', 'country_code', 'country_code'],
         ['decision_description', 'string', null, null],
+        [
+          'openfda.registration_number',
+          'string',
+          'openfda.registration_number',
+          'openfda.registration_number',
+        ],
+        ['openfda.fei_number', 'string', 'openfda.fei_number', 'openfda.fei_number'],
       ],
     ],
     [
       'device/pma',
-      18,
+      20,
       [
         ['supplement_number', 'string', 'supplement_number', 'supplement_number'],
         ['supplement_type', 'string', 'supplement_type.exact', 'supplement_type.exact'],
         ['supplement_reason', 'string', null, null],
         ['openfda.device_class', 'string', 'openfda.device_class', 'openfda.device_class'],
+        [
+          'openfda.registration_number',
+          'string',
+          'openfda.registration_number',
+          'openfda.registration_number',
+        ],
+        ['openfda.fei_number', 'string', 'openfda.fei_number', 'openfda.fei_number'],
       ],
     ],
   ])('%s (#136)', (endpoint, total, rows) => {

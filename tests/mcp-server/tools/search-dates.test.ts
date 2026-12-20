@@ -10,6 +10,7 @@ import {
   canonicalSearchDate,
   rewriteSearchDates,
   shortageDateGroupHint,
+  uncatalogedSlashDateHint,
 } from '@/mcp-server/tools/search-dates.js';
 import { normalizeSearch } from '@/mcp-server/tools/search-expression.js';
 import { linearTiming } from '../../helpers/cpu-timing.js';
@@ -92,7 +93,8 @@ describe('slash dates on cataloged fields (#143)', () => {
     ['receivedate:2/30/2024', 'receivedate:"2/30/2024"'],
     ['receivedate.exact:1/2/2024', 'receivedate.exact:"1/2/2024"'],
     ['RECEIVEDATE:1/2/2024', 'RECEIVEDATE:"1/2/2024"'],
-    ['receiptdate:1/2/2024', 'receiptdate:"1/2/2024"'],
+    ['receiptdate:1/2/2024', 'receiptdate:"2024-01-02"'],
+    ['uncataloged_date_field:1/2/2024', 'uncataloged_date_field:"1/2/2024"'],
     ['receivedate:2024-1-2', 'receivedate:"2024-1-2"'],
   ])('sends %j as %j', (search, expected) => {
     expect(normalizeSearch('drug/event', search)).toBe(expected);
@@ -317,6 +319,57 @@ describe('shortageDateGroupHint', () => {
     ['nested openers', (n: number) => '('.repeat(n)],
   ])('stays linear on %s', (_name, build) => {
     const { t5k, t320k } = linearTiming(shortageDateGroupHint, build(5_000), build(320_000));
+    expect(t320k / t5k).toBeLessThan(256);
+    expect(t320k).toBeLessThan(500_000);
+  });
+});
+
+describe('uncatalogedSlashDateHint (#145)', () => {
+  it('names an uncataloged path carrying a quoted M/D/YYYY date on a zero-match page', () => {
+    const hint = uncatalogedSlashDateHint('drug/event', 'custom_date:"01/20/2024"', 0);
+    expect(hint).toContain('`custom_date`');
+    expect(hint).toContain('`01/20/2024`');
+    expect(hint).toContain('YYYYMMDD (e.g. 20240120)');
+    expect(hint).toContain('YYYY-MM-DD (e.g. 2024-01-20)');
+  });
+
+  it('also fires on a range bound with a slash date on an uncataloged path', () => {
+    const hint = uncatalogedSlashDateHint('drug/event', 'custom_date:[1/5/2024 TO *]', 0);
+    expect(hint).toContain('`custom_date`');
+    expect(hint).toContain('20240105');
+    expect(hint).toContain('2024-01-05');
+  });
+
+  it('stays silent when matches were found (total > 0)', () => {
+    expect(uncatalogedSlashDateHint('drug/event', 'custom_date:"01/20/2024"', 1)).toBeUndefined();
+  });
+
+  it('stays silent on cataloged date fields and cataloged non-date fields', () => {
+    expect(uncatalogedSlashDateHint('drug/event', 'receiptdate:"01/20/2024"', 0)).toBeUndefined();
+    expect(
+      uncatalogedSlashDateHint('cosmetic/event', 'event_date:"01/20/2024"', 0),
+    ).toBeUndefined();
+    expect(
+      uncatalogedSlashDateHint('drug/event', 'patient.drug.medicinalproduct:"01/20/2024"', 0),
+    ).toBeUndefined();
+  });
+
+  it('stays silent on non-calendar slash values and searches without slashes', () => {
+    expect(uncatalogedSlashDateHint('drug/event', 'custom_date:"13/45/2024"', 0)).toBeUndefined();
+    expect(uncatalogedSlashDateHint('drug/event', 'custom_date:"2/30/2024"', 0)).toBeUndefined();
+    expect(uncatalogedSlashDateHint('drug/event', 'custom_date:"a/b"', 0)).toBeUndefined();
+    expect(uncatalogedSlashDateHint('drug/event', 'custom_date:20240120', 0)).toBeUndefined();
+    expect(uncatalogedSlashDateHint('drug/event', undefined, 0)).toBeUndefined();
+  });
+
+  it('stays linear on long inputs', () => {
+    const build = (n: number) =>
+      `${'custom_field:"a/b" AND '.repeat(Math.ceil(n / 23))}x:"1/2/2024"`;
+    const { t5k, t320k } = linearTiming(
+      (q) => uncatalogedSlashDateHint('drug/event', q, 0),
+      build(5_000),
+      build(320_000),
+    );
     expect(t320k / t5k).toBeLessThan(256);
     expect(t320k).toBeLessThan(500_000);
   });

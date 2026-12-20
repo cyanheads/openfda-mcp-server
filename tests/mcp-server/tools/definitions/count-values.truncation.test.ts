@@ -786,7 +786,10 @@ describe('openfda_count_values — interval rollups (#122)', () => {
     expect(structured.interval).toBe('month');
     expect(structured.truncated).toBeUndefined();
     expect(structured.truncationCeiling).toBeUndefined();
-    expect(structured.notice).toBeUndefined();
+    // Fixture ends on 2026-10 with last_updated 2026-10-24, so only the #150 partial-period note applies.
+    expect(structured.notice).toBe(
+      '2026-10 holds records only through the 2026-10-24 update, so its count is partial.',
+    );
     expect(textOfResult(result)).not.toMatch(/1000-term maximum|cannot show|truncat/i);
   });
 
@@ -1421,7 +1424,7 @@ describe('openfda_count_values — window notices past the real series', () => {
     const result = await run({ interval: 'month', limit: 6 });
 
     expect((result.structuredContent as unknown as CountStructured).notice).toBe(
-      'Showing the most recent 6 months of the 24 months counted. Raise limit (max 1000) or narrow search to at most 6 months to list every one.',
+      'Showing the most recent 6 months of the 24 months counted. Raise limit (max 1000) or narrow search to at most 6 months to list every one. 2026-12 holds records only through the 2026-12-05 update, so its count is partial.',
     );
   });
 
@@ -1442,7 +1445,10 @@ describe('openfda_count_values — window notices past the real series', () => {
       { term: '2026-12', count: 0 },
       { term: '2027-01', count: 1 },
     ]);
-    expect(structured.notice).toBeUndefined();
+    // No future-window notice; only #150's partial note for the in-progress 2026-12 bucket.
+    expect(structured.notice).toBe(
+      '2026-12 holds records only through the 2026-12-05 update, so its count is partial.',
+    );
   });
 
   it('offers no Raise limit when more periods are counted than the 1000 maximum', async () => {
@@ -1457,7 +1463,7 @@ describe('openfda_count_values — window notices past the real series', () => {
     const result = await run({ interval: 'year', limit: 100 });
 
     expect((result.structuredContent as unknown as CountStructured).notice).toBe(
-      'Showing the most recent 100 years of the 1017 years counted. Narrow search to at most 100 years to list every one.',
+      'Showing the most recent 100 years of the 1017 years counted. Narrow search to at most 100 years to list every one. 2026 holds records only through the 2026-12-05 update, so its count is partial.',
     );
   });
 

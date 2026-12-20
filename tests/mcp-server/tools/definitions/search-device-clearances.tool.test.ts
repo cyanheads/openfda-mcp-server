@@ -12,6 +12,7 @@ import { invalidCursorError } from '@/mcp-server/tools/pagination-cursor.js';
 import { paginationLimitReachedError } from '@/mcp-server/tools/schema-utils.js';
 import { setCanvas } from '@/services/canvas/canvas-accessor.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
+import { cutRecords, pageProjection } from '@/services/openfda/record-projection.js';
 import {
   LIVE_510K,
   LIVE_CLASSIFICATION,
@@ -468,10 +469,15 @@ describe('openfda_search_device_clearances — pages across staging, skip, and f
       expect(result.isError).toBeFalsy();
       const { notice, ...structured } = result.structuredContent as Record<string, unknown>;
       const window = cell.rows.slice(skip, skip + 2);
+      const defaultCut = projected
+        ? undefined
+        : cutRecords(window, pageProjection(cell.endpoint, [], {}));
+      const hasOmission = Boolean(defaultCut?.omitted_fields?.length);
       expect(structured).toEqual({
         meta: { total: 3, skip, limit: 2, lastUpdated: '2026-11-09' },
-        results: projected ? window.map(cell.project) : window,
+        results: projected ? window.map(cell.project) : (defaultCut?.results ?? window),
         ...(projected && { projected_fields: [cell.field] }),
+        ...(hasOmission && { omitted_fields: defaultCut?.omitted_fields }),
         ...(mode !== 'inline' && {
           canvas_id: mode === 'canvas_id' ? 'cv_0000000' : 'cv_fresh01',
           canvas_table: expect.stringMatching(/^spilled_[0-9a-f]{8}$/),
@@ -480,7 +486,7 @@ describe('openfda_search_device_clearances — pages across staging, skip, and f
         }),
         totalResults: 3,
       });
-      if (mode === 'inline' && !projected) expect(notice).toBeUndefined();
+      if (mode === 'inline' && !projected && !hasOmission) expect(notice).toBeUndefined();
       else expect(notice).toEqual(expect.any(String));
 
       // The requests: one inline page, or the stage's probe from skip 0; the pathway's sort either way.
@@ -1004,5 +1010,153 @@ describe('openfda_search_device_clearances — cursor (#97)', () => {
     expect(staged.isError).toBeFalsy();
     expect(Object.keys(staged.structuredContent as object)).not.toContain('next_cursor');
     for (const [, params] of mockQuery.mock.calls) expect(params.searchAfter).toBeUndefined();
+  });
+});
+
+describe('openfda_search_device_clearances — paths left out by default (#149)', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    vi.mocked(getOpenFdaService).mockReturnValue({ query: mockQuery } as never);
+  });
+
+  it.each([
+    ['510k', LIVE_510K],
+    ['pma', LIVE_PMA],
+  ] as const)(
+    'leaves openfda.registration_number and openfda.fei_number out of default %s pages, keeping other openfda fields',
+    async (pathway, rows) => {
+      serve(rows);
+
+      const result = await runToolContract(searchDeviceClearancesTool, { pathway });
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        omitted_fields?: { path: string; bytes: number }[];
+        notice?: string;
+        results: { openfda?: Record<string, unknown> }[];
+      };
+
+      expect(structured.omitted_fields?.map((f) => f.path)).toEqual([
+        'openfda.registration_number',
+        'openfda.fei_number',
+      ]);
+      for (const rec of structured.results) {
+        expect(rec.openfda).not.toHaveProperty('registration_number');
+        expect(rec.openfda).not.toHaveProperty('fei_number');
+        expect(rec.openfda).toHaveProperty('device_name');
+        expect(rec.openfda).toHaveProperty('device_class');
+      }
+      expect(structured.notice).toContain('openfda.registration_number');
+      expect(structured.notice).toContain('openfda.fei_number');
+      expect(contractText(result)).toContain('Left out of each record by default:');
+    },
+  );
+
+  it('returns one list when include names it and leaves the other out', async () => {
+    serve(LIVE_510K);
+
+    const result = await runToolContract(searchDeviceClearancesTool, {
+      pathway: '510k',
+      include: ['openfda.registration_number'],
+    });
+    const structured = result.structuredContent as {
+      omitted_fields?: { path: string; bytes: number }[];
+      results: { openfda?: Record<string, unknown> }[];
+    };
+
+    expect(structured.omitted_fields?.map((f) => f.path)).toEqual(['openfda.fei_number']);
+    for (const rec of structured.results) {
+      expect(rec.openfda).toHaveProperty('registration_number');
+      expect(rec.openfda).not.toHaveProperty('fei_number');
+    }
+  });
+
+  it('returns openfda.registration_number when search filters on it', async () => {
+    serve(LIVE_510K);
+
+    const result = await runToolContract(searchDeviceClearancesTool, {
+      pathway: '510k',
+      search: 'openfda.registration_number:"2249852"',
+    });
+    const structured = result.structuredContent as {
+      omitted_fields?: { path: string; bytes: number }[];
+      results: { openfda?: Record<string, unknown> }[];
+    };
+
+    expect(structured.omitted_fields?.map((f) => f.path)).toEqual(['openfda.fei_number']);
+    for (const rec of structured.results) {
+      expect(rec.openfda).toHaveProperty('registration_number');
+      expect(rec.openfda).not.toHaveProperty('fei_number');
+    }
+  });
+
+  it('keeps whole records on classification, including openfda registrant lists', async () => {
+    serve(LIVE_CLASSIFICATION.slice(0, 1));
+
+    const result = await runToolContract(searchDeviceClearancesTool, {
+      pathway: 'classification',
+      search: 'product_code:QBJ',
+    });
+    const structured = result.structuredContent as {
+      omitted_fields?: unknown;
+      results: { openfda?: Record<string, unknown> }[];
+    };
+
+    expect(structured.omitted_fields).toBeUndefined();
+    expect(structured.results[0]?.openfda).toHaveProperty('k_number');
+    expect(structured.results[0]?.openfda).toHaveProperty('registration_number');
+    expect(structured.results[0]?.openfda).toHaveProperty('fei_number');
+  });
+
+  // #151 — sort rewrite notice surfaces on inline and staged pages, omitted when not rewritten.
+  describe('sort rewrite notice (#151)', () => {
+    it('surfaces the sort rewrite notice on an inline page', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { total: 1, skip: 0, limit: 10, lastUpdated: '2026-12-01' },
+        results: [{ k_number: 'K123456', applicant: 'ACME' }],
+        rewrittenSort: {
+          from: 'applicant:asc',
+          rewrittenKeys: ['applicant'],
+          to: 'applicant.exact:asc',
+        },
+      });
+
+      const result = await runToolContract(searchDeviceClearancesTool, {
+        pathway: '510k',
+        sort: 'applicant:asc',
+      });
+
+      const expected =
+        'Sorted by "applicant.exact:asc": openFDA sorts that field only in that form.';
+      expect((result.structuredContent as { notice?: string }).notice).toContain(expected);
+      expect(contractText(result)).toContain(expected);
+    });
+
+    it('surfaces the sort rewrite notice on a staged page', async () => {
+      stubCanvas();
+      try {
+        mockQuery.mockResolvedValue({
+          meta: { total: 1, skip: 0, limit: 10, lastUpdated: '2026-12-01' },
+          results: [{ k_number: 'K123456', applicant: 'ACME' }],
+          rewrittenSort: {
+            from: 'decision_date:desc,applicant:asc',
+            rewrittenKeys: ['applicant'],
+            to: 'decision_date:desc,applicant.exact:asc',
+          },
+        });
+
+        const result = await runToolContract(searchDeviceClearancesTool, {
+          pathway: '510k',
+          sort: 'decision_date:desc,applicant:asc',
+          stage: true,
+        });
+
+        const expected =
+          'Sorted by "decision_date:desc,applicant.exact:asc": openFDA sorts that field only in that form.';
+        expect((result.structuredContent as { notice?: string }).notice).toContain(expected);
+        expect(contractText(result)).toContain(expected);
+      } finally {
+        setCanvas(undefined);
+      }
+    });
   });
 });

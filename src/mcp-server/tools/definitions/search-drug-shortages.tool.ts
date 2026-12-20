@@ -29,7 +29,9 @@ import {
   assertSkipWithinCeiling,
   fieldSelection,
   fieldsDescription,
+  hasBlankSearch,
   notSortableError,
+  optionalSortExpression,
   pageLimit,
   pageMetaOutput,
   paginationLimitReachedError,
@@ -38,16 +40,15 @@ import {
   searchNoticeField,
   skipInput,
   sortDescription,
-  sortExpression,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { shortageDateGroupHint } from '@/mcp-server/tools/search-dates.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
   malformedSearchError,
+  optionalSearchInput,
   prepareSearch,
   SEARCH_SYNTAX_NOTE,
-  searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import {
@@ -119,14 +120,12 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
   annotations: { readOnlyHint: true },
 
   input: z.object({
-    search: searchExpression()
-      .optional()
-      .describe(
-        `openFDA search query, e.g. status:"Current", therapeutic_category:"Oncology", generic_name:"carboplatin", company_name:"pfizer", update_date:[2026-01-01 TO 2026-12-31]. Dates on initial_posting_date, update_date, discontinued_date, and change_date are stored MM/DD/YYYY and written YYYY-MM-DD; one written YYYYMMDD, M/D/YYYY, or YYYY-M-D is rewritten to YYYY-MM-DD. Omit to browse newest first. ${SEARCH_SYNTAX_NOTE} Call openfda_describe_fields({ endpoint: "drug/shortages" }) for the complete field list.`,
-      ),
-    sort: sortExpression()
-      .optional()
-      .describe(sortDescription({ newest: NEWEST_FIRST })),
+    search: optionalSearchInput('openfda_search_drug_shortages').describe(
+      `openFDA search query, e.g. status:"Current", therapeutic_category:"Oncology", generic_name:"carboplatin", company_name:"pfizer", update_date:[2026-01-01 TO 2026-12-31]. Dates on initial_posting_date, update_date, discontinued_date, and change_date are stored MM/DD/YYYY and written YYYY-MM-DD; one written YYYYMMDD, M/D/YYYY, or YYYY-M-D is rewritten to YYYY-MM-DD. Omit to browse newest first. ${SEARCH_SYNTAX_NOTE} Call openfda_describe_fields({ endpoint: "drug/shortages" }) for the complete field list.`,
+    ),
+    sort: optionalSortExpression('openfda_search_drug_shortages').describe(
+      sortDescription({ newest: NEWEST_FIRST }),
+    ),
     limit: pageLimit('drug/shortages', 'Records per page.'),
     skip: skipInput,
     cursor: cursorInput,
@@ -181,7 +180,7 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    const search = prepareSearch('drug/shortages', input.search, ctx);
+    const { search, foldNotice } = prepareSearch('drug/shortages', input.search, ctx);
     const size = resolvePageSize(input.limit, 'drug/shortages', ctx);
     const query: CursorQuery = {
       endpoint: 'drug/shortages',
@@ -215,7 +214,15 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
         ctx,
       });
       const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { query, page: staged, size, noMatch, spill });
+      enrichSearchPage(ctx, {
+        blankSearch: hasBlankSearch(input),
+        foldNotice,
+        query,
+        page: staged,
+        size,
+        noMatch,
+        spill,
+      });
       return staged;
     }
 
@@ -243,7 +250,16 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
       returned: page.results.length,
     });
 
-    enrichSearchPage(ctx, { query, page, size, noMatch, response, searchAfter });
+    enrichSearchPage(ctx, {
+      blankSearch: hasBlankSearch(input),
+      foldNotice,
+      query,
+      page,
+      size,
+      noMatch,
+      response,
+      searchAfter,
+    });
     return page;
   },
 

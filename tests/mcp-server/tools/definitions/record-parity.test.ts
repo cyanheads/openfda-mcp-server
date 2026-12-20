@@ -951,6 +951,7 @@ describe('literal values inside record Markdown (#137)', () => {
           status: null,
           classification: null,
           recalling_firm: null,
+          product: '*product*',
           date: null,
         },
       ],

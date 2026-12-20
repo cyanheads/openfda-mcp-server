@@ -31,7 +31,9 @@ import {
   assertSkipWithinCeiling,
   fieldSelection,
   fieldsDescription,
+  hasBlankSearch,
   notSortableError,
+  optionalSortExpression,
   pageLimit,
   pageMetaOutput,
   paginationLimitReachedError,
@@ -40,15 +42,14 @@ import {
   searchNoticeField,
   skipInput,
   sortDescription,
-  sortExpression,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
   malformedSearchError,
+  optionalSearchInput,
   prepareSearch,
   SEARCH_SYNTAX_NOTE,
-  searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import {
@@ -101,14 +102,12 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
   annotations: { readOnlyHint: true },
 
   input: z.object({
-    search: searchExpression()
-      .optional()
-      .describe(
-        `openFDA search query, e.g. tobacco_products:"Electronic cigarette", reported_health_problems:"Seizure", nonuser_affected:"Yes". Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
-      ),
-    sort: sortExpression()
-      .optional()
-      .describe(sortDescription({ newest: NEWEST_FIRST })),
+    search: optionalSearchInput('openfda_search_tobacco_reports').describe(
+      `openFDA search query, e.g. tobacco_products:"Electronic cigarette", reported_health_problems:"Seizure", nonuser_affected:"Yes". Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
+    ),
+    sort: optionalSortExpression('openfda_search_tobacco_reports').describe(
+      sortDescription({ newest: NEWEST_FIRST }),
+    ),
     limit: pageLimit('tobacco/problem', 'Records per page.'),
     skip: skipInput,
     cursor: cursorInput,
@@ -163,7 +162,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    const search = prepareSearch('tobacco/problem', input.search, ctx);
+    const { search, foldNotice } = prepareSearch('tobacco/problem', input.search, ctx);
     const size = resolvePageSize(input.limit, 'tobacco/problem', ctx);
     const query: CursorQuery = {
       endpoint: 'tobacco/problem',
@@ -195,7 +194,15 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
         ctx,
       });
       const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { query, page: staged, size, noMatch, spill });
+      enrichSearchPage(ctx, {
+        blankSearch: hasBlankSearch(input),
+        foldNotice,
+        query,
+        page: staged,
+        size,
+        noMatch,
+        spill,
+      });
       return staged;
     }
 
@@ -222,7 +229,16 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
       returned: page.results.length,
     });
 
-    enrichSearchPage(ctx, { query, page, size, noMatch, response, searchAfter });
+    enrichSearchPage(ctx, {
+      blankSearch: hasBlankSearch(input),
+      foldNotice,
+      query,
+      page,
+      size,
+      noMatch,
+      response,
+      searchAfter,
+    });
     return page;
   },
 

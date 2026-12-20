@@ -411,9 +411,9 @@ describe('the advertised limit schema', () => {
 /* --- shared descriptions (#109) --- */
 
 describe('sortDescription', () => {
-  it('states the grammar and the index order of an unsorted search', () => {
+  it('states the grammar, cataloged form handling, and the index order of an unsorted search', () => {
     expect(sortDescription()).toBe(
-      "A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated. A search without sort returns openFDA's index order, not relevance.",
+      "A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated. Bare or .exact works for cataloged fields. A search without sort returns openFDA's index order, not relevance.",
     );
   });
 
@@ -424,7 +424,7 @@ describe('sortDescription', () => {
         newest: 'report_date:desc (event_date_initiated:desc on the device recall endpoint)',
       }),
     ).toBe(
-      "A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated, e.g. report_date:desc,status.exact:asc. With neither search nor sort, records come newest first by report_date:desc (event_date_initiated:desc on the device recall endpoint). A search without sort returns openFDA's index order, not relevance.",
+      "A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated, e.g. report_date:desc,status.exact:asc. With neither search nor sort, records come newest first by report_date:desc (event_date_initiated:desc on the device recall endpoint). Bare or .exact works for cataloged fields. A search without sort returns openFDA's index order, not relevance.",
     );
   });
 

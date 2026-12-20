@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto';
 import { type TypedFail, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
-import { OPENFDA_MAX_SKIP } from '@/mcp-server/tools/schema-utils.js';
+import { blankAsUnset, OPENFDA_MAX_SKIP } from '@/mcp-server/tools/schema-utils.js';
 import type { OpenFdaQueryParams, OpenFdaResponse } from '@/services/openfda/types.js';
 
 /**
@@ -44,13 +44,18 @@ type SearchAfter = NonNullable<OpenFdaQueryParams['searchAfter']>;
  * route past the `skip` ceiling; a cursor sent with `skip`, `stage`, or
  * `canvas_id` is rejected as {@link invalidCursorError}.
  */
-export const cursorInput = z
-  .string()
-  .regex(/^[A-Za-z0-9_-]+$/, 'Must be a next_cursor value exactly as a previous page returned it.')
-  .optional()
-  .describe(
-    'next_cursor from the previous page, with no skip and the same search, sort, and endpoint as that call; other inputs may change.',
-  );
+export const cursorInput = blankAsUnset(
+  z
+    .string()
+    .regex(
+      /^[A-Za-z0-9_-]+$/,
+      'Must be a next_cursor value exactly as a previous page returned it.',
+    )
+    .optional(),
+  { field: 'cursor' },
+).describe(
+  'next_cursor from the previous page, with no skip and the same search, sort, and endpoint as that call; other inputs may change.',
+);
 
 /** The `next_cursor` output field, spread into a paged tool's `output` object. */
 export const cursorOutputShape = {

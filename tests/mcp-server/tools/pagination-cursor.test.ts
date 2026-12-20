@@ -78,8 +78,10 @@ function reshape(token: string, edit: (json: string) => string): string {
 }
 
 describe('the cursor input', () => {
-  it('advertises a base64url pattern, so an empty value is refused before the call', () => {
-    const schema = z.toJSONSchema(z.object({ cursor: cursorInput })) as unknown as {
+  it('advertises a base64url pattern without relaxing its JSON Schema', () => {
+    const schema = z.toJSONSchema(z.object({ cursor: cursorInput }), {
+      io: 'input',
+    }) as unknown as {
       properties: { cursor: { pattern?: string; description?: string } };
       required?: string[];
     };
@@ -88,8 +90,14 @@ describe('the cursor input', () => {
     expect(schema.required ?? []).not.toContain('cursor');
   });
 
+  it('treats an empty string as unset by default (#148)', () => {
+    const parsed = cursorInput.safeParse('');
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data).toBeUndefined();
+  });
+
   it.each([
-    ['an empty value', ''],
+    ['whitespace', ' '],
     ['a standard-base64 plus', 'ab+c'],
     ['a standard-base64 slash', 'ab/c'],
     ['padding', 'abc='],

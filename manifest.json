@@ -24,6 +24,7 @@
         "NODE_ENV": "production",
         "OPENFDA_API_KEY": "${user_config.openfda_api_key}",
         "OPENFDA_CLAMP_LIMITS": "${user_config.openfda_clamp_limits}",
+        "OPENFDA_BLANK_AS_UNSET": "${user_config.openfda_blank_as_unset}",
         "CANVAS_PROVIDER_TYPE": "none",
         "OPENFDA_DATAFRAME_DROP_ENABLED": "${user_config.openfda_dataframe_drop_enabled}",
         "OPENFDA_MIRROR_ENABLED": "${user_config.openfda_mirror_enabled}",
@@ -54,6 +55,13 @@
       "type": "string",
       "title": "Clamp oversized limits",
       "description": "Leave true so a limit above its endpoint's cap returns the cap's worth of records with a notice. Set to false to reject such a limit instead.",
+      "required": false,
+      "default": "true"
+    },
+    "openfda_blank_as_unset": {
+      "type": "string",
+      "title": "Treat blank optional inputs as unset",
+      "description": "Leave true so an empty string on an optional string or enum input parses as omitted (with a notice for an empty search). Set to false to reject empty strings instead.",
       "required": false,
       "default": "true"
     },

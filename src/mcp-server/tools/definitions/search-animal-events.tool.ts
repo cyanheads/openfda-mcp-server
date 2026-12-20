@@ -32,7 +32,9 @@ import {
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
+  hasBlankSearch,
   notSortableError,
+  optionalSortExpression,
   pageLimit,
   pageMetaOutput,
   paginationLimitReachedError,
@@ -41,16 +43,15 @@ import {
   searchNoticeField,
   skipInput,
   sortDescription,
-  sortExpression,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
   malformedSearchError,
+  optionalSearchInput,
   prepareSearch,
   SEARCH_SYNTAX_NOTE,
-  searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import {
@@ -129,14 +130,12 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
   annotations: { readOnlyHint: true },
 
   input: z.object({
-    search: searchExpression()
-      .optional()
-      .describe(
-        `openFDA search query, e.g. animal.species:"Dog", drug.active_ingredients.name:"Fluralaner", reaction.veddra_term_name:"Vomiting", serious_ae:"true". Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
-      ),
-    sort: sortExpression()
-      .optional()
-      .describe(sortDescription({ newest: NEWEST_FIRST })),
+    search: optionalSearchInput('openfda_search_animal_events').describe(
+      `openFDA search query, e.g. animal.species:"Dog", drug.active_ingredients.name:"Fluralaner", reaction.veddra_term_name:"Vomiting", serious_ae:"true". Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
+    ),
+    sort: optionalSortExpression('openfda_search_animal_events').describe(
+      sortDescription({ newest: NEWEST_FIRST }),
+    ),
     limit: pageLimit('animalandveterinary/event', 'Records per page.'),
     skip: skipInput,
     cursor: cursorInput,
@@ -191,7 +190,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    const search = prepareSearch('animalandveterinary/event', input.search, ctx);
+    const { search, foldNotice } = prepareSearch('animalandveterinary/event', input.search, ctx);
     const size = resolvePageSize(input.limit, 'animalandveterinary/event', ctx);
     const query: CursorQuery = {
       endpoint: 'animalandveterinary/event',
@@ -227,7 +226,15 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
         ctx,
       });
       const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { query, page: staged, size, noMatch, spill });
+      enrichSearchPage(ctx, {
+        blankSearch: hasBlankSearch(input),
+        foldNotice,
+        query,
+        page: staged,
+        size,
+        noMatch,
+        spill,
+      });
       return staged;
     }
 
@@ -254,7 +261,16 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
       returned: page.results.length,
     });
 
-    enrichSearchPage(ctx, { query, page, size, noMatch, response, searchAfter });
+    enrichSearchPage(ctx, {
+      blankSearch: hasBlankSearch(input),
+      foldNotice,
+      query,
+      page,
+      size,
+      noMatch,
+      response,
+      searchAfter,
+    });
     return page;
   },
 

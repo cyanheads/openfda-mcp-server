@@ -21,7 +21,7 @@
 
 import { type Context, type TypedFail, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { createCounter } from '@cyanheads/mcp-ts-core/utils';
+import { createCounter, logger, requestContextService } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import type { OpenFdaResponse } from '@/services/openfda/types.js';
 
@@ -41,6 +41,69 @@ import type { OpenFdaResponse } from '@/services/openfda/types.js';
  */
 export function nonBlankString() {
   return z.string().min(1).regex(/\S/, 'Must not be empty or whitespace-only.');
+}
+
+/** One increment per optional string or enum input where `""` was treated as omitted. */
+const blankAsUnsetCoercions = createCounter(
+  'openfda.input.blank_as_unset',
+  'Optional string or enum inputs where an empty string was treated as omitted',
+  '{coercions}',
+);
+
+/**
+ * Treat an empty string `""` on an optional string or enum input as omitted
+ * (`undefined`) when `OPENFDA_BLANK_AS_UNSET` is on (the default). Form-based
+ * MCP clients submit every optional text box as `""`; coercing only `""` (never
+ * whitespace-only values, which stay rejected) lets those calls succeed while
+ * keeping the advertised JSON Schema (`minLength`, `pattern`, `enum`, `default`)
+ * byte-identical. Put `.default(...)` inside `schema` and `.describe(...)` on
+ * the outer wrapper so `toJSONSchema` keeps both.
+ */
+export function blankAsUnset<T extends z.ZodType>(
+  schema: T,
+  input: { field: string; tool?: string | undefined },
+) {
+  return z.preprocess((value) => {
+    if (value === '' && getServerConfig().blankAsUnset) {
+      const attrs = {
+        field: input.field,
+        ...(input.tool ? { tool: input.tool } : {}),
+      };
+      blankAsUnsetCoercions.add(1, {
+        'openfda.field': input.field,
+        ...(input.tool ? { 'openfda.tool': input.tool } : {}),
+      });
+      logger.info(
+        'Treated empty string on optional input as omitted',
+        requestContextService.createRequestContext({
+          operation: 'blankAsUnset',
+          additionalContext: attrs,
+        }),
+      );
+      return;
+    }
+    return value;
+  }, schema);
+}
+
+/**
+ * True when an optional `search` input arrived as `""` and {@link blankAsUnset}
+ * coerced it to `undefined`: `z.object()` leaves the key present with value
+ * `undefined`, while an omitted `search` leaves the key absent.
+ */
+export function hasBlankSearch(input: { search?: string | undefined }): boolean {
+  return Object.hasOwn(input, 'search') && input.search === undefined;
+}
+
+/** Disclosure for a blank `search` treated as omitted on a search page or count. */
+export function blankSearchNotice(
+  blank: boolean | undefined,
+  scope: 'page' | 'count' = 'page',
+): string | undefined {
+  if (!blank) return;
+  return scope === 'count'
+    ? 'Empty search "" was treated as omitted, so this tally counts across every record in the endpoint.'
+    : 'Empty search "" was treated as omitted, so this page is unfiltered.';
 }
 
 /**
@@ -131,9 +194,9 @@ export const upstreamError = {
 export const notSortableError = {
   reason: 'not_sortable',
   code: JsonRpcErrorCode.ValidationError,
-  when: 'openFDA refused a key in sort: analyzed text, an .exact form the field lacks, a field with no sortable form, or one the endpoint lacks.',
+  when: 'openFDA refused a sort key: unsortable, absent on this endpoint, or an uncataloged field in the wrong form.',
   recovery:
-    'Sort on the field’s verified sortAs form from openfda_describe_fields (bare or .exact) or on another field; a field with sortAs null cannot be sorted.',
+    'For cataloged fields, bare and .exact both work; sort on another field when sortAs is null in openfda_describe_fields.',
   thrownBy: 'service',
 } as const;
 
@@ -490,6 +553,11 @@ export function sortExpression() {
     .overwrite(normalizeSortDirections);
 }
 
+/** Optional {@link sortExpression} wrapped with {@link blankAsUnset}. */
+export function optionalSortExpression(tool?: string) {
+  return blankAsUnset(sortExpression().optional(), { field: 'sort', tool });
+}
+
 /**
  * `sort` description for a {@link sortExpression} input: the grammar, with
  * `example` when the tool gives one; the tool's newest-first default for a call
@@ -503,12 +571,19 @@ export function sortExpression() {
  * field.
  * Append any further text the tool needs after it.
  */
+/** Disclosure when one or more cataloged `wrong_form` keys in `sort` were auto-rewritten. */
+export function sortRewriteNotice(rewritten: OpenFdaResponse['rewrittenSort']): string | undefined {
+  if (!rewritten) return;
+  const subject = rewritten.rewrittenKeys.length === 1 ? 'that field' : 'those fields';
+  return `Sorted by "${rewritten.to}": openFDA sorts ${subject} only in that form.`;
+}
+
 export function sortDescription(options: { example?: string; newest?: string } = {}): string {
   const example = options.example ? `, e.g. ${options.example}` : '';
   const newest = options.newest
     ? ` With neither search nor sort, records come newest first by ${options.newest}.`
     : '';
-  return `A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated${example}.${newest} A search without sort returns openFDA's index order, not relevance.`;
+  return `A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated${example}.${newest} Bare or .exact works for cataloged fields. A search without sort returns openFDA's index order, not relevance.`;
 }
 
 /**

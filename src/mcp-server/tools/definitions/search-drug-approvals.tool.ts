@@ -35,11 +35,14 @@ import {
 } from '@/mcp-server/tools/pagination-cursor.js';
 import {
   assertSkipWithinCeiling,
+  blankAsUnset,
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
+  hasBlankSearch,
   limitAboveCapError,
   notSortableError,
+  optionalSortExpression,
   type PageKind,
   pageLimitBy,
   pageMetaOutput,
@@ -49,15 +52,14 @@ import {
   searchNoticeField,
   skipInput,
   sortDescription,
-  sortExpression,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
   malformedSearchError,
+  optionalSearchInput,
   prepareSearch,
   SEARCH_SYNTAX_NOTE,
-  searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import {
@@ -373,24 +375,20 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
   annotations: { readOnlyHint: true },
 
   input: z.object({
-    dataset: z
-      .enum(['drugsfda', 'orangebook', 'crl'])
-      .default('drugsfda')
-      .describe(
-        'drugsfda: Drugs@FDA applications, each with its sponsor, products, and submission history. orangebook: Orange Book product records, one per strength, with patents[], exclusivity[], and therapeutic equivalence codes. crl: Complete Response Letters FDA issued on drug and biologic applications, each with its full text.',
-      ),
-    search: searchExpression()
-      .optional()
-      .describe(
-        `openFDA search query, e.g. products.brand_name:"eliquis" (any letter case; openfda.* fields are filled only on harmonized applications, so openfda.brand_name misses the rest), sponsor_name:"PFIZER" (stored uppercase; a lowercase quoted value returns no matches); on orangebook products.brand_name:"ELIQUIS", patents.expiration_date:[20270101 TO 20271231]; on crl application_number:"NDA 210274", text:"bioequivalence". openFDA tests each clause against the whole record, so AND-ed clauses on one array's fields can be met by different entries (an ORIG submission and a PRIORITY one); to require one entry, stage the search and filter per entry in openfda_dataframe_query. Each dataset spells an application number its own way: a letter's "NDA 210274" is Drugs@FDA's NDA210274 and the Orange Book's products.application_number:"210274" with products.application_type:"N" ("A" for an ANDA); a letter matches only its whole stored spelling (no wildcard reaches the number past the space). Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
-      ),
-    sort: sortExpression()
-      .optional()
-      .describe(
-        sortDescription({
-          newest: `${NEWEST_APPLICATION} (an application's latest submission status date, supplements included, not its approval date; ${DATASETS.orangebook.newest} on orangebook, ${DATASETS.crl.newest} on crl)`,
-        }),
-      ),
+    dataset: blankAsUnset(z.enum(['drugsfda', 'orangebook', 'crl']).default('drugsfda'), {
+      field: 'dataset',
+      tool: 'openfda_search_drug_approvals',
+    }).describe(
+      'drugsfda: Drugs@FDA applications, each with its sponsor, products, and submission history. orangebook: Orange Book product records, one per strength, with patents[], exclusivity[], and therapeutic equivalence codes. crl: Complete Response Letters FDA issued on drug and biologic applications, each with its full text.',
+    ),
+    search: optionalSearchInput('openfda_search_drug_approvals').describe(
+      `openFDA search query, e.g. products.brand_name:"eliquis" (any letter case; openfda.* fields are filled only on harmonized applications, so openfda.brand_name misses the rest), sponsor_name:"PFIZER" (stored uppercase; a lowercase quoted value returns no matches); on orangebook products.brand_name:"ELIQUIS", patents.expiration_date:[20270101 TO 20271231]; on crl application_number:"NDA 210274", text:"bioequivalence". openFDA tests each clause against the whole record, so AND-ed clauses on one array's fields can be met by different entries (an ORIG submission and a PRIORITY one); to require one entry, stage the search and filter per entry in openfda_dataframe_query. Each dataset spells an application number its own way: a letter's "NDA 210274" is Drugs@FDA's NDA210274 and the Orange Book's products.application_number:"210274" with products.application_type:"N" ("A" for an ANDA); a letter matches only its whole stored spelling (no wildcard reaches the number past the space). Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
+    ),
+    sort: optionalSortExpression('openfda_search_drug_approvals').describe(
+      sortDescription({
+        newest: `${NEWEST_APPLICATION} (an application's latest submission status date, supplements included, not its approval date; ${DATASETS.orangebook.newest} on orangebook, ${DATASETS.crl.newest} on crl)`,
+      }),
+    ),
     limit: pageLimitBy(
       'dataset',
       [
@@ -457,7 +455,7 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
     const { endpoint, miss, newest, schema } = DATASETS[input.dataset];
-    const search = prepareSearch(endpoint, input.search, ctx);
+    const { search, foldNotice } = prepareSearch(endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, endpoint, ctx);
     const query: CursorQuery = {
       endpoint,
@@ -487,7 +485,15 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
         ctx,
       });
       const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { query, page: staged, size, noMatch, spill });
+      enrichSearchPage(ctx, {
+        blankSearch: hasBlankSearch(input),
+        foldNotice,
+        query,
+        page: staged,
+        size,
+        noMatch,
+        spill,
+      });
       return staged;
     }
 
@@ -517,7 +523,16 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
       returned: page.results.length,
     });
 
-    enrichSearchPage(ctx, { query, page, size, noMatch, response, searchAfter });
+    enrichSearchPage(ctx, {
+      blankSearch: hasBlankSearch(input),
+      foldNotice,
+      query,
+      page,
+      size,
+      noMatch,
+      response,
+      searchAfter,
+    });
     return page;
   },
 

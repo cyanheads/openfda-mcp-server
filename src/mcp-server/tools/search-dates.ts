@@ -5,7 +5,8 @@
  * @module mcp-server/tools/search-dates
  */
 
-import { isCatalogedDatePath } from '@/mcp-server/tools/field-catalog.js';
+import { isCatalogedDatePath, isCatalogedField } from '@/mcp-server/tools/field-catalog.js';
+import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
 import { type SourceSpan, scanFieldClauses } from '@/mcp-server/tools/search-clauses.js';
 
 const LONGEST_DATE = 10;
@@ -112,4 +113,38 @@ export function shortageDateGroupHint(search: string | undefined): string | unde
   );
   if (!group) return;
   return `Dates inside the ${group.field}:(...) group keep their original format, so write each one YYYY-MM-DD.`;
+}
+
+/**
+ * Empty-result hint when a search carries a valid `M/D/YYYY` date on a field
+ * outside the endpoint's catalog (#145). {@link rewriteSearchDates} only
+ * converts cataloged date fields, so an uncataloged date field's slash date
+ * goes out quoted and never matches openFDA's date index. Returns `undefined`
+ * when `total > 0`, when `search` holds no `/`, or when no uncataloged clause
+ * holds a calendar `M/D/YYYY` value. Linear in `search.length`.
+ */
+export function uncatalogedSlashDateHint(
+  endpoint: string,
+  search: string | undefined,
+  total: number,
+): string | undefined {
+  if (total > 0 || search === undefined || !search.includes('/')) return;
+  for (const { field, value } of scanFieldClauses(search)) {
+    if (isCatalogedField(endpoint, field)) continue;
+    const spans =
+      value.kind === 'term'
+        ? [value.span]
+        : value.kind === 'range'
+          ? value.bounds.map((b) => b.span)
+          : [];
+    for (const span of spans) {
+      const written = search.slice(span.start, span.end);
+      if (!SLASHED_DATE.test(written)) continue;
+      const iso = canonicalSearchDate(written);
+      if (iso === written) continue;
+      const compact = iso.replaceAll('-', '');
+      return `${codeLiteral(field)} is not in this server's date field catalog, so its slash date (${codeLiteral(written)}) was sent as written; if it is an openFDA date field, write it as YYYYMMDD (e.g. ${compact}) or YYYY-MM-DD (e.g. ${iso}).`;
+    }
+  }
+  return;
 }

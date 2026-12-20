@@ -18,12 +18,15 @@ import { nonBlankString } from '@/mcp-server/tools/schema-utils.js';
 import {
   assertSearchDelimitersBalanced,
   findSearchDelimiterFault,
+  foldSmartPunctuation,
   malformedSearchError,
   normalizeSearch,
   phrasePlusHint,
+  prepareSearch,
   SEARCH_REFUSED_CHARACTER,
   SEARCH_WHITESPACE,
   searchExpression,
+  smartPunctuationNotice,
 } from '@/mcp-server/tools/search-expression.js';
 import { linearTiming } from '../../helpers/cpu-timing.js';
 
@@ -514,6 +517,148 @@ describe('the guard refuses each character openFDA refuses (#103)', () => {
   });
 });
 
+describe('smart punctuation folding and contextual refusal (#147)', () => {
+  it('folds curly double quotes always, before + separator normalization', () => {
+    const query = `patient.reaction.reactionmeddrapt:${cp(0x201c)}liver injury${cp(0x201d)}+AND+serious:1`;
+    expect(parse(query)).toBe('patient.reaction.reactionmeddrapt:"liver injury" AND serious:1');
+
+    // A + inside curly quotes is kept as literal data, just like straight quotes.
+    const plusInside = `brand_name.exact:${cp(0x201c)}Bausch + Lomb${cp(0x201d)}+AND+a:b`;
+    expect(parse(plusInside)).toBe('brand_name.exact:"Bausch + Lomb" AND a:b');
+
+    // A + right after a closing curly quote reads as a separator.
+    const plusAfter = `a:${cp(0x201c)}x${cp(0x201d)}+b:y`;
+    expect(parse(plusAfter)).toBe('a:"x" b:y');
+  });
+
+  it('folds curly apostrophes only between two letters', () => {
+    expect(foldSmartPunctuation(`Children${cp(0x2019)}s Motrin`)).toEqual({
+      text: "Children's Motrin",
+      folds: [{ codePoint: 'U+2019', to: "'" }],
+    });
+    expect(foldSmartPunctuation(`O${cp(0x2018)}Brien`)).toEqual({
+      text: "O'Brien",
+      folds: [{ codePoint: 'U+2018', to: "'" }],
+    });
+    // Accented letter adjacent to curly apostrophe still counts as a letter.
+    expect(foldSmartPunctuation(`Caf${cp(0xe9)}${cp(0x2019)}s`).text).toBe(`Caf${cp(0xe9)}'s`);
+
+    // Not between two letters: stays untouched for the refused-character guard.
+    for (const raw of [
+      `reactionmeddrapt:${cp(0x2018)}liver injury${cp(0x2019)}`,
+      `${cp(0x2019)}s`,
+      `s${cp(0x2019)}`,
+      `1${cp(0x2019)}2`,
+      `a${cp(0x2019)} b`,
+    ]) {
+      expect(foldSmartPunctuation(raw)).toEqual({ text: raw, folds: [] });
+    }
+  });
+
+  it.each([0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212])(
+    'folds dash code point %i to "-" between letters or digits and quotes joined terms',
+    (codePoint) => {
+      const dash = cp(codePoint);
+      const query = `recall_number:D${dash}0140${dash}2027`;
+      expect(parse(query)).toBe('recall_number:"D-0140-2027"');
+      const folded = foldSmartPunctuation(query);
+      expect(folded.text).toBe('recall_number:D-0140-2027');
+      expect(folded.folds).toHaveLength(1);
+      expect(folded.folds[0]?.to).toBe('-');
+    },
+  );
+
+  it('leaves dashes outside letter/digit boundaries unfolded', () => {
+    for (const raw of [
+      `${cp(0x2013)}serious:1`,
+      `reason_for_recall:aspirin ${cp(0x2013)} ibuprofen`,
+      `recall_number:D${cp(0x2013)}`,
+      `recall_number:${cp(0x2013)}0140`,
+      `a${cp(0x2013)}${cp(0x2013)}b`,
+    ]) {
+      expect(foldSmartPunctuation(raw)).toEqual({ text: raw, folds: [] });
+    }
+  });
+
+  it('deduplicates folded code points in order of appearance and stays silent on ASCII', () => {
+    const query = `a:${cp(0x201c)}x${cp(0x201d)} AND b:D${cp(0x2013)}0140${cp(0x2013)}2027 AND c:${cp(0x201c)}y${cp(0x201d)}`;
+    const { folds } = foldSmartPunctuation(query);
+    expect(smartPunctuationNotice(folds)).toBe(
+      'Folded smart punctuation to ASCII (U+201C -> ", U+201D -> ", U+2013 -> -).',
+    );
+    expect(
+      smartPunctuationNotice(foldSmartPunctuation('a:"x" AND b:D-0140-2027').folds),
+    ).toBeUndefined();
+  });
+
+  it('refuses single-quoted phrases with straight double-quote advice', () => {
+    const query = `reactionmeddrapt:${cp(0x2018)}liver injury${cp(0x2019)}`;
+    const error = guard(parse(query));
+    expect(error?.data).toMatchObject({ reason: 'malformed_search' });
+    expect(error?.message).toContain('U+2018 at position 18,');
+    expect(error?.message).toContain(
+      'use straight double quotes for a phrase, e.g. "liver injury".',
+    );
+
+    // Unclosed single quote falls back to generic double-quote phrase advice.
+    const unclosed = guard(parse(`reactionmeddrapt:${cp(0x2018)}liver`));
+    expect(unclosed?.message).toContain('use straight double quotes ("...") for a phrase');
+  });
+
+  it('refuses clause-leading dashes with NOT advice and spaced dashes with dash/NOT advice', () => {
+    const leading = guard(parse(`${cp(0x2013)}serious:1`));
+    expect(leading?.data).toMatchObject({ reason: 'malformed_search' });
+    expect(leading?.message).toContain('U+2013 at position 1,');
+    expect(leading?.message).toContain('write NOT serious:1');
+
+    const grouped = guard(parse(`(${cp(0x2013)}serious:1)`));
+    expect(grouped?.message).toContain('U+2013 at position 2,');
+    expect(grouped?.message).toContain('write NOT serious:1');
+
+    const spaced = guard(parse(`reason_for_recall:aspirin ${cp(0x2013)} ibuprofen`));
+    expect(spaced?.data).toMatchObject({ reason: 'malformed_search' });
+    expect(spaced?.message).toContain('U+2013 at position 27,');
+    expect(spaced?.message).toContain('write "-" inside a term or NOT before a clause');
+  });
+
+  it('preserves the 1-based position of a refused character after a fold', () => {
+    const afterQuotes = `a:${cp(0x201c)}x${cp(0x201d)} AND b:${cp(0xe9)}`;
+    const err1 = guard(parse(afterQuotes));
+    expect(err1?.message).toContain(`U+00E9 at position ${afterQuotes.indexOf(cp(0xe9)) + 1},`);
+    expect(err1?.message).toContain('write "e" in its place.');
+
+    const afterDash = `recall_number:D${cp(0x2013)}0140${cp(0x2013)}2027 AND x:${cp(0xe9)}`;
+    const err2 = guard(parse(afterDash));
+    expect(err2?.message).toContain(`U+00E9 at position ${afterDash.indexOf(cp(0xe9)) + 1},`);
+
+    const afterQuotesSingle = `a:${cp(0x201c)}x${cp(0x201d)} AND b:${cp(0x2018)}y${cp(0x2019)}`;
+    const err3 = guard(parse(afterQuotesSingle));
+    expect(err3?.message).toContain(
+      `U+2018 at position ${afterQuotesSingle.indexOf(cp(0x2018)) + 1},`,
+    );
+    expect(err3?.message).toContain('"y"');
+  });
+
+  it('returns search and foldNotice from prepareSearch and stays silent on ASCII', () => {
+    const ctx = createMockContext({ errors: [malformedSearchError] });
+    const folded = prepareSearch(
+      'drug/event',
+      `patient.reaction.reactionmeddrapt:${cp(0x201c)}liver injury${cp(0x201d)}`,
+      ctx,
+    );
+    expect(folded.search).toBe('patient.reaction.reactionmeddrapt:"liver injury"');
+    expect(folded.foldNotice).toBe('Folded smart punctuation to ASCII (U+201C -> ", U+201D -> ").');
+
+    const ascii = prepareSearch(
+      'drug/event',
+      'patient.reaction.reactionmeddrapt:"liver injury"',
+      ctx,
+    );
+    expect(ascii.search).toBe('patient.reaction.reactionmeddrapt:"liver injury"');
+    expect(ascii.foldNotice).toBeUndefined();
+  });
+});
+
 /*
  * An unquoted term of letters and digits joined by hyphens is one Lucene term,
  * which openFDA's analyzer splits into its parts and ORs (#101):
@@ -771,6 +916,8 @@ describe('search scanner timing', { timeout: 0 }, () => {
     ],
     ['hyphenated terms, then one refused character', (n) => `${'a-b '.repeat(n / 4)};`],
     ['a long accepted run, then a non-ASCII character', (n) => `${'a'.repeat(n - 1)}${cp(0xae)}`],
+    ['repeated curly-quoted phrases', (n) => `${cp(0x201c)}ab${cp(0x201d)} `.repeat(n / 5)],
+    ['repeated apostrophes and en dashes', (n) => `a${cp(0x2019)}b${cp(0x2013)}1 `.repeat(n / 6)],
   ];
   const guardContext = createMockContext({ errors: [malformedSearchError] });
   const scanners: [string, (search: string) => unknown][] = [

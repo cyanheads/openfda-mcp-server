@@ -1990,12 +1990,17 @@ describe('openfda_get_drug_label', () => {
       ).toBe(true);
     });
 
-    it('refuses an empty cursor at argument validation', async () => {
-      const result = await runToolContract(getDrugLabelTool, { search, cursor: '' });
+    it('refuses a whitespace-only cursor at argument validation and treats "" as omitted (#148)', async () => {
+      const ws = await runToolContract(getDrugLabelTool, { search, cursor: '   ' });
 
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
+      expect(ws.isError).toBe(true);
+      expect(ws.structuredContent).toMatchObject({ error: { code: -32602 } });
       expect(mockQuery).not.toHaveBeenCalled();
+
+      answerLikeOpenFda(1);
+      const blank = await runToolContract(getDrugLabelTool, { search, cursor: '' });
+      expect(blank.isError).toBeFalsy();
+      expect(mockQuery).toHaveBeenCalledTimes(1);
     });
 
     describe('an outline page read by cursor', () => {
@@ -2247,6 +2252,28 @@ describe('openfda_get_drug_label', () => {
       expect(JSON.stringify(result.structuredContent)).toBe(
         '{"meta":{"total":1,"skip":0,"limit":5,"lastUpdated":"2026-11-20"},"kind":"full","results":[{"openfda":{"brand_name":["Aspirin"],"generic_name":["aspirin"],"manufacturer_name":["Bayer"]},"set_id":"set-a","id":"id-a","effective_time":"20260101","version":"2","warnings":["Short."]}],"totalResults":1,"effectiveQuery":"openfda.brand_name:\\"aspirin\\""}',
       );
+    });
+
+    it('surfaces the sort rewrite notice when the service rewrote sort (#151)', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { total: 1, skip: 0, limit: 5, lastUpdated: '2026-11-20' },
+        results: [record],
+        rewrittenSort: {
+          from: 'openfda.is_original_packager:asc',
+          rewrittenKeys: ['openfda.is_original_packager'],
+          to: 'openfda.is_original_packager.exact:asc',
+        },
+      });
+
+      const result = await runToolContract(getDrugLabelTool, {
+        search,
+        sort: 'openfda.is_original_packager:asc',
+      });
+
+      const expected =
+        'Sorted by "openfda.is_original_packager.exact:asc": openFDA sorts that field only in that form.';
+      expect((result.structuredContent as { notice?: string }).notice).toContain(expected);
+      expect(textOf(result.content, result.content.length - 1)).toContain(expected);
     });
   });
 });

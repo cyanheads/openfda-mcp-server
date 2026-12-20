@@ -18,8 +18,14 @@ import {
   cursorBlockedNotice,
   cursorEndNotice,
 } from '@/mcp-server/tools/pagination-cursor.js';
-import { type PageSize, pageSizeNotice } from '@/mcp-server/tools/schema-utils.js';
+import {
+  blankSearchNotice,
+  type PageSize,
+  pageSizeNotice,
+  sortRewriteNotice,
+} from '@/mcp-server/tools/schema-utils.js';
 import { type ArrayTieRoute, arrayTieNotice } from '@/mcp-server/tools/search-clauses.js';
+import { uncatalogedSlashDateHint } from '@/mcp-server/tools/search-dates.js';
 import { phrasePlusHint } from '@/mcp-server/tools/search-expression.js';
 import { type OpenFdaSpillResult, stagingNotice } from '@/services/openfda/canvas-spill.js';
 import {
@@ -51,7 +57,7 @@ type SearchPage = OversizedRecordFields &
  */
 type PageSource =
   | {
-      response: Pick<OpenFdaResponse, 'meta' | 'results' | 'searchAfterBlocked'>;
+      response: Pick<OpenFdaResponse, 'meta' | 'results' | 'rewrittenSort' | 'searchAfterBlocked'>;
       searchAfter: OpenFdaQueryParams['searchAfter'];
       spill?: never;
     }
@@ -59,6 +65,10 @@ type PageSource =
 
 /** What {@link enrichSearchPage} reads: the call's query and page size, the page, and its source. */
 type SearchPageEnrichment = PageSource & {
+  /** True when the caller supplied an empty `search: ""` that was treated as omitted. */
+  blankSearch?: boolean | undefined;
+  /** Disclosure when smart punctuation in `search` was folded to ASCII. */
+  foldNotice?: string | undefined;
   /** The tool's no-match hint, wrapped by `emptyResultMessage` when the page is empty. */
   noMatch: () => string;
   page: SearchPage;
@@ -74,7 +84,17 @@ type SearchPageEnrichment = PageSource & {
  */
 export function enrichSearchPage(
   ctx: { enrich: Enrich<{ totalResults: number }> },
-  { noMatch, page, query, response, searchAfter, size, spill }: SearchPageEnrichment,
+  {
+    blankSearch,
+    foldNotice,
+    noMatch,
+    page,
+    query,
+    response,
+    searchAfter,
+    size,
+    spill,
+  }: SearchPageEnrichment,
 ): void {
   const { skip, total, totalUnverified } = page.meta;
   ctx.enrich({ totalResults: total });
@@ -88,10 +108,14 @@ export function enrichSearchPage(
       : { kind: 'restage' }
     : { kind: 'restage', byCursor: searchAfter !== undefined };
   const notices = [
+    blankSearchNotice(blankSearch, 'page'),
+    foldNotice,
+    sortRewriteNotice(response?.rewrittenSort ?? spill?.rewrittenSort),
     page.results.length === 0
       ? emptyResultMessage(skip, total, noMatch(), totalUnverified, searchAfter !== undefined)
       : undefined,
     phrasePlusHint(query.search, total),
+    uncatalogedSlashDateHint(query.endpoint, query.search, total),
     pageSizeNotice(size, { ...page, searchAfterBlocked: response?.searchAfterBlocked }) ??
       cursorEndNotice(page, searchAfter),
     response && cursorBlockedNotice(response, query),

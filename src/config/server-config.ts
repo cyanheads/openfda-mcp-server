@@ -18,6 +18,12 @@ const ServerConfigSchema = z.object({
     .describe(
       'Clamp a limit above its endpoint cap to the cap with a notice; false rejects it and advertises the cap as the schema maximum',
     ),
+  blankAsUnset: z
+    .stringbool()
+    .default(true)
+    .describe(
+      'Treat an empty string "" on an optional string or enum input as omitted; false rejects it as a validation error',
+    ),
 
   /* --- DataCanvas (on by default; off with CANVAS_PROVIDER_TYPE=none) --- */
   dataframeDropEnabled: z
@@ -63,6 +69,7 @@ export function getServerConfig(): ServerConfig {
     apiKey: 'OPENFDA_API_KEY',
     baseUrl: 'OPENFDA_BASE_URL',
     clampLimits: 'OPENFDA_CLAMP_LIMITS',
+    blankAsUnset: 'OPENFDA_BLANK_AS_UNSET',
     dataframeDropEnabled: 'OPENFDA_DATAFRAME_DROP_ENABLED',
     mirrorEnabled: 'OPENFDA_MIRROR_ENABLED',
     mirrorPath: 'OPENFDA_MIRROR_PATH',

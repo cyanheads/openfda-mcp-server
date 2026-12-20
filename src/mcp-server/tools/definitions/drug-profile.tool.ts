@@ -27,8 +27,10 @@ import { codeLiteral, recordItem, recordLine, truncate } from '@/mcp-server/tool
 import { nonBlankString } from '@/mcp-server/tools/schema-utils.js';
 import {
   foldDiacritics,
+  foldSmartPunctuation,
   SEARCH_REFUSED_CHARACTER,
   SEARCH_WHITESPACE,
+  smartPunctuationNotice,
 } from '@/mcp-server/tools/search-expression.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 import type { OpenFdaQueryParams } from '@/services/openfda/types.js';
@@ -53,7 +55,7 @@ const REFUSED_RUN = new RegExp(
  * phrase the tool builds holds one.
  */
 export function searchableName(name: string): string {
-  return foldDiacritics(name).replace(REFUSED_RUN, ' ').trim();
+  return foldSmartPunctuation(foldDiacritics(name)).text.replace(REFUSED_RUN, ' ').trim();
 }
 
 /**
@@ -393,7 +395,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
 
   input: z.object({
     drug: nonBlankString().describe(
-      'Drug name to profile — brand or generic (e.g. "metformin", "Humira", "Glucophage"). Resolved once to an FDA identity, each run of whitespace and characters openFDA cannot search (such as ; or ®) read as one space. The Drugs@FDA approval is ranked over this name\'s matches; meta.fanOutKey reports the name the recall and shortage sub-queries searched.',
+      'Drug name to profile — brand or generic (e.g. "metformin", "Humira", "Glucophage"). Resolved once to an FDA identity; accents and smart punctuation fold to ASCII, and other characters openFDA cannot search (such as ; or ®) read as one space. The Drugs@FDA approval is ranked over this name\'s matches; meta.fanOutKey reports the name the recall and shortage sub-queries searched.',
     ),
   }),
   inputAliases: { drug_name: 'drug', name: 'drug' },
@@ -507,12 +509,13 @@ export const drugProfileTool = tool('openfda_drug_profile', {
             classification: z.string().nullable().describe('Recall hazard class (Class I/II/III).'),
             reason: z.string().nullable().describe('Reason for recall (truncated).'),
             recalling_firm: z.string().nullable().describe('Firm conducting the recall.'),
+            product: z.string().nullable().describe('Product description (truncated).'),
             date: z.string().nullable().describe('Recall initiation or report date (YYYYMMDD).'),
           })
           .describe('A single recall or enforcement action.'),
       )
       .describe(
-        'The newest 5 drug/enforcement recall actions whose openfda.generic_name or product_description matches meta.fanOutKey (may be empty); recalls_total counts every match. A recall\'s lots (code_info) and distribution_pattern: openfda_search_recalls with category: drug and search recall_number:"<recall_number>".',
+        'The newest 5 drug/enforcement recall actions whose openfda.generic_name or product_description matches meta.fanOutKey (may be empty); rows can be any firm\'s product of the ingredient, compounded ones included, and recalls_total counts every match. A recall\'s lots (code_info) and distribution_pattern: openfda_search_recalls with category: drug and search recall_number:"<recall_number>".',
       ),
     recalls_total: z
       .number()
@@ -645,14 +648,16 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       .string()
       .optional()
       .describe(
-        'Guidance when the drug could not be resolved, upstream errors degraded the profile, a failed label lookup left another label shown, the shortage matched a longer name, or the approval ranking or shortage counts covered only the first 100 matches. Absent otherwise.',
+        'Guidance when smart punctuation was folded, the drug could not be resolved, upstream errors degraded the profile, a failed label lookup left another label shown, the shortage matched a longer name, or the approval ranking or shortage counts covered only the first 100 matches. Absent otherwise.',
       ),
   },
 
   async handler(input, ctx) {
     const svc = getOpenFdaService();
     // Read once: the phrases, the label ranking, and the fan-out key all use these words.
-    const term = searchableName(input.drug);
+    const folded = foldSmartPunctuation(foldDiacritics(input.drug));
+    const term = folded.text.replace(REFUSED_RUN, ' ').trim();
+    const foldNotice = smartPunctuationNotice(folded.folds);
     /**
      * Guard on searchable content, not on the raw input: a name made only of
      * punctuation survives the schema, and its wordless phrases would return an
@@ -910,6 +915,10 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       classification: (rec.classification as string) ?? null,
       reason: rec.reason_for_recall ? truncate(rec.reason_for_recall as string, 300) : null,
       recalling_firm: (rec.recalling_firm as string) ?? null,
+      product:
+        typeof rec.product_description === 'string' && rec.product_description.length > 0
+          ? truncate(rec.product_description, 300)
+          : null,
       date: (rec.recall_initiation_date as string) ?? (rec.report_date as string) ?? null,
     }));
     // Unknown, not zero, when the recall sub-query failed.
@@ -973,6 +982,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
 
     // `notice` is last-wins, so every condition this call raises is joined into one.
     const notices: string[] = [];
+    if (foldNotice) notices.push(foldNotice);
     if (degraded.length > 0) {
       /**
        * Never attribute an upstream failure to a misspelled drug — say which
@@ -1035,6 +1045,15 @@ export const drugProfileTool = tool('openfda_drug_profile', {
     if (shortage && shortage.total > CANDIDATE_LIMIT) {
       notices.push(
         `Shortage status counts cover the newest ${CANDIDATE_LIMIT} of ${shortage.total} matching records.`,
+      );
+    }
+    if (
+      recalls.length > 0 &&
+      key.toLowerCase() !== termLower &&
+      !recalls.some((r) => r.product?.toLowerCase().includes(termLower))
+    ) {
+      notices.push(
+        `Recalls were searched under fan-out key ${codeLiteral(key)} and none of the listed products names ${codeLiteral(term)}; for recalls naming it specifically, call openfda_search_recalls with category: "drug" and search ${codeLiteral(`product_description:"${termPhrase}"`)}.`,
       );
     }
 
@@ -1153,6 +1172,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         lines.push(
           recordLine`- **Recall number:** ${r.recall_number ?? 'n/a'} · **Status:** ${r.status ?? 'n/a'} · **Classification:** ${r.classification ?? 'n/a'} · **Recalling firm:** ${r.recalling_firm ?? 'n/a'} · **Date:** ${r.date ?? 'n/a'}`,
         );
+        lines.push(recordLine`  **Product:** ${r.product ?? 'n/a'}`);
         lines.push(recordLine`  **Reason:** ${r.reason ?? 'n/a'}`);
       }
     } else {

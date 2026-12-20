@@ -640,19 +640,19 @@ describe('required free-text inputs reject blank values', () => {
   });
 });
 
-// ── Blank optional free-text inputs (#35) ─────────────────────────────────────
+// ── Blank optional free-text inputs (#35, #148) ───────────────────────────────
 
 /**
  * Omitting an optional free-text input is a legitimate mode — an unfiltered
- * browse, an unsorted result set. Supplying a blank one is not:
- * the URL builder drops a falsy parameter and openFDA reads a whitespace-only
- * one as match-all, so a caller who believes it filtered gets the endpoint's
- * whole corpus back with no error and no notice. `.optional()` on
- * `nonBlankString()` keeps omission valid while rejecting a supplied blank at
- * the schema layer, before any upstream request is issued.
+ * browse, an unsorted result set. Supplying a whitespace-only string (`"   "`,
+ * `"\t"`) is still rejected at the schema layer before any upstream request is
+ * issued. Under the default `OPENFDA_BLANK_AS_UNSET=true` (#148), a bare `""`
+ * from a form-filling MCP client is treated as unset (`undefined`) on optional
+ * string inputs without relaxing the advertised JSON Schema; when an operator
+ * sets `OPENFDA_BLANK_AS_UNSET=false`, `""` is rejected too.
  */
-describe('optional free-text inputs reject blank values', () => {
-  const BLANKS = ['', '   ', '\t', '\n  \t'];
+describe('optional free-text inputs handle empty vs whitespace-only blanks (#35, #148)', () => {
+  const WHITESPACE_BLANKS = ['   ', '\t', '\n  \t'];
 
   /** Tool label, its input schema, a minimal valid base input, and the optional free-text fields on it. */
   const cases: Array<
@@ -701,7 +701,12 @@ describe('optional free-text inputs reject blank values', () => {
 
   for (const [label, schema, base, fields] of cases) {
     for (const field of fields) {
-      it.each(BLANKS)(`${label}.${field} rejects %j`, (blank) => {
+      it(`${label}.${field} treats "" as unset by default (#148)`, () => {
+        const parsed = schema.parse({ ...base, [field]: '' }) as Record<string, unknown>;
+        expect(parsed[field]).toBeUndefined();
+      });
+
+      it.each(WHITESPACE_BLANKS)(`${label}.${field} still rejects whitespace %j`, (blank) => {
         expect(() => schema.parse({ ...base, [field]: blank })).toThrow();
       });
 
@@ -718,10 +723,30 @@ describe('optional free-text inputs reject blank values', () => {
     });
   }
 
+  it('treats "" as unset on optional enum inputs (interval, endpoint, dataset) (#148)', () => {
+    expect(
+      countValuesTool.input.parse({ endpoint: 'drug/event', count: 'receivedate', interval: '' })
+        .interval,
+    ).toBeUndefined();
+    expect(searchRecallsTool.input.parse({ category: 'drug', endpoint: '' }).endpoint).toBe(
+      'enforcement',
+    );
+    expect(searchDrugApprovalsTool.input.parse({ dataset: '' }).dataset).toBe('drugsfda');
+    expect(lookupNdcTool.input.parse({ search: 'aspirin', dataset: '' }).dataset).toBe('ndc');
+
+    // Whitespace-only strings are still rejected on enum inputs.
+    expect(() =>
+      countValuesTool.input.parse({ endpoint: 'drug/event', count: 'receivedate', interval: ' ' }),
+    ).toThrow();
+    expect(() => searchRecallsTool.input.parse({ category: 'drug', endpoint: ' ' })).toThrow();
+    expect(() => searchDrugApprovalsTool.input.parse({ dataset: ' ' })).toThrow();
+    expect(() => lookupNdcTool.input.parse({ search: 'aspirin', dataset: ' ' })).toThrow();
+  });
+
   // Omission stays valid and the constraint stays visible: the optional fields
   // carry minLength + pattern without joining `required`.
   it('advertises the constraint on optional inputs without making them required', () => {
-    const schema = z.toJSONSchema(searchRecallsTool.input) as {
+    const schema = z.toJSONSchema(searchRecallsTool.input, { io: 'input' }) as {
       properties: Record<string, { minLength?: number; pattern?: string }>;
       required?: string[];
     };
@@ -738,13 +763,16 @@ describe('optional free-text inputs reject blank values', () => {
 /**
  * Every `canvas_id` input is declared with the framework's `CanvasIdSchema`, the
  * shape the canvas registry mints (10 URL-safe characters). A value that could
- * never be an id — blank, the wrong length, a stray character — is rejected at
- * argument validation with the pattern advertised in `inputSchema`, instead of
- * reaching the registry and failing there as an expired canvas.
+ * never be an id — blank on a required input, whitespace, the wrong length, a
+ * stray character — is rejected at argument validation with the pattern
+ * advertised in `inputSchema`, instead of reaching the registry and failing
+ * there as an expired canvas. Optional `canvas_id` treats bare `""` as unset
+ * under the default `OPENFDA_BLANK_AS_UNSET=true` (#148).
  */
 describe('canvas_id inputs take the minted canvas-id shape', () => {
   const VALID_ID = 'cv_abc1234';
-  const NOT_AN_ID = ['', '   ', 'cv_abc123', 'cv_abc12345', 'cv abc123', 'cv_abc123!'];
+  const NOT_AN_ID_REQUIRED = ['', '   ', 'cv_abc123', 'cv_abc12345', 'cv abc123', 'cv_abc123!'];
+  const NOT_AN_ID_OPTIONAL = ['   ', 'cv_abc123', 'cv_abc12345', 'cv abc123', 'cv_abc123!'];
 
   /** Tool label, its input schema, a minimal valid base input, and whether canvas_id is required. */
   const cases: Array<[string, { parse: (value: unknown) => unknown }, object, boolean]> = [
@@ -771,9 +799,18 @@ describe('canvas_id inputs take the minted canvas-id shape', () => {
   });
 
   for (const [label, schema, base, required] of cases) {
-    it.each(NOT_AN_ID)(`${label}.canvas_id rejects %j`, (value) => {
+    const rejected = required ? NOT_AN_ID_REQUIRED : NOT_AN_ID_OPTIONAL;
+    it.each(rejected)(`${label}.canvas_id rejects %j`, (value) => {
       expect(() => schema.parse({ ...base, canvas_id: value })).toThrow();
     });
+
+    if (!required) {
+      it(`${label}.canvas_id treats "" as unset by default (#148)`, () => {
+        expect(
+          (schema.parse({ ...base, canvas_id: '' }) as { canvas_id?: string }).canvas_id,
+        ).toBeUndefined();
+      });
+    }
 
     it(`${label}.canvas_id accepts a minted-shape id`, () => {
       expect(schema.parse({ ...base, canvas_id: VALID_ID })).toMatchObject({
@@ -788,7 +825,7 @@ describe('canvas_id inputs take the minted canvas-id shape', () => {
   }
 
   it('advertises the id pattern without making an optional canvas_id required', () => {
-    const schema = z.toJSONSchema(searchRecallsTool.input) as {
+    const schema = z.toJSONSchema(searchRecallsTool.input, { io: 'input' }) as {
       properties: Record<string, { pattern?: string }>;
       required?: string[];
     };

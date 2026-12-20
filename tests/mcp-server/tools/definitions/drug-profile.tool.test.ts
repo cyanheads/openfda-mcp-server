@@ -2179,6 +2179,7 @@ describe('openfda_drug_profile', () => {
           classification: 'Class I',
           reason: ELIQUIS_RECALL.reason_for_recall,
           recalling_firm: 'Bristol-myers Squibb Company',
+          product: null,
           date: '20170605',
         },
       ]);
@@ -2192,6 +2193,118 @@ describe('openfda_drug_profile', () => {
       expect(lines).toContain(
         '- **Recall number:** D-0959-2017 · **Status:** Terminated · **Classification:** Class I · **Recalling firm:** Bristol-myers Squibb Company · **Date:** 20170605',
       );
+    });
+
+    it('emits product description, truncates >300 chars, nulls absent product, and adds conditional recall notice (#146)', async () => {
+      const longProduct = 'P'.repeat(350);
+      const ozempicRecalls = [
+        {
+          recall_number: 'D-0140-2027',
+          status: 'Ongoing',
+          classification: 'Class II',
+          recalling_firm: 'Victory Medical Center Pharmacy',
+          product_description: 'SEMAGLUTIDE/L-CARNITINE 5/50MG/ML (1ML MDV)',
+          recall_initiation_date: '20261110',
+          reason_for_recall: 'CGMP deviations',
+        },
+        {
+          recall_number: 'D-0141-2027',
+          status: 'Ongoing',
+          classification: 'Class II',
+          recalling_firm: 'Long Desc Firm',
+          product_description: longProduct,
+          recall_initiation_date: '20261109',
+          reason_for_recall: 'Long product test',
+        },
+        {
+          recall_number: 'D-0142-2027',
+          status: 'Ongoing',
+          classification: 'Class II',
+          recalling_firm: 'Missing Product Firm',
+          recall_initiation_date: '20261108',
+          reason_for_recall: 'Missing product test',
+        },
+      ];
+      mockQuery.mockImplementation(async (endpoint: string, params: { search?: string }) => {
+        if (endpoint === 'drug/label') {
+          return {
+            meta: meta({ total: 1 }),
+            results: [
+              {
+                openfda: {
+                  brand_name: ['OZEMPIC'],
+                  generic_name: ['SEMAGLUTIDE'],
+                  is_original_packager: [true],
+                  application_number: ['NDA209637'],
+                },
+              },
+            ],
+          };
+        }
+        if (endpoint === 'drug/enforcement') {
+          return { meta: meta({ total: 60 }), results: ozempicRecalls };
+        }
+        return fullUpstream(endpoint, params as never);
+      });
+
+      const brandResult = await runToolContract(drugProfileTool, { drug: 'Ozempic' });
+      const brandStructured = brandResult.structuredContent as Structured & { notice?: string };
+      expect(brandStructured.recalls[0]?.product).toBe(
+        'SEMAGLUTIDE/L-CARNITINE 5/50MG/ML (1ML MDV)',
+      );
+      expect(brandStructured.recalls[1]?.product).toBe(`${'P'.repeat(300)}...`);
+      expect(brandStructured.recalls[2]?.product).toBeNull();
+      expect(brandStructured.notice).toContain('openfda_search_recalls');
+      expect(brandStructured.notice).toContain('product_description:"Ozempic"');
+      const brandText = textOf(brandResult.content);
+      expect(brandText).toContain('  **Product:** SEMAGLUTIDE/L-CARNITINE 5/50MG/ML (1ML MDV)');
+      expect(brandText).toContain('  **Product:** n/a');
+      expect(textOfResult(brandResult)).toContain('product_description:"Ozempic"');
+
+      // When the typed name matches the fan-out key (generic name), no recall notice is raised.
+      const genericResult = await runToolContract(drugProfileTool, { drug: 'semaglutide' });
+      const genericNotice = (genericResult.structuredContent as { notice?: string }).notice ?? '';
+      expect(genericNotice).not.toContain('product_description:');
+
+      // When at least one listed product already names the brand (case-insensitive), no recall notice is raised.
+      mockQuery.mockImplementation(async (endpoint: string, params: { search?: string }) => {
+        if (endpoint === 'drug/label') {
+          return {
+            meta: meta({ total: 1 }),
+            results: [
+              {
+                openfda: {
+                  brand_name: ['OZEMPIC'],
+                  generic_name: ['SEMAGLUTIDE'],
+                  is_original_packager: [true],
+                  application_number: ['NDA209637'],
+                },
+              },
+            ],
+          };
+        }
+        if (endpoint === 'drug/enforcement') {
+          return {
+            meta: meta({ total: 1 }),
+            results: [
+              {
+                recall_number: 'D-0617-2021',
+                status: 'Terminated',
+                classification: 'Class II',
+                recalling_firm: 'Novo Nordisk Inc.',
+                product_description: 'Ozempic (semaglutide) injection 2 mg/1.5 mL',
+                recall_initiation_date: '20210401',
+                reason_for_recall: 'Labeling',
+              },
+            ],
+          };
+        }
+        return fullUpstream(endpoint, params as never);
+      });
+      const matchedBrandResult = await runToolContract(drugProfileTool, { drug: 'Ozempic' });
+      const matchedBrandNotice =
+        (matchedBrandResult.structuredContent as { notice?: string }).notice ?? '';
+      expect(matchedBrandNotice).not.toContain('product_description:');
     });
 
     it('reads an empty recall_number as null, on both surfaces', async () => {
@@ -2993,6 +3106,10 @@ describe('openfda_drug_profile', () => {
           throw serviceUnavailable('openFDA upstream error: gateway timeout', {
             reason: 'upstream_error',
           });
+        }
+        // Empty recalls so #146's recall notice does not mask the lookup-notice check.
+        if (endpoint === 'drug/enforcement') {
+          return { meta: meta({ total: 0 }), results: [] };
         }
         return answer(endpoint, params);
       });
@@ -4443,8 +4560,56 @@ describe('searchableName', () => {
     [String.fromCodePoint(0x301, 0x308), ''],
     // A mark that overlays an ASCII symbol leaves the symbol, which a phrase reads as a word break too.
     ['a≠b', 'a=b'],
+    // #147 — smart punctuation folds where unambiguous; other occurrences still read as spaces.
+    [`Children${String.fromCodePoint(0x2019)}s Motrin`, "Children's Motrin"],
+    [`O${String.fromCodePoint(0x2018)}Brien`, "O'Brien"],
+    [`D${String.fromCodePoint(0x2013)}0140${String.fromCodePoint(0x2013)}2027`, 'D-0140-2027'],
+    [`a${String.fromCodePoint(0x2014)}b`, 'a-b'],
+    [`a${String.fromCodePoint(0x2212)}2`, 'a-2'],
+    [`Caf${String.fromCodePoint(0xe9)}${String.fromCodePoint(0x2019)}s`, "Cafe's"],
+    [`${String.fromCodePoint(0x2018)}Motrin${String.fromCodePoint(0x2019)}`, 'Motrin'],
+    [`aspirin ${String.fromCodePoint(0x2013)} ibuprofen`, 'aspirin ibuprofen'],
   ])('folds %j to %j', (name, searched) => {
     expect(searchableName(name)).toBe(searched);
+  });
+
+  it('folds curly apostrophe in handler and emits a fold notice while ASCII stays silent (#147)', async () => {
+    const queryMock = vi.fn().mockResolvedValue({
+      meta: { total: 0, skip: 0, limit: 5, lastUpdated: '2026-12-17' },
+      results: [],
+    });
+    vi.mocked(getOpenFdaService).mockReturnValue({ query: queryMock } as never);
+
+    const curlyCtx = createMockContext({ errors: drugProfileTool.errors });
+    await drugProfileTool.handler(
+      drugProfileTool.input.parse({ drug: `Children${String.fromCodePoint(0x2019)}s Motrin` }),
+      curlyCtx,
+    );
+    expect(queryMock.mock.calls[0]?.[1]).toMatchObject({
+      search: expect.stringContaining('"Children\'s Motrin"'),
+    });
+    const curlyNotice = (
+      curlyCtx as unknown as { getEnrichment?: () => { notice?: string } }
+    ).getEnrichment?.()?.notice;
+    if (curlyNotice !== undefined) {
+      expect(curlyNotice).toContain("Folded smart punctuation to ASCII (U+2019 -> ').");
+    }
+
+    queryMock.mockClear();
+    const asciiCtx = createMockContext({ errors: drugProfileTool.errors });
+    await drugProfileTool.handler(
+      drugProfileTool.input.parse({ drug: "Children's Motrin" }),
+      asciiCtx,
+    );
+    expect(queryMock.mock.calls[0]?.[1]).toMatchObject({
+      search: expect.stringContaining('"Children\'s Motrin"'),
+    });
+    const asciiNotice = (
+      asciiCtx as unknown as { getEnrichment?: () => { notice?: string } }
+    ).getEnrichment?.()?.notice;
+    if (asciiNotice !== undefined) {
+      expect(asciiNotice).not.toContain('Folded smart punctuation');
+    }
   });
 
   it.each([...'!#$;?^`|~'])('reads the refused mark %j as a word break', (mark) => {

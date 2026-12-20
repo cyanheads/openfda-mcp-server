@@ -58,8 +58,10 @@ import {
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
+  hasBlankSearch,
   limitAboveCapError,
   notSortableError,
+  optionalSortExpression,
   pageLimitBy,
   pageMetaOutput,
   paginationLimitReachedError,
@@ -68,16 +70,15 @@ import {
   searchNoticeField,
   skipInput,
   sortDescription,
-  sortExpression,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
 import {
   malformedSearchError,
+  optionalSearchInput,
   prepareSearch,
   SEARCH_SYNTAX_NOTE,
-  searchExpression,
 } from '@/mcp-server/tools/search-expression.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import {
@@ -274,16 +275,12 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
     category: z
       .enum(CATEGORIES)
       .describe('Product category — each has different field schemas in the response'),
-    search: searchExpression()
-      .optional()
-      .describe(
-        `openFDA search query, e.g. patient.drug.medicinalproduct:"aspirin", patient.reaction.reactionmeddrapt:"nausea" AND serious:"1". Omit both search and sort to browse the newest reports first. ${SEARCH_SYNTAX_NOTE}`,
-      ),
-    sort: sortExpression()
-      .optional()
-      .describe(
-        `${sortDescription({ newest: NEWEST_FIRST_NOTE })} Sortable date fields are category-specific: drug → receivedate (or receiptdate), food → date_created (or date_started), device → date_received (or date_of_event), cosmetic → initial_received_date (or latest_received_date).`,
-      ),
+    search: optionalSearchInput('openfda_search_adverse_events').describe(
+      `openFDA search query, e.g. patient.drug.medicinalproduct:"aspirin", patient.reaction.reactionmeddrapt:"nausea" AND serious:"1". Omit both search and sort to browse the newest reports first. ${SEARCH_SYNTAX_NOTE}`,
+    ),
+    sort: optionalSortExpression('openfda_search_adverse_events').describe(
+      `${sortDescription({ newest: NEWEST_FIRST_NOTE })} Sortable date fields are category-specific: drug → receivedate (or receiptdate), food → date_created (or date_started), device → date_received (or date_of_event), cosmetic → initial_received_date (or latest_received_date).`,
+    ),
     limit: pageLimitBy(
       'category',
       [
@@ -354,7 +351,7 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
     assertSkipWithinCeiling(input.skip, ctx);
 
     const endpoint = `${input.category}/event` as const;
-    const search = prepareSearch(endpoint, input.search, ctx);
+    const { search, foldNotice } = prepareSearch(endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, endpoint, ctx);
     const query: CursorQuery = {
       endpoint,
@@ -389,7 +386,15 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
         ctx,
       });
       const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { query, page: staged, size, noMatch, spill });
+      enrichSearchPage(ctx, {
+        blankSearch: hasBlankSearch(input),
+        foldNotice,
+        query,
+        page: staged,
+        size,
+        noMatch,
+        spill,
+      });
       return staged;
     }
 
@@ -417,7 +422,16 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
       returned: page.results.length,
     });
 
-    enrichSearchPage(ctx, { query, page, size, noMatch, response, searchAfter });
+    enrichSearchPage(ctx, {
+      blankSearch: hasBlankSearch(input),
+      foldNotice,
+      query,
+      page,
+      size,
+      noMatch,
+      response,
+      searchAfter,
+    });
     return page;
   },
 

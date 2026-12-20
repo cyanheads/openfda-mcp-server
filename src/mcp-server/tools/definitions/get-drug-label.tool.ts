@@ -45,6 +45,7 @@ import {
   nonBlankString,
   notSortableError,
   OPENFDA_MAX_SKIP,
+  optionalSortExpression,
   PAGE_SIZES,
   PAST_CEILING_ROUTE,
   pageLimit,
@@ -55,15 +56,16 @@ import {
   resolvePageSize,
   skipInput,
   sortDescription,
-  sortExpression,
+  sortRewriteNotice,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
+import { uncatalogedSlashDateHint } from '@/mcp-server/tools/search-dates.js';
 import {
   malformedSearchError,
   phrasePlusHint,
   prepareSearch,
   SEARCH_SYNTAX_NOTE,
-  searchExpression,
+  searchInput,
 } from '@/mcp-server/tools/search-expression.js';
 import {
   createFootnoteSequence,
@@ -328,12 +330,12 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
   annotations: { readOnlyHint: true },
 
   input: z.object({
-    search: searchExpression().describe(
+    search: searchInput().describe(
       `Label query, e.g. openfda.brand_name:"aspirin", openfda.generic_name:"metformin", openfda.manufacturer_name:"pfizer". set_id with an SPL UUID from earlier results fetches that product's label, in its current revision only (openFDA serves no earlier ones). A brand search also matches repackagers' copies: to keep the original packager's label, add AND openfda.is_original_packager:true (several or none can remain), or take identity.spl_set_id from openfda_drug_profile. ${SEARCH_SYNTAX_NOTE}`,
     ),
-    sort: sortExpression()
-      .optional()
-      .describe(sortDescription({ example: 'effective_time:desc' })),
+    sort: optionalSortExpression('openfda_get_drug_label').describe(
+      sortDescription({ example: 'effective_time:desc' }),
+    ),
     limit: pageLimit(
       ENDPOINT,
       'Labels per page. A sections selection costs its size summed across every label on the page, so lower this before widening one.',
@@ -420,7 +422,7 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    const search = prepareSearch(ENDPOINT, input.search, ctx);
+    const { search, foldNotice } = prepareSearch(ENDPOINT, input.search, ctx);
     const size = resolvePageSize(input.limit, ENDPOINT, ctx);
     const query: CursorQuery = { endpoint: ENDPOINT, search, sort: input.sort };
     const searchAfter = resolveCursor(input, query, ctx);
@@ -458,10 +460,11 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
     if (response.results.length === 0) {
       const fieldHint = formatFieldHint('drug/label');
       const plusHint = phrasePlusHint(search, response.meta.total);
+      const slashHint = uncatalogedSlashDateHint(ENDPOINT, search, response.meta.total);
       pageLead = emptyResultMessage(
         response.meta.skip,
         response.meta.total,
-        `No labels matched search: ${codeLiteral(search)}. Try broader terms or check field names (e.g. openfda.brand_name, openfda.generic_name, openfda.manufacturer_name). openFDA fills the openfda block only on labels it linked to a product, so when an openfda field finds nothing, search the label's own product text with spl_product_data_elements (e.g. spl_product_data_elements:"lisinopril"). ${fieldHint}${plusHint ? ` ${plusHint}` : ''}`,
+        `No labels matched search: ${codeLiteral(search)}. Try broader terms or check field names (e.g. openfda.brand_name, openfda.generic_name, openfda.manufacturer_name). openFDA fills the openfda block only on labels it linked to a product, so when an openfda field finds nothing, search the label's own product text with spl_product_data_elements (e.g. spl_product_data_elements:"lisinopril"). ${fieldHint}${plusHint ? ` ${plusHint}` : ''}${slashHint ? ` ${slashHint}` : ''}`,
         response.meta.totalUnverified,
         searchAfter !== undefined,
       );
@@ -470,6 +473,8 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
     }
     /** Page guidance, joined with the section or outline guidance below (`notice` is last-wins). */
     const pageNotice = [
+      foldNotice,
+      sortRewriteNotice(response.rewrittenSort),
       pageLead,
       pageSizeNotice(size, page) ?? cursorEndNotice(page, searchAfter),
       cursorBlockedNotice(response, query),

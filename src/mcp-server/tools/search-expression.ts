@@ -7,7 +7,7 @@
 import type { TypedFail } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
-import { nonBlankString } from '@/mcp-server/tools/schema-utils.js';
+import { blankAsUnset, nonBlankString } from '@/mcp-server/tools/schema-utils.js';
 import { delimiterAt, joinedTermEnd, startsField } from '@/mcp-server/tools/search-clauses.js';
 import { rewriteSearchDates } from '@/mcp-server/tools/search-dates.js';
 
@@ -66,32 +66,200 @@ export function foldDiacritics(text: string): string {
   return text.normalize('NFD').replace(COMBINING_MARK, '');
 }
 
+/** Code points folded to ASCII by {@link foldSmartPunctuation}. */
+const SMART_PUNCTUATION = /[\u2010-\u2015\u2018\u2019\u201C\u201D\u2212]/;
+
+/** Smart single quotation marks (curly apostrophes / single quotes). */
+const SMART_SINGLE_QUOTE = /[\u2018\u2019]/;
+
+/** Unicode dashes and minus sign that can stand for ASCII `-`. */
+const SMART_DASH = /[\u2010-\u2015\u2212]/;
+
+/** Printable ASCII (U+0020–U+007E), used to keep refused-character advice ASCII-only. */
+const PRINTABLE_ASCII = /^[\x20-\x7e]+$/;
+
+/** Any Unicode letter, for distinguishing a mid-word apostrophe from a single quote. */
+const UNICODE_LETTER = /\p{L}/u;
+
+/** Any Unicode letter or ASCII digit, for distinguishing an in-term dash from punctuation. */
+const UNICODE_LETTER_OR_DIGIT = /[0-9\p{L}]/u;
+
+/** One typographic code point folded to its ASCII equivalent. */
+export interface SmartPunctuationFold {
+  codePoint: string;
+  to: '"' | "'" | '-';
+}
+
+/** Format a single Unicode code point as `U+XXXX`. */
+function formatCodePoint(codePoint: number): string {
+  return `U+${codePoint.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+/** The Unicode character immediately before UTF-16 index `i`, surrogate-pair safe. */
+function prevUnicodeChar(text: string, i: number): string {
+  if (i <= 0) return '';
+  const prev = text.charCodeAt(i - 1);
+  if (prev >= 0xdc00 && prev <= 0xdfff && i >= 2) {
+    const lead = text.charCodeAt(i - 2);
+    if (lead >= 0xd800 && lead <= 0xdbff) return text.slice(i - 2, i);
+  }
+  return text[i - 1] ?? '';
+}
+
+/** The Unicode character immediately after UTF-16 index `i`, surrogate-pair safe. */
+function nextUnicodeChar(text: string, i: number): string {
+  if (i + 1 >= text.length) return '';
+  const next = text.charCodeAt(i + 1);
+  if (next >= 0xd800 && next <= 0xdbff && i + 2 < text.length) {
+    const trail = text.charCodeAt(i + 2);
+    if (trail >= 0xdc00 && trail <= 0xdfff) return text.slice(i + 1, i + 3);
+  }
+  return text[i + 1] ?? '';
+}
+
+/**
+ * Fold typographic smart punctuation to the ASCII character it stands for where
+ * its position allows one reading, keeping UTF-16 string length 1-for-1 so
+ * error positions in later checks stay exact:
+ *
+ * - U+201C, U+201D → `"` always (curly double quotes)
+ * - U+2018, U+2019 → `'` between two letters (apostrophe, e.g. `Children’s`)
+ * - U+2010–U+2015, U+2212 → `-` between two letters or digits (e.g. `D–0140–2027`)
+ *
+ * Occurrences in other positions (single-quoted phrases, clause-leading dashes,
+ * spaced dashes) are left untouched for the caller's handler to refuse or space.
+ */
+export function foldSmartPunctuation(text: string): {
+  folds: SmartPunctuationFold[];
+  text: string;
+} {
+  if (!SMART_PUNCTUATION.test(text)) return { folds: [], text };
+  const folds: SmartPunctuationFold[] = [];
+  const seen = new Set<number>();
+  let out = '';
+  let copiedTo = 0;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    let to: '"' | "'" | '-' | undefined;
+    if (code === 0x201c || code === 0x201d) {
+      to = '"';
+    } else if (code === 0x2018 || code === 0x2019) {
+      if (
+        UNICODE_LETTER.test(prevUnicodeChar(text, i)) &&
+        UNICODE_LETTER.test(nextUnicodeChar(text, i))
+      ) {
+        to = "'";
+      }
+    } else if ((code >= 0x2010 && code <= 0x2015) || code === 0x2212) {
+      if (
+        UNICODE_LETTER_OR_DIGIT.test(prevUnicodeChar(text, i)) &&
+        UNICODE_LETTER_OR_DIGIT.test(nextUnicodeChar(text, i))
+      ) {
+        to = '-';
+      }
+    }
+    if (to === undefined) continue;
+    if (!seen.has(code)) {
+      seen.add(code);
+      folds.push({ codePoint: formatCodePoint(code), to });
+    }
+    out += text.slice(copiedTo, i) + to;
+    copiedTo = i + 1;
+  }
+
+  return { folds, text: copiedTo === 0 ? text : out + text.slice(copiedTo) };
+}
+
+/**
+ * Notice naming every typographic code point folded to ASCII, in order of first
+ * appearance, or `undefined` when nothing was folded. Uses only ASCII code-point
+ * labels so non-ASCII characters never enter notices.
+ */
+export function smartPunctuationNotice(folds: readonly SmartPunctuationFold[]): string | undefined {
+  if (folds.length === 0) return;
+  const list = folds.map((fold) => `${fold.codePoint} -> ${fold.to}`).join(', ');
+  return `Folded smart punctuation to ASCII (${list}).`;
+}
+
+/** Extract a printable-ASCII clause token immediately after a leading smart dash, if safe to echo. */
+function extractExclusionClause(rest: string): string | undefined {
+  if (rest.length === 0 || /[\s)]/.test(rest[0] ?? '')) return undefined;
+  let i = 0;
+  let inQuote = false;
+  while (i < rest.length && i <= 80) {
+    const ch = rest[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = !inQuote;
+      i += 1;
+      continue;
+    }
+    if (!inQuote && (ch === undefined || /[\s)]/.test(ch))) break;
+    i += 1;
+  }
+  if (inQuote || i === 0 || i > 80) return undefined;
+  const clause = rest.slice(0, i);
+  if (
+    !/^[A-Za-z0-9_"]/.test(clause) ||
+    !PRINTABLE_ASCII.test(clause) ||
+    SEARCH_REFUSED_CHARACTER.test(clause)
+  ) {
+    return undefined;
+  }
+  return clause;
+}
+
 /**
  * The `malformed_search` message for a refused `character` at `index`. A
  * printable ASCII mark is quoted as itself; any other character is named only by
  * its code point, so an invisible or direction-changing one never lands in the
  * message. The position counts from 1, and is exact in the caller's text:
  * everything before the first refused character is printable ASCII or
- * whitespace, one UTF-16 unit each, and {@link searchExpression} keeps a query
- * holding one at its own length.
+ * whitespace (including any 1-for-1 smart-punctuation folds), one UTF-16 unit
+ * each, and {@link searchExpression} keeps a query holding one at its own length.
  *
  * A character whose canonical decomposition, combining marks dropped, is ASCII
  * letters (`é` → `e`, `Å` → `A`) is advised as that spelling: openFDA stores such
- * names unaccented, so a space or nothing in its place matches no record. The
- * spelling is ASCII letters only, so nothing invisible reaches the message
- * there either. Every other character keeps the remove-or-space advice.
+ * names unaccented, so a space or nothing in its place matches no record.
+ * Unfolded smart single quotes advise straight double quotes for a phrase, and
+ * unfolded smart dashes advise `NOT <clause>` or `-` inside a term. Every other
+ * character keeps the remove-or-space advice.
  */
-function refusedCharacterMessage(character: string, index: number): string {
+function refusedCharacterMessage(character: string, index: number, search: string): string {
   const printable = character >= ' ' && character <= '~';
-  const name = printable
-    ? `"${character}"`
-    : `U+${character.codePointAt(0)?.toString(16).toUpperCase().padStart(4, '0')}`;
+  const name = printable ? `"${character}"` : formatCodePoint(character.codePointAt(0) ?? 0);
   const plain = foldDiacritics(character);
-  const advice = printable
-    ? (REFUSED_CHARACTER_ADVICE.get(character) ?? 'Remove it or put a space in its place.')
-    : ASCII_LETTERS.test(plain)
-      ? `openFDA accepts only printable ASCII in a query: write "${plain}" in its place.`
-      : 'openFDA accepts only printable ASCII in a query: remove it or put a space in its place.';
+  let advice: string;
+  if (printable) {
+    advice = REFUSED_CHARACTER_ADVICE.get(character) ?? 'Remove it or put a space in its place.';
+  } else if (ASCII_LETTERS.test(plain)) {
+    advice = `openFDA accepts only printable ASCII in a query: write "${plain}" in its place.`;
+  } else if (SMART_SINGLE_QUOTE.test(character)) {
+    const rest = search.slice(index + 1);
+    const closeOffset = rest.search(SMART_SINGLE_QUOTE);
+    const span = closeOffset > 0 && closeOffset <= 80 ? rest.slice(0, closeOffset) : undefined;
+    advice =
+      span !== undefined &&
+      PRINTABLE_ASCII.test(span) &&
+      !span.includes('"') &&
+      !SEARCH_REFUSED_CHARACTER.test(span)
+        ? `openFDA accepts only printable ASCII in a query: use straight double quotes for a phrase, e.g. "${span}".`
+        : 'openFDA accepts only printable ASCII in a query: use straight double quotes ("...") for a phrase, or remove it.';
+  } else if (SMART_DASH.test(character)) {
+    const atClauseStart = index === 0 || /[\s(]/.test(search[index - 1] ?? '');
+    const clause = atClauseStart ? extractExclusionClause(search.slice(index + 1)) : undefined;
+    advice =
+      clause !== undefined
+        ? `openFDA accepts only printable ASCII in a query: to exclude a clause, write NOT ${clause} (or use "-" inside a term).`
+        : 'openFDA accepts only printable ASCII in a query: write "-" inside a term or NOT before a clause to exclude it.';
+  } else {
+    advice =
+      'openFDA accepts only printable ASCII in a query: remove it or put a space in its place.';
+  }
   return `Search query holds ${name} at position ${index + 1}, a character openFDA refuses anywhere in a query, quoted or escaped. ${advice}`;
 }
 
@@ -262,7 +430,7 @@ export function assertSearchDelimitersBalanced(
   if (search === undefined) return;
   const refused = SEARCH_REFUSED_CHARACTER.exec(search);
   if (refused) {
-    throw ctx.fail('malformed_search', refusedCharacterMessage(refused[0], refused.index));
+    throw ctx.fail('malformed_search', refusedCharacterMessage(refused[0], refused.index, search));
   }
   const fault = findSearchDelimiterFault(search);
   if (!fault) return;
@@ -477,11 +645,36 @@ function quoteJoinedTerms(search: string): string {
   return out + search.slice(copiedTo);
 }
 
+/**
+ * Length-preserving pre-pass over a caller's `search`: spaces refused whitespace,
+ * folds unambiguous smart punctuation to ASCII, and turns URL-form `+`
+ * separators into spaces. Every rewrite is 1-for-1 in UTF-16 units so any
+ * refused-character position reported later stays exact.
+ */
+function preprocessSearch(search: string): { folds: SmartPunctuationFold[]; search: string } {
+  const spaced = search.replace(EVERY_WHITESPACE, ' ');
+  const { folds, text: folded } = foldSmartPunctuation(spaced);
+  return { folds, search: normalizeSearchSeparators(folded) };
+}
+
 /** Keep character positions intact until the endpoint is known. */
 export function searchExpression() {
-  return nonBlankString().overwrite((search) =>
-    normalizeSearchSeparators(search.replace(EVERY_WHITESPACE, ' ')),
-  );
+  return nonBlankString().overwrite((search) => preprocessSearch(search).search);
+}
+
+/**
+ * Required `search` input for tools whose handler runs {@link prepareSearch},
+ * keeping the caller's raw text intact so {@link prepareSearch} can report any
+ * smart-punctuation folds without hidden state while advertising the same JSON
+ * Schema as {@link searchExpression}.
+ */
+export function searchInput() {
+  return nonBlankString();
+}
+
+/** Optional {@link searchInput} wrapped with {@link blankAsUnset}. */
+export function optionalSearchInput(tool?: string) {
+  return blankAsUnset(nonBlankString().optional(), { field: 'search', tool });
 }
 
 /** Length-changing rewrites must leave refused characters at their original positions. */
@@ -490,26 +683,33 @@ export function normalizeSearch(endpoint: string, search: string): string {
   return quoteJoinedTerms(rewriteSearchDates(endpoint, search));
 }
 
+/** Prepared `search` filter and any smart-punctuation fold notice for the call. */
+export interface PreparedSearch<T extends string | undefined = string | undefined> {
+  foldNotice?: string | undefined;
+  search: T;
+}
+
 /** The single caller filter for the service, cursor binding, staging, and notices. */
 export function prepareSearch(
   endpoint: string,
   search: string,
   ctx: MalformedSearchContext,
-): string;
+): PreparedSearch<string>;
 export function prepareSearch(
   endpoint: string,
   search: string | undefined,
   ctx: MalformedSearchContext,
-): string | undefined;
+): PreparedSearch<string | undefined>;
 export function prepareSearch(
   endpoint: string,
   search: string | undefined,
   ctx: MalformedSearchContext,
-) {
-  if (search === undefined) return;
-  const normalized = normalizeSearch(endpoint, search);
+): PreparedSearch {
+  if (search === undefined) return { search: undefined };
+  const { folds, search: pre } = preprocessSearch(search);
+  const normalized = normalizeSearch(endpoint, pre);
   assertSearchDelimitersBalanced(normalized, ctx);
-  return normalized;
+  return { search: normalized, foldNotice: smartPunctuationNotice(folds) };
 }
 
 /**

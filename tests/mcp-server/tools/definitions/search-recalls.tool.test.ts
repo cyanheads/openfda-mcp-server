@@ -279,8 +279,8 @@ describe('openfda_search_recalls', () => {
    * rather than straight into the handler, so the assertion covers what a client
    * actually hits.
    */
-  it('rejects a blank search before any upstream request', async () => {
-    for (const blank of ['', '   ', '\t']) {
+  it('rejects a whitespace-only search before any upstream request', async () => {
+    for (const blank of ['   ', '\t']) {
       expect(() => searchRecallsTool.input.parse({ category: 'drug', search: blank })).toThrow(
         /empty or whitespace-only|>=1 characters/i,
       );
@@ -288,17 +288,38 @@ describe('openfda_search_recalls', () => {
     expect(mockQuery).not.toHaveBeenCalled();
   });
 
-  it('still browses when search is omitted', async () => {
+  it('treats an empty search string as an unfiltered browse and surfaces a notice (#148)', async () => {
     mockQuery.mockResolvedValue({
       meta: { total: 17816, skip: 0, limit: 1, lastUpdated: '2026-01-01' },
       results: [{ recall_number: 'R-1' }],
     });
 
-    const input = searchRecallsTool.input.parse({ category: 'drug', limit: 1 });
-    const result = await searchRecallsTool.handler(input, ctx);
+    const result = await runToolContract(searchRecallsTool, {
+      category: 'drug',
+      search: '',
+      limit: 1,
+    });
 
     expect(mockQuery.mock.calls[0]![1]).toMatchObject({ search: undefined });
-    expect(result.results).toHaveLength(1);
+    const notice = (result.structuredContent as { notice?: string }).notice;
+    expect(notice).toContain('Empty search "" was treated as omitted, so this page is unfiltered.');
+    expect(textOf(result.content, result.content.length - 1)).toContain(
+      'Empty search "" was treated as omitted, so this page is unfiltered.',
+    );
+  });
+
+  it('still browses when search is omitted without a blank-search notice', async () => {
+    mockQuery.mockResolvedValue({
+      meta: { total: 17816, skip: 0, limit: 1, lastUpdated: '2026-01-01' },
+      results: [{ recall_number: 'R-1' }],
+    });
+
+    const result = await runToolContract(searchRecallsTool, { category: 'drug', limit: 1 });
+
+    expect(mockQuery.mock.calls[0]![1]).toMatchObject({ search: undefined });
+    expect((result.structuredContent as { notice?: string }).notice ?? '').not.toContain(
+      'search was empty',
+    );
   });
 
   it('formats recall records', () => {

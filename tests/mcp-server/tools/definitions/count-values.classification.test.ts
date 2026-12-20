@@ -195,19 +195,40 @@ describe('openfda_count_values — upstream classification', () => {
       expect(url.searchParams.get('count')).toBe(count);
     });
 
+    it.each<[Endpoint, string, string]>([
+      ['drug/orangebook', 'products.brand_name', 'products.brand_name.exact'],
+      ['cosmetic/event', 'reactions', 'reactions.exact'],
+    ])(
+      'auto-rewrites wrong-form %s %s to %s before querying (#151)',
+      async (endpoint, count, expected) => {
+        http.route({
+          match: () => true,
+          respond: () =>
+            Response.json({
+              meta: { last_updated: '2026-12-06' },
+              results: [{ term: 'SAMPLE', count: 4 }],
+            }),
+        });
+
+        const result = await runToolContract(countValuesTool, {
+          endpoint,
+          count,
+          search: 'product_number:"999"',
+          limit: 5,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(http.calls).toHaveLength(1);
+        expect(new URL(http.calls[0]?.request.url ?? '').searchParams.get('count')).toBe(expected);
+        expect((result.structuredContent as { notice?: string }).notice).toContain(
+          `Counted "${expected}": openFDA aggregates this field only in that form.`,
+        );
+      },
+    );
+
     it.each<[Endpoint, string, RegExp]>([
-      [
-        'drug/orangebook',
-        'products.brand_name',
-        /it is an analyzed text field\. Count "products\.brand_name\.exact" instead/,
-      ],
       ['transparency/crl', 'text.exact', /"text" has no countable form .*company_name\.exact/],
       ['other/nsde', 'package_ndc', /"package_ndc" has no countable form .*package_ndc11/],
-      [
-        'cosmetic/event',
-        'reactions',
-        /it is an analyzed text field\. Count "reactions\.exact" instead/,
-      ],
     ])('refuses %s %s from the catalog verdict', async (endpoint, count, message) => {
       http.route({ match: () => true, respond: NO_MATCHES });
 
@@ -231,7 +252,7 @@ describe('openfda_count_values — upstream classification', () => {
     });
   });
 
-  // #119 — per-record primary identifier guidance on wrong-form errors and non-empty tallies.
+  // #119 + #151 — per-record primary identifier guidance rides on rewritten and direct tallies.
   describe('per-record primary identifier guidance (#119)', () => {
     const ID_TALLY = (term: string) => () =>
       Response.json({
@@ -239,8 +260,8 @@ describe('openfda_count_values — upstream classification', () => {
         results: [{ term, count: 1 }],
       });
 
-    it('attaches search-tool meta.total guidance on wrong-form safetyreportid 500', async () => {
-      http.route({ match: () => true, respond: ANALYZED_TEXT });
+    it('rewrites wrong-form safetyreportid and attaches both rewrite and search-tool meta.total guidance (#151)', async () => {
+      http.route({ match: () => true, respond: ID_TALLY('10004506') });
 
       const result = await runToolContract(countValuesTool, {
         endpoint: 'drug/event',
@@ -248,42 +269,38 @@ describe('openfda_count_values — upstream classification', () => {
         search: 'patient.drug.medicinalproduct:"sumatriptan"',
       });
 
-      expect(result.isError).toBe(true);
-      const error = (
-        result.structuredContent as {
-          error: {
-            code: number;
-            message: string;
-            data?: { reason?: string; recovery?: { hint?: string } };
-          };
-        }
-      ).error;
-      expect(error.data?.reason).toBe('not_aggregatable');
-      expect(error.message).toContain('Count "safetyreportid.exact" instead.');
-      expect(error.message).toContain('openfda_search_adverse_events');
-      expect(error.message).toContain('meta.total');
-      expect(error.data?.recovery?.hint).toContain('openfda_search_adverse_events');
-      expect(error.data?.recovery?.hint).toContain('meta.total');
+      expect(result.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+      expect(new URL(http.calls[0]?.request.url ?? '').searchParams.get('count')).toBe(
+        'safetyreportid.exact',
+      );
+      const structured = result.structuredContent as { notice?: string };
+      expect(structured.notice).toContain(
+        'Counted "safetyreportid.exact": openFDA aggregates this field only in that form.',
+      );
+      expect(structured.notice).toContain('openfda_search_adverse_events');
+      expect(structured.notice).toContain('meta.total');
 
       const text = textOfResult(result);
+      expect(text).toContain('Counted "safetyreportid.exact"');
       expect(text).toContain('openfda_search_adverse_events');
       expect(text).toContain('meta.total');
-      // Stated once on content[] — hint is embedded in message so Recovery: is not duplicated.
-      expect(text.split('openfda_search_adverse_events')).toHaveLength(2);
     });
 
     it.each<[Endpoint, string, string, string]>([
       ['drug/label', 'set_id.exact', 'set_id', 'openfda_get_drug_label'],
       ['other/nsde', 'package_ndc11.exact', 'package_ndc11', 'openfda_lookup_ndc'],
     ])(
-      'renders _exists_:%s as an unescaped code span on unscoped wrong-form %s error',
+      'rewrites unscoped wrong-form %s %s and renders _exists_:%s as an unescaped code span (#151)',
       async (endpoint, count, baseField, toolName) => {
-        http.route({ match: () => true, respond: NOTHING_TO_COUNT });
+        http.route({ match: () => true, respond: ID_TALLY('ID-1') });
 
         const result = await runToolContract(countValuesTool, { endpoint, count });
 
-        expect(result.isError).toBe(true);
+        expect(result.isError).toBeFalsy();
+        expect(new URL(http.calls[0]?.request.url ?? '').searchParams.get('count')).toBe(baseField);
         const text = textOfResult(result);
+        expect(text).toContain(`Counted "${baseField}"`);
         expect(text).toContain(toolName);
         expect(text).not.toContain('\\_exists\\_');
         expect(codeLiteralsIn(renderCommonMark(text))).toContain(`_exists_:${baseField}`);

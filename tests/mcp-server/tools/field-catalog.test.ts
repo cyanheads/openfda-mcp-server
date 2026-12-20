@@ -637,10 +637,6 @@ describe('field catalog', () => {
     /** Arrays no cataloged field sits under, each with the leaf keys live records carry. */
     const UNCATALOGED_PARENTS = new Map([
       [
-        'drug/drugsfda submissions.application_docs',
-        'live leaves date, id, type, url; the catalog lists no application document field',
-      ],
-      [
         'drug/drugsfda submissions.submission_property_type',
         'live leaf code; the catalog lists no submission property field',
       ],
@@ -1464,6 +1460,59 @@ describe('field catalog', () => {
     it('returns false for uncataloged fields and uncataloged endpoints', () => {
       expect(isCatalogedNonDateField('drug/event', 'custom_date_field')).toBe(false);
       expect(isCatalogedNonDateField('unknown/endpoint', 'serious')).toBe(false);
+    });
+  });
+
+  // #145 — all 22 previously uncataloged date fields across 8 endpoints.
+  describe('additional date fields (#145)', () => {
+    const ADDED_DATES = [
+      ['drug/event', 'receiptdate'],
+      ['drug/event', 'transmissiondate'],
+      ['drug/ndc', 'marketing_start_date'],
+      ['drug/ndc', 'marketing_end_date'],
+      ['drug/ndc', 'listing_expiration_date'],
+      ['drug/drugsfda', 'submissions.application_docs.date'],
+      ['device/event', 'report_date'],
+      ['device/event', 'date_facility_aware'],
+      ['device/event', 'date_report'],
+      ['device/event', 'date_report_to_fda'],
+      ['device/event', 'date_report_to_manufacturer'],
+      ['device/event', 'date_manufacturer_received'],
+      ['device/recall', 'event_date_created'],
+      ['device/registrationlisting', 'products.created_date'],
+      ['device/udi', 'publish_date'],
+      ['device/udi', 'public_version_date'],
+      ['device/udi', 'commercial_distribution_end_date'],
+      ['device/udi', 'identifiers.package_discontinue_date'],
+      ['animalandveterinary/event', 'onset_date'],
+      ['animalandveterinary/event', 'drug.first_exposure_date'],
+      ['animalandveterinary/event', 'drug.last_exposure_date'],
+      ['animalandveterinary/event', 'drug.lot_expiration'],
+    ] as const;
+
+    it.each(ADDED_DATES)('%s catalogs %s as a bare-countable, bare-sortable date', (ep, path) => {
+      expect(entryAt(ep, path)).toMatchObject({
+        type: 'date',
+        countable: 'bare',
+        sortable: 'bare',
+      });
+    });
+  });
+
+  // #149 — product-code registrant lists on device/510k and device/pma.
+  describe('device/510k and device/pma registrant lists (#149)', () => {
+    it.each([
+      ['device/510k', 'openfda.registration_number'],
+      ['device/510k', 'openfda.fei_number'],
+      ['device/pma', 'openfda.registration_number'],
+      ['device/pma', 'openfda.fei_number'],
+    ] as const)('%s catalogs %s with the product-code caveat', (ep, path) => {
+      const entry = entryAt(ep, path);
+      expect(entry).toMatchObject({ type: 'string', countable: 'bare', sortable: 'bare' });
+      expect(entry?.note).toContain('product code');
+      expect(entry?.note).toContain('not the applicant');
+      expect(entry?.note).toContain('not its own submissions');
+      expect(entry?.note).toContain('include');
     });
   });
 });

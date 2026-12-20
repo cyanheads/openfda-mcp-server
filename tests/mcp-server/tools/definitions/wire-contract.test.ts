@@ -173,7 +173,9 @@ describe('sort refusals (#113)', () => {
 
   describe('at the tool boundary', () => {
     const http = createFetchMock();
-    const CORRECTION = 'Sort on "classification.exact" instead.';
+    // Uncataloged analyzed field so #151's catalog auto-rewrite leaves it untouched.
+    const CORRECTION =
+      'Sort on "code_info.exact" instead; a field that fails both ways cannot be sorted, so sort on another field.';
     /** openFDA's 5xx for analyzed text past the first sort key. */
     const ANALYZED_TEXT = () =>
       Response.json(
@@ -182,7 +184,7 @@ describe('sort refusals (#113)', () => {
             code: 'SERVER_ERROR',
             message: 'Check your request and try again',
             details:
-              '[illegal_argument_exception] Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [classification] in order to load field data by uninverting the inverted index. Note that this can use significant memory.',
+              '[illegal_argument_exception] Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [code_info] in order to load field data by uninverting the inverted index. Note that this can use significant memory.',
           },
         },
         { status: 500 },
@@ -209,7 +211,7 @@ describe('sort refusals (#113)', () => {
 
       const result = await runToolContract(searchRecallsTool, {
         category: 'drug',
-        sort: 'report_date:desc,classification:asc',
+        sort: 'report_date:desc,code_info:asc',
         limit: 1,
       });
 
@@ -219,7 +221,7 @@ describe('sort refusals (#113)', () => {
       expect(error.data).toMatchObject({
         reason: 'not_sortable',
         endpoint: 'drug/enforcement',
-        field: 'classification',
+        field: 'code_info',
         recovery: { hint: CORRECTION },
       });
       const text = textOfResult(result);
@@ -239,7 +241,7 @@ describe('sort refusals (#113)', () => {
             {
               error: {
                 code: 'BAD_REQUEST',
-                message: 'Sorting allowed by non-analyzed fields only: brand_name',
+                message: 'Sorting allowed by non-analyzed fields only: brand_name_base',
               },
             },
             { status: 400 },
@@ -248,7 +250,7 @@ describe('sort refusals (#113)', () => {
 
       const result = await runToolContract(lookupNdcTool, {
         search: 'brand_name:"aspirin"',
-        sort: 'brand_name:asc',
+        sort: 'brand_name_base:asc',
         limit: 1,
       });
 
@@ -256,9 +258,9 @@ describe('sort refusals (#113)', () => {
       expect(error.data).toMatchObject({
         reason: 'not_sortable',
         endpoint: 'drug/ndc',
-        field: 'brand_name',
+        field: 'brand_name_base',
       });
-      expect(textOfResult(result)).toContain('Sort on "brand_name.exact" instead');
+      expect(textOfResult(result)).toContain('Sort on "brand_name_base.exact" instead');
     });
 
     it('raises the same reason on a staged call', async () => {
@@ -277,7 +279,7 @@ describe('sort refusals (#113)', () => {
 
         const result = await runToolContract(searchRecallsTool, {
           category: 'drug',
-          sort: 'report_date:desc,classification:asc',
+          sort: 'report_date:desc,code_info:asc',
           limit: 1,
           stage: true,
         });
@@ -286,13 +288,77 @@ describe('sort refusals (#113)', () => {
         const { error } = result.structuredContent as ErrorEnvelope;
         expect(error.data).toMatchObject({
           reason: 'not_sortable',
-          field: 'classification',
+          field: 'code_info',
           recovery: { hint: CORRECTION },
         });
         expect(http.calls).toHaveLength(1);
       } finally {
         setCanvas(undefined);
       }
+    });
+
+    it('auto-rewrites cataloged wrong-form sort keys on inline and cursor-continued calls (#151)', async () => {
+      let page = 0;
+      http.route({
+        match: () => true,
+        respond: () => {
+          page += 1;
+          return Response.json(
+            {
+              meta: {
+                last_updated: '2026-12-01',
+                results: { skip: 0, limit: 1, total: 2 },
+              },
+              results: [{ recall_number: `D-000${page}-2026`, classification: 'Class I' }],
+            },
+            {
+              status: 200,
+              headers:
+                page === 1
+                  ? {
+                      Link: '<https://api.fda.gov/drug/enforcement.json?sort=report_date%3Adesc%2Cclassification.exact%3Aasc&limit=1&search_after=0%3D20261201%3B1%3DClass+I>; rel="next"',
+                    }
+                  : {},
+            },
+          );
+        },
+      });
+
+      const first = await runToolContract(searchRecallsTool, {
+        category: 'drug',
+        sort: 'report_date:desc,classification:asc',
+        limit: 1,
+      });
+      expect(first.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+      expect(new URL(http.calls[0]!.request.url).searchParams.get('sort')).toBe(
+        'report_date:desc,classification.exact:asc',
+      );
+      const firstStructured = first.structuredContent as {
+        notice?: string;
+        next_cursor?: string;
+      };
+      expect(firstStructured.notice).toContain(
+        'Sorted by "report_date:desc,classification.exact:asc": openFDA sorts that field only in that form.',
+      );
+      expect(textOfResult(first)).toContain(
+        'Sorted by "report_date:desc,classification.exact:asc"',
+      );
+      expect(firstStructured.next_cursor).toBeTruthy();
+
+      // Repeat the caller's original sort with the minted cursor: HMAC matches caller's
+      // sort and the service rewrites again before sending search_after upstream.
+      const second = await runToolContract(searchRecallsTool, {
+        category: 'drug',
+        sort: 'report_date:desc,classification:asc',
+        limit: 1,
+        cursor: firstStructured.next_cursor,
+      });
+      expect(second.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(2);
+      const secondUrl = new URL(http.calls[1]!.request.url);
+      expect(secondUrl.searchParams.get('sort')).toBe('report_date:desc,classification.exact:asc');
+      expect(secondUrl.searchParams.get('search_after')).toBe('0=20261201;1=Class I');
     });
 
     it('propagates declared retryable onto service-thrown rate_limited on both surfaces', async () => {
@@ -360,7 +426,7 @@ describe('description size', () => {
    * one of these bytes before its first call, so raising it is a decision, made
    * here, not a side effect of a longer description.
    */
-  const SERVER_DESCRIPTION_CEILING_BYTES = 69_000;
+  const SERVER_DESCRIPTION_CEILING_BYTES = 70_000;
 
   const utf8Bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 

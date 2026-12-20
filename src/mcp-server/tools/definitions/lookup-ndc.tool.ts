@@ -30,10 +30,12 @@ import {
 } from '@/mcp-server/tools/pagination-cursor.js';
 import {
   assertSkipWithinCeiling,
+  blankAsUnset,
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
   notSortableError,
+  optionalSortExpression,
   pageLimit,
   pageMetaOutput,
   paginationLimitReachedError,
@@ -42,7 +44,6 @@ import {
   searchNoticeField,
   skipInput,
   sortDescription,
-  sortExpression,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
@@ -50,7 +51,7 @@ import {
   malformedSearchError,
   prepareSearch,
   SEARCH_SYNTAX_NOTE,
-  searchExpression,
+  searchInput,
 } from '@/mcp-server/tools/search-expression.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import {
@@ -208,18 +209,18 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
   annotations: { readOnlyHint: true },
 
   input: z.object({
-    search: searchExpression().describe(
+    search: searchInput().describe(
       `openFDA search query, e.g. product_ndc:"0363-0218", brand_name:"aspirin", generic_name:"metformin", labeler_name:"walgreen", active_ingredients.name:"ASPIRIN". With dataset nsde each field takes one spelling: package_ndc11:"00093171201" (11 digits), package_ndc:"0093-1712-01" (hyphenated; "0093-1712" reaches every package of the product), proprietary_name:"Warfarin Sodium" (the whole name, case-sensitive). ${SEARCH_SYNTAX_NOTE}`,
     ),
-    dataset: z
-      .enum(['ndc', 'nsde'])
-      .default('ndc')
-      .describe(
-        'ndc: the NDC Directory, currently listed products with their packaging. nsde: the NDC SPL Data Elements file, one flat row per package keyed by its 11-digit package_ndc11, ended packages included.',
-      ),
-    sort: sortExpression()
-      .optional()
-      .describe(sortDescription({ example: 'marketing_start_date:desc' })),
+    dataset: blankAsUnset(z.enum(['ndc', 'nsde']).default('ndc'), {
+      field: 'dataset',
+      tool: 'openfda_lookup_ndc',
+    }).describe(
+      'ndc: the NDC Directory, currently listed products with their packaging. nsde: the NDC SPL Data Elements file, one flat row per package keyed by its 11-digit package_ndc11, ended packages included.',
+    ),
+    sort: optionalSortExpression('openfda_lookup_ndc').describe(
+      sortDescription({ example: 'marketing_start_date:desc' }),
+    ),
     limit: pageLimit('drug/ndc', 'Records per page; a record grows with its packaging list.'),
     skip: skipInput,
     cursor: cursorInput,
@@ -277,7 +278,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
     const { endpoint, schema } = DATASETS[input.dataset];
-    const search = prepareSearch(endpoint, input.search, ctx);
+    const { search, foldNotice } = prepareSearch(endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, endpoint, ctx);
     const query: CursorQuery = { endpoint, search, sort: input.sort };
     const searchAfter = resolveCursor(input, query, ctx);
@@ -306,7 +307,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
         ctx,
       });
       const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { query, page: staged, size, noMatch, spill });
+      enrichSearchPage(ctx, { foldNotice, query, page: staged, size, noMatch, spill });
       return staged;
     }
 
@@ -335,7 +336,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
       returned: page.results.length,
     });
 
-    enrichSearchPage(ctx, { query, page, size, noMatch, response, searchAfter });
+    enrichSearchPage(ctx, { foldNotice, query, page, size, noMatch, response, searchAfter });
     return page;
   },
 
