@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.12.0](changelog/0.12.x/0.12.0.md) — 2026-12-20 · ⚠️ Breaking
+
+Omit high-cardinality registration and FEI arrays by default on 510(k) and PMA clearances, auto-rewrite cataloged count and sort forms, fold smart punctuation, treat empty optional inputs as unset, flag partial interval rollups, surface recall products in drug profiles, and expand date-field coverage.
+
 ## [0.11.4](changelog/0.11.x/0.11.4.md) — 2026-12-12
 
 Searches distinguish slash-separated terms from dates and regular expressions. Drug profiles flag longer brand names in shortage records and tell you when to shorten a query.
