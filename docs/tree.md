@@ -1,6 +1,6 @@
 # openfda-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 19:24:47
+Generated on: 2026-12-21 23:24:57
 
 ```text
 openfda-mcp-server/
@@ -189,6 +189,9 @@ openfda-mcp-server/
 │   │       ├── search-dates.ts
 │   │       ├── search-enrichment.ts
 │   │       ├── search-expression.ts
+│   │       ├── search-letter-case.ts
+│   │       ├── search-reading.ts
+│   │       ├── search-rewrites.ts
 │   │       └── spl-table.ts
 │   ├── services/
 │   │   ├── canvas/
@@ -274,6 +277,9 @@ openfda-mcp-server/
 │   │       ├── search-dates.test.ts
 │   │       ├── search-enrichment.test.ts
 │   │       ├── search-expression.test.ts
+│   │       ├── search-letter-case.test.ts
+│   │       ├── search-reading.test.ts
+│   │       ├── search-rewrites.test.ts
 │   │       └── spl-table.test.ts
 │   ├── services/
 │   │   └── openfda/

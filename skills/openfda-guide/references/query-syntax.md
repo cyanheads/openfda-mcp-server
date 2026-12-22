@@ -7,7 +7,8 @@ Each row below was checked against `api.fda.gov`. Field paths for a given endpoi
 | Form | Behavior |
 |:--|:--|
 | `a:"x" AND b:"y"` | Both clauses must match. Separate terms with spaces. A URL-style `+` between clauses (`+AND+`, `"x"+b:"y"`, `[a+TO+b]`) also reads as a space; a `+` inside a quoted phrase stays a literal plus. |
-| `and` / `or` in lowercase | Read as search words, not operators. The search widens, often to most of the index. |
+| `and` / `or` / `not` in lowercase | openFDA reads them as search words. The tools capitalize one that can only be an operator; between two plain words it stays a word. Write operators in capitals. |
+| `a AND b OR c` | No precedence: openFDA reads it as `+a +b c`, so `c` is ignored. Parenthesize: `(a OR b) AND c`. |
 | `a:"x" OR b:"y"` | Either clause. Use it to union a drug's name variants (`medicinalproduct:"atorvastatin" OR medicinalproduct:"lipitor"`). |
 | `AND NOT _exists_:serious` | Excludes records that carry the field. |
 | `_exists_:field` / `_missing_:field` | Tests whether a field is present. `_missing_:openfda` finds records whose harmonized block is empty. |
@@ -21,13 +22,13 @@ Each row below was checked against `api.fda.gov`. Field paths for a given endpoi
 
 ## Ranges and dates
 
-On a path listed as a date for the selected endpoint, the tools convert a valid `M/D/YYYY` term or range bound to `YYYY-MM-DD`. For example, `receivedate:01/20/2024` becomes `receivedate:"2024-01-20"`. Sending the original value directly to openFDA can match other days, and simply quoting it can miss the day entirely. Write each date inside a `field:(…)` group in ISO form. If an empty search holds a slash date on an uncataloged path, the notice hints to retry as `YYYY-MM-DD` or `YYYYMMDD`.
+On a path listed as a date for the selected endpoint, the tools convert a valid `M/D/YYYY` or `YYYY/M/D` date to `YYYY-MM-DD`, whether it is a term, a range bound, a comparator's value, or inside a `field:(…)` group. For example, `receivedate:01/20/2024` becomes `receivedate:"2024-01-20"`. Sending the original value directly to openFDA can match other days, and simply quoting it can miss the day entirely. A year or month alone (`2024`, `2024-01`) means all of it. A date that does not exist (month 13, 30 February) fails as `malformed_search`, except a day past the month's end where the last day is compared (`TO 20240231` reads as the 29th). If an empty search holds a slash date on an uncataloged path, the notice hints to retry as `YYYY-MM-DD` or `YYYYMMDD`.
 
 Ranges take the form `field:[LOW TO HIGH]`, with spaces around `TO`. Most date fields take `YYYYMMDD` bounds, including some fields that store `YYYY-MM-DD` (`decision_date` on 510(k)/PMA, `event_date_initiated` on device recalls). The fields stored `MM/DD/YYYY` differ by endpoint:
 
 | Endpoint | Field | Query form |
 |:--|:--|:--|
-| `drug/shortages` | `initial_posting_date`, `update_date`, `discontinued_date`, `change_date` (stored `MM/DD/YYYY`) | `[2026-01-01 TO 2026-12-31]`. The tools rewrite a date written `YYYYMMDD`, `M/D/YYYY`, or `YYYY-M-D` to `YYYY-MM-DD` in a term or either range bound (also in `openfda_count_values`); date conversion skips groups, regular expressions, epoch milliseconds, date-times and date math. Outside the tools a raw `YYYYMMDD` reads as epoch milliseconds, and an unquoted `MM/DD/YYYY` misparses as a regexp |
+| `drug/shortages` | `initial_posting_date`, `update_date`, `discontinued_date`, `change_date` (stored `MM/DD/YYYY`) | `[2026-01-01 TO 2026-12-31]`. The tools rewrite a date written `YYYYMMDD`, `M/D/YYYY`, or `YYYY-M-D` to `YYYY-MM-DD`, and a year or month alone to all of it (also in `openfda_count_values`); date conversion skips regular expressions, epoch milliseconds, date-times and date math. Outside the tools a raw `YYYYMMDD` reads as epoch milliseconds, and an unquoted `MM/DD/YYYY` misparses as a regexp |
 | `tobacco/problem` | `date_submitted` (stored `MM/DD/YYYY`) | `YYYYMMDD` (`YYYY-MM-DD` also matches) |
 | `transparency/crl` | `letter_date` (stored `MM/DD/YYYY`) | `YYYYMMDD` (`[20240101 TO 20241231]` matches the same letters as `letter_year:"2024"`) |
 
@@ -35,6 +36,7 @@ When a date-scoped search returns zero, read the field's note in `openfda_descri
 
 ## Ceilings
 
+- openFDA takes about 8 KB of URL-encoded request (roughly 400 K-numbers in one group, `k_number:("K201189" OR "K050315")`, or 280 as separate `k_number:` clauses, and fewer longer identifiers); past it the call fails as `query_too_long`. Split a long `OR` list across calls.
 - `skip` stops at 25,000. To get past it, start at `skip` 0 and follow `next_cursor`: pass it as `cursor` with the same endpoint, `search`, and `sort` (`limit`, `fields`, `include`, and `sections` may change). A bad token, one from another query, or a `cursor` with `skip` above 0, `stage`, or `canvas_id` fails as `invalid_cursor`. The last page notes that the walk is complete. A page with matched records left but no `next_cursor` has reached the records lacking the sort field or a link that repeats the page, and its notice names the way on. Or narrow the search, for example by splitting the date range.
 - `openfda_count_values` returns at most 1,000 terms. For cataloged fields, bare and `.exact` both work in `count` and `sort` — the server sends the verified form automatically with a notice. On a non-date field, at exactly 1,000 it cannot tell whether more exist, so narrow the search and count again. A date field returns one bucket per date, ranked by count, and its truncation is exact. With `interval`, a date count returns calendar periods in order instead, an empty period as 0, and `limit` keeps the most recent periods; a period containing the dataset's `lastUpdated` date (or UTC today) that has not ended yet carries a partial-period notice.
 - A staged drain stops at about 16 MB, the end of the match, or the call's time budget. It stops at 25,000 rows only when openFDA can't continue the walk past it, most often a sorted walk reaching the records that lack the sort field. `staged_rows` reports how many rows it holds, and `truncated_by` says which bound stopped it.
