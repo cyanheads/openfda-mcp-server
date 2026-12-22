@@ -354,7 +354,11 @@ describe('a value with no letter or digit', () => {
     ['food/enforcement', 'recalling_firm:"*"', '*'],
     ['food/enforcement', 'recalling_firm:_', '_'],
     ['food/enforcement', 'recalling_firm:\\*', '\\*'],
-    ['food/enforcement', 'recalling_firm:("..." OR "pfizer")', '...'],
+    ['food/enforcement', 'recalling_firm:("..." OR "-")', '...'],
+    ['food/enforcement', 'recalling_firm:(& AND (. OR "/"))', '&'],
+    // The group's own values are all marks; the other field's value doesn't make them searchable.
+    ['food/enforcement', 'recalling_firm:(& AND classification:"Class I")', '&'],
+    ['food/enforcement', 'recalling_firm:(pfizer) AND recalling_firm:(&)', '&'],
     ['food/enforcement', 'NOT recalling_firm:"-"', '-'],
     ['food/enforcement', 'classification:"Class I" AND (recalling_firm:"/")', '/'],
     ['food/enforcement', "recalling_firm:'...'", '...'],
@@ -398,7 +402,26 @@ describe('a value with no letter or digit', () => {
     ['food/enforcement', '"..."'],
     ['food/enforcement', '*'],
     ['food/enforcement', 'recalling_firm:"3"'],
+    // An unquoted wildcard reads the words as stored, marks included.
+    ['drug/enforcement', 'product_description:*.*'], // 6,365 of 18,237
+    ['drug/enforcement', 'product_description:*_*'], // 12
   ])('is sent as written on %s in %j', (endpoint, search) => {
+    expect(sent(search, endpoint)).toBe(search);
+  });
+
+  // openFDA drops the mark and answers on the group's other values: the counts match the group without it.
+  it.each([
+    ['device/enforcement', 'recalling_firm:(Smith & Nephew)'], // 311
+    ['device/enforcement', 'recalling_firm:(Nephew &)'], // 309
+    ['device/enforcement', 'recalling_firm:(Smith AND & AND Nephew)'], // 309
+    ['device/enforcement', 'recalling_firm:(Smith AND "&" AND Nephew)'], // 309
+    ['device/enforcement', 'recalling_firm:("..." OR "Nephew")'], // 309
+    ['device/enforcement', 'recalling_firm:(Nephew AND (& OR .))'], // 309
+    ['device/enforcement', 'recalling_firm:((& OR .) AND (Nephew))'],
+    ['device/enforcement', 'recalling_firm:(& AND [a TO b])'], // 7,454
+    ['device/enforcement', 'recalling_firm:(& AND *)'], // 40,821, as `*`
+    ['drug/enforcement', 'product_description:(10 % dextrose)'], // 3,591
+  ])('is left in a group that holds a searchable value on %s in %j', (endpoint, search) => {
     expect(sent(search, endpoint)).toBe(search);
   });
 });
@@ -498,6 +521,11 @@ describe('search rewrite timing', { timeout: 0 }, () => {
     ['loose words', (n) => `f:a${' b'.repeat(n / 2 - 2)}`],
     ['loose words after closed values', (n) => 'f:"a" b '.repeat(n / 8)],
     ['values with no letter or digit', (n) => `${'f:"." '.repeat(n / 6)}`],
+    ['marks in one group', (n) => `patient.drug.drugindication:(${'& '.repeat(n / 2)}a)`],
+    [
+      'marks in nested groups',
+      (n) => `patient.drug.drugindication:(${'(& '.repeat(n / 4)}a${')'.repeat(n / 4)})`,
+    ],
   ];
 
   it.each(shapes)('stays linear on %s', (_name, build) => {

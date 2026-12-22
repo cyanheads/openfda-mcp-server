@@ -394,13 +394,13 @@ const SEARCH_FAULT_MESSAGE: Record<SearchDelimiterFault, string> = {
  * The `errors[]` entry every tool taking a caller-supplied `search` declares, so
  * the locally-rejected shape is advertised and distinguishable from the
  * `query_error` openFDA raises on field semantics. Spread into the contract.
- * Raised by {@link assertSearchDelimitersBalanced}, below the handler body, hence
- * `thrownBy: 'service'`.
+ * Raised by {@link assertSearchDelimitersBalanced} and {@link prepareSearch},
+ * below the handler body, hence `thrownBy: 'service'`.
  */
 export const malformedSearchError = {
   reason: 'malformed_search',
   code: JsonRpcErrorCode.ValidationError,
-  when: 'search has an unbalanced quote, group, range or regular expression, a trailing backslash, a character openFDA refuses, a date that does not exist, or a value with no letter or digit on a text field.',
+  when: 'search has an unbalanced quote, group, range or regular expression, a trailing backslash, a character openFDA refuses, a date that does not exist, or a text-field clause with no letter or digit to search for.',
   recovery:
     'Close the unterminated quote, group, range, or regular expression, write a literal " ( ) [ ] or backslash escaped with a backslash, or replace the character or value the message names as the message says.',
   thrownBy: 'service',

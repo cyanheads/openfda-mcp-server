@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.12.1](changelog/0.12.x/0.12.1.md) — 2026-12-21
 
-Searches are read the way they are typed: operators, quotes, dates, and letter case are normalized or explained, and values openFDA would drop are rejected. Drug profiles show the newest label and date their sections. Default approval pages leave out review documents and letter text.
+Searches are read the way they are typed: operators, quotes, dates, and letter case are normalized or explained, and clauses openFDA would drop are rejected. Drug profiles show the newest label and date their sections. Default approval pages leave out review documents and letter text.
 
 ## [0.12.0](changelog/0.12.x/0.12.0.md) — 2026-12-20 · ⚠️ Breaking
 

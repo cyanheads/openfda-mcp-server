@@ -39,23 +39,63 @@ function catalogField(endpoint: string, path: string): FieldEntry | undefined {
 
 /* --- values that match nothing --- */
 
+type ClauseNode = ParsedSearch['clauseNodes'][number];
+
 /**
- * The rejection for the first value with no letter or digit on a field the
- * catalog lists as text, or `undefined`. openFDA's analyzer leaves such a value
- * empty, so the clause matches nothing, or drops out and leaves the rest of the
- * query to match without it: `recalling_firm:"..."` answers with every recall. A
- * bare `*` matches any value. `.exact` and keyword fields store punctuation and
- * empty values, so there it is a real search.
+ * Whether a text field can match the value: one with a letter or digit, or an
+ * unquoted wildcard, which reads the words as stored (`*.*` finds those with a
+ * period inside).
+ */
+function isSearchable(search: string, { value }: ClauseNode): boolean {
+  if (value.kind !== 'term') return true;
+  const text = search.slice(value.span.start, value.span.end);
+  return LETTER_OR_DIGIT.test(text) || (!value.quoted && text.replace(/\\./gs, '').includes('*'));
+}
+
+/** A `field:( … )` clause, the groups nested in it included. */
+interface FieldGroup {
+  /** Whether any value in it is searchable. */
+  searchable: boolean;
+}
+
+/** The `field:( … )` clause each bare value belongs to. */
+function fieldGroupOf(search: string, { groups }: ParsedSearch): Map<ClauseNode, FieldGroup> {
+  const ofValue = new Map<ClauseNode, FieldGroup>();
+  const ofGroup = new Map<GroupNode, FieldGroup>();
+  for (const group of groups) {
+    const clause = ofGroup.get(group) ?? { searchable: false };
+    for (const { node } of group.operands) {
+      if (node.kind === 'group' && node.field === group.field) ofGroup.set(node, clause);
+      if (node.kind !== 'clause' || node.explicit) continue;
+      ofValue.set(node, clause);
+      clause.searchable ||= isSearchable(search, node);
+    }
+  }
+  return ofValue;
+}
+
+/**
+ * The rejection for the first `field:` clause that holds only values with no
+ * letter or digit on a field the catalog lists as text, or `undefined`.
+ * openFDA's analyzer leaves such a value empty, so the clause drops out and the
+ * rest of the query matches without it: `recalling_firm:"..."` answers with
+ * every recall. Beside a searchable value in one `field:( … )` group, dropping
+ * it changes nothing: `(Smith & Nephew)` matches what `(Smith Nephew)` does.
+ * `.exact` and keyword fields store punctuation and empty values, so there it is
+ * a real search.
  */
 export function unsearchableValue(
   endpoint: string,
   search: string,
-  { clauseNodes }: ParsedSearch,
+  parsed: ParsedSearch,
 ): string | undefined {
-  for (const { field: path, value } of clauseNodes) {
-    if (value.kind !== 'term') continue;
+  const marks = parsed.clauseNodes.filter((node) => !isSearchable(search, node));
+  if (marks.length === 0) return;
+  const groupOf = fieldGroupOf(search, parsed);
+  for (const node of marks) {
+    const { field: path, value } = node;
+    if (value.kind !== 'term' || groupOf.get(node)?.searchable) continue;
     const text = search.slice(value.span.start, value.span.end);
-    if (LETTER_OR_DIGIT.test(text) || (!value.quoted && ANY_VALUE.test(text))) continue;
     const field = catalogField(endpoint, path);
     if (!field || !isWordIndexed(field)) continue;
     const fixes = [

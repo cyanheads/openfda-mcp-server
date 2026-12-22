@@ -214,7 +214,7 @@ src/
       schema-utils.ts                   # Shared input schemas + handler guards (per-endpoint page sizes and the limit clamp, skip ceiling, `sort` and `fields` grammars)
       search-expression.ts              # The pipeline every caller `search` runs: normalization, term quoting, refused characters and delimiter checks (`malformed_search`)
       search-rewrites.ts                # Rewrites with one reading: single quotes, range `TO`, split comparators, lowercase `and`/`or`/`not`
-      search-reading.ts                 # Notice on how openFDA reads loose words and mixed `AND`/`OR`; rejects a value with no letter or digit on a text field
+      search-reading.ts                 # Notice on how openFDA reads loose words and mixed `AND`/`OR`; rejects a text-field clause with no letter or digit to search for
       search-letter-case.ts             # Sends values in stored letter case where the field catalog settles it; empty-result letter-case hint
       search-clauses.ts                 # Parses a `search` string; the cross-entry notice and per-entry SQL for AND-ed clauses under one array of objects
       search-enrichment.ts              # `enrichSearchPage`: the notice list every search tool's inline or staged page carries, in one order
