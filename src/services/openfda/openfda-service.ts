@@ -835,6 +835,15 @@ export class OpenFdaService {
       );
     }
 
+    // `status` stays on the error: `openfda_drug_profile` keys its own handling on it.
+    if (status === 414) {
+      throw validationError('openFDA refused the request as too long (HTTP 414).', {
+        reason: 'query_too_long',
+        endpoint,
+        status,
+      });
+    }
+
     if (status >= 500) {
       // A count on an analyzed text field. Keyed on `params.count` so the error
       // can name the expression it is correcting; checked before the generic

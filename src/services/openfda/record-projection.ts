@@ -65,13 +65,16 @@ export function recordProjection(
  * `more_code_info` 89% of a device/enforcement page; `code_info` and the three
  * product-code lists 78% of a device/recall page; 2026-12-17:
  * `openfda.registration_number` and `openfda.fei_number` 95% of a `device/510k`
- * LLZ page). The drug is already named by `medicinalproduct` and
- * `activesubstance`; device `code_info` is a lot and serial list; the device
- * `openfda` registrant lists cover every establishment registered under the
- * product code, not the record's own applicant or recall, so that block's small
- * scalars stay (`device_class`, `device_name`, `regulation_number`).
- * `device/classification` keeps whole records because there the record is the
- * product code those lists describe.
+ * LLZ page; 2026-12-21: `submissions.application_docs` 25–49% of `drug/drugsfda`
+ * pages on four queries; `text` 96% of a `transparency/crl` page). The drug is
+ * already named by `medicinalproduct` and `activesubstance`; device `code_info`
+ * is a lot and serial list; the device `openfda` registrant lists cover every
+ * establishment registered under the product code, not the record's own
+ * applicant or recall, so that block's small scalars stay (`device_class`,
+ * `device_name`, `regulation_number`). `device/classification` keeps whole
+ * records because there the record is the product code those lists describe. An
+ * application's documents are links, and each submission's own type, status, and
+ * dates stay; a letter's other fields say which letter it is.
  */
 const LEFT_OUT_BY_DEFAULT = {
   'drug/event': ['patient.drug.openfda'],
@@ -84,6 +87,8 @@ const LEFT_OUT_BY_DEFAULT = {
   ],
   'device/510k': ['openfda.registration_number', 'openfda.fei_number'],
   'device/pma': ['openfda.registration_number', 'openfda.fei_number'],
+  'drug/drugsfda': ['submissions.application_docs'],
+  'transparency/crl': ['text'],
 } as const satisfies Record<string, readonly string[]>;
 
 /** An endpoint whose records leave paths out by default. */
@@ -96,14 +101,32 @@ function leftOutAt(endpoint: string): readonly string[] {
     : [];
 }
 
+/** True when `path` is one of the left-out paths, or beneath one. */
+function isLeftOut(leftOut: readonly string[], path: string): boolean {
+  return leftOut.some((out) => path === out || path.startsWith(`${out}.`));
+}
+
+/**
+ * The paths one `include` entry asks for: the entry itself when it is a left-out
+ * path or beneath one; each left-out path beneath it when it is a parent — never
+ * the whole parent, so `openfda` on 510(k) is the two registrant lists; none
+ * when it is neither.
+ */
+function includedPaths(leftOut: readonly string[], entry: string): string[] {
+  if (isLeftOut(leftOut, entry)) return [entry];
+  return leftOut.filter((path) => path.startsWith(`${entry}.`));
+}
+
 /**
  * The cut one call on a search tool with left-out paths applies to its inline
- * records. With `fields`: the `fields` projection, joined by each `include`
- * entry that names a left-out path or a path beneath one. Without: each of the
- * endpoint's left-out paths comes out of every record, unless `include` or the
- * call's `search` (`searched`, the field paths it names) names it — then it
- * stays whole — or names paths beneath it — then only those stay. An entry
- * naming no left-out path changes nothing. Undefined when the call cuts nothing.
+ * records. With `fields`: the `fields` projection, joined by the paths each
+ * `include` entry asks for ({@link includedPaths}). Without: each of the
+ * endpoint's left-out paths comes out of every record, unless `include` asks for
+ * it or the call's `search` names it (`searched`, the field paths of its
+ * clauses) — then it stays whole — or they name paths beneath it — then only
+ * those stay. A `search` clause on a parent path names no left-out path.
+ * {@link includeNotice} reports an entry that asks for none. Undefined when the
+ * call cuts nothing.
  */
 export function pageProjection(
   endpoint: string,
@@ -115,14 +138,11 @@ export function pageProjection(
   },
 ): RecordProjection | undefined {
   const leftOut = leftOutAt(endpoint);
-  const naming = (entries: readonly string[] = []) =>
-    entries.filter((entry) =>
-      leftOut.some((path) => entry === path || entry.startsWith(`${path}.`)),
-    );
+  const included = (call.include ?? []).flatMap((entry) => includedPaths(leftOut, entry));
   if (call.fields?.length) {
-    return recordProjection([...call.fields, ...naming(call.include)], identityKeys);
+    return recordProjection([...call.fields, ...included], identityKeys);
   }
-  const back = [...naming(call.include), ...naming(call.searched)];
+  const back = [...included, ...(call.searched ?? []).filter((path) => isLeftOut(leftOut, path))];
   const kept = leftOut.flatMap((path) =>
     back.includes(path)
       ? []
@@ -411,6 +431,44 @@ export function omissionLine(result: OmissionFields): string | null {
 }
 
 /**
+ * Notice for the `include` entries that brought nothing back, or undefined when
+ * each did. An entry that asks for no left-out path is named with the paths the
+ * endpoint's `include` takes — or, where the endpoint leaves nothing out, with
+ * that fact, since the record may well carry the path. An entry that does ask
+ * for one is named when no record on the page carries it; a `fields` page leaves
+ * that to {@link projectionNotice}, which checks every joined path. Entries are
+ * caller text and ride as code spans; the table's paths ride as text.
+ */
+export function includeNotice(
+  endpoint: string,
+  include: readonly string[] | undefined,
+  page: ProjectionFields & { results: readonly unknown[] },
+): string | undefined {
+  if (!include?.length) return;
+  const leftOut = leftOutAt(endpoint);
+  const asked = [...new Set(include)].map((entry) => ({
+    entry,
+    paths: includedPaths(leftOut, entry),
+  }));
+  const ignored = asked.filter(({ paths }) => paths.length === 0).map(({ entry }) => entry);
+  const absent =
+    page.projected_fields || page.results.length === 0
+      ? []
+      : asked.flatMap(({ paths }) =>
+          pathsNotCarried(page.results, paths).length === paths.length ? paths : [],
+        );
+  const takes =
+    leftOut.length > 0
+      ? `on ${endpoint} it takes ${leftOut.join(', ')}, a path beneath one, or a parent of one.`
+      : `${endpoint} leaves no path out of its records by default.`;
+  const notices = [
+    ignored.length > 0 ? `include ignored ${codeSpans(ignored)}: ${takes}` : '',
+    absent.length > 0 ? notCarriedNotice([...new Set(absent)]) : '',
+  ];
+  return notices.filter(Boolean).join(' ') || undefined;
+}
+
+/**
  * `include` description for a search tool with left-out paths, naming them per
  * endpoint from `[label, endpoint]` pairs. The input's schema is the `fields`
  * grammar, `fieldSelection()` in `schema-utils.ts`.
@@ -421,7 +479,7 @@ export function includeDescription(
   const named = endpoints.map(
     ([label, endpoint]) => `${LEFT_OUT_BY_DEFAULT[endpoint].join(', ')} on ${label}`,
   );
-  return `Paths left out of each record by default, to return: ${named.join('; ')}. Name one whole, or a path beneath one for that field alone; with fields, entries join the projection. A search clause on a left-out path also returns it.`;
+  return `Paths left out of each record by default, to return: ${named.join('; ')}. Name one, a parent for each left out beneath it, or a field beneath one; with fields, these join the projection. A search clause on a left-out path also returns it.`;
 }
 
 /**
@@ -447,8 +505,12 @@ export function projectionNotice(
   if (!paths) return;
   const projected = `Records projected to the requested fields (${codeSpans(paths)}) plus each record's identity key; every other field is left out on request.`;
   const absent = result.results.length > 0 ? pathsNotCarried(result.results, paths) : [];
-  if (absent.length === 0) return projected;
-  return `${projected} No record in this page carries ${codeSpans(absent)} — check it against the keys records carry (openfda_describe_fields lists the searchable ones); records are sparse, so a path can be absent from one page and present on another.`;
+  return absent.length === 0 ? projected : `${projected} ${notCarriedNotice(absent)}`;
+}
+
+/** The sentence naming requested paths no record on the page carries. */
+function notCarriedNotice(paths: readonly string[]): string {
+  return `No record in this page carries ${codeSpans(paths)} — check it against the keys records carry (openfda_describe_fields lists the searchable ones); records are sparse, so a path can be absent from one page and present on another.`;
 }
 
 /** Each path as an inline code span, comma-separated. */

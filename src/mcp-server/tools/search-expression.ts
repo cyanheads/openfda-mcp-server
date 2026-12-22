@@ -1,6 +1,8 @@
 /**
- * @fileoverview Caller-authored Lucene searches. The schema spaces separators.
- * Handlers resolve dates and quote joined terms before the local syntax guard.
+ * @fileoverview Caller-authored Lucene searches: the pipeline every `search`
+ * tool runs before a request ({@link prepareSearch}). It rewrites what has one
+ * reading, rejects what openFDA cannot answer, and returns the string to send
+ * with the notice on how openFDA reads it.
  * @module mcp-server/tools/search-expression
  */
 
@@ -8,8 +10,23 @@ import type { TypedFail } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
 import { blankAsUnset, nonBlankString } from '@/mcp-server/tools/schema-utils.js';
-import { delimiterAt, joinedTermEnd, startsField } from '@/mcp-server/tools/search-clauses.js';
-import { rewriteSearchDates } from '@/mcp-server/tools/search-dates.js';
+import {
+  delimiterAt,
+  joinedTermEnd,
+  listed,
+  parseSearch,
+  startsField,
+  UPPERCASE_OPERATORS,
+} from '@/mcp-server/tools/search-clauses.js';
+import { impossibleDate, rewriteSearchDates } from '@/mcp-server/tools/search-dates.js';
+import { rewriteLetterCase } from '@/mcp-server/tools/search-letter-case.js';
+import { searchReadingNotice, unsearchableValue } from '@/mcp-server/tools/search-reading.js';
+import {
+  capitalizeOperators,
+  joinComparators,
+  readRanges,
+  readSingleQuotes,
+} from '@/mcp-server/tools/search-rewrites.js';
 
 /* --- characters openFDA refuses --- */
 
@@ -383,9 +400,9 @@ const SEARCH_FAULT_MESSAGE: Record<SearchDelimiterFault, string> = {
 export const malformedSearchError = {
   reason: 'malformed_search',
   code: JsonRpcErrorCode.ValidationError,
-  when: 'search has an unbalanced quote, group, range or regular expression, a trailing backslash, or a character openFDA refuses.',
+  when: 'search has an unbalanced quote, group, range or regular expression, a trailing backslash, a character openFDA refuses, a date that does not exist, or a value with no letter or digit on a text field.',
   recovery:
-    'Close the unterminated quote, group, range, or regular expression, write a literal " ( ) [ ] or backslash escaped with a backslash, or replace the character the message names as the message says.',
+    'Close the unterminated quote, group, range, or regular expression, write a literal " ( ) [ ] or backslash escaped with a backslash, or replace the character or value the message names as the message says.',
   thrownBy: 'service',
 } as const;
 
@@ -439,10 +456,7 @@ export function assertSearchDelimitersBalanced(
 
 /* --- search `+` separators --- */
 
-/** Lucene's word operators — uppercase only; `and` or `to` is an ordinary term. */
-const OPERATOR_WORDS = new Set(['AND', 'OR', 'NOT', 'TO']);
-
-/** The longest word operator plus one, so `AND` is told apart from `BAND` or `ANDROID`. */
+/** The longest of {@link UPPERCASE_OPERATORS} plus one, so `AND` is told apart from `BAND` or `ANDROID`. */
 const OPERATOR_SCAN = 4;
 
 /** Characters that end a word operator: whitespace, `+`, a quote, or a group or range delimiter. */
@@ -452,6 +466,31 @@ const OPERATOR_BOUNDARY = /[\s+"()[\]{}]/;
 const NON_TERM_CHAR = /[\s+\-!(){}[\]^"~:\\/&|]/;
 
 const UPPERCASE = /[A-Z]/;
+
+/** A lowercase `and`, `or`, or `not` between two `+`, and one `not` after it. */
+const LOWERCASE_AFTER_PLUS = /\+(?:and|or|not)\+(?:not\+)?/iy;
+
+/** The same word before a `+`, with the character before its own `+`. */
+const LOWERCASE_BEFORE_PLUS = /(.?)\+(and|or|not)$/is;
+
+/**
+ * Whether the `+` at `index` sets off a lowercase operator word that can only be
+ * an operator: `x+and+b:y`, where a clause, group, or quoted value follows, or
+ * `"x"+and+y`, where one ends before it. Between two plain words it can be text
+ * (`Salt+and+Vinegar`), and every `+` stays.
+ */
+function touchesLowercaseOperator(search: string, index: number, escapedAt: number): boolean {
+  const opensOperand = (at: number) => /["([{/]/.test(search[at] ?? '') || startsField(search, at);
+  LOWERCASE_AFTER_PLUS.lastIndex = index;
+  if (LOWERCASE_AFTER_PLUS.test(search) && opensOperand(LOWERCASE_AFTER_PLUS.lastIndex)) {
+    return true;
+  }
+  const before = LOWERCASE_BEFORE_PLUS.exec(search.slice(Math.max(0, index - 5), index));
+  if (!before) return false;
+  const [text, previous = '', word = ''] = before;
+  const closed = '")]}'.includes(previous) && previous !== '' && escapedAt !== index - text.length;
+  return opensOperand(index + 1) || (closed && word.toLowerCase() !== 'not');
+}
 
 /** What can open a clause after a required-operator `+`: a field or term, a phrase, a group, or a range. */
 const CLAUSE_START = /[A-Za-z0-9_"/([{]/;
@@ -499,7 +538,7 @@ function isSeparatorPlus(
     start -= 1;
   }
   if (
-    OPERATOR_WORDS.has(search.slice(start, index)) &&
+    UPPERCASE_OPERATORS.has(search.slice(start, index)) &&
     (start === 0 || (escapedAt !== start - 1 && OPERATOR_BOUNDARY.test(search[start - 1] ?? '')))
   ) {
     return true;
@@ -509,11 +548,12 @@ function isSeparatorPlus(
     end += 1;
   }
   if (
-    OPERATOR_WORDS.has(search.slice(index + 1, end)) &&
+    UPPERCASE_OPERATORS.has(search.slice(index + 1, end)) &&
     (end === search.length || OPERATOR_BOUNDARY.test(search[end] ?? ''))
   ) {
     return true;
   }
+  if (touchesLowercaseOperator(search, index, escapedAt)) return true;
 
   if (requiredStyle) return false;
 
@@ -542,7 +582,8 @@ function isSeparatorPlus(
  * unescaped `+` outside a quoted phrase, in a separator position, is rewritten:
  *
  * - touching a standalone `AND`, `OR`, `NOT`, or `TO` (uppercase, as Lucene reads
- *   them; inside a range too);
+ *   them; inside a range too), or a lowercase `and`, `or`, or `not` that can only
+ *   be an operator ({@link touchesLowercaseOperator});
  * - right after a closing `"`, `)`, `]`, or `}`;
  * - right before a `field:` prefix when the character before the `+` ends a term.
  *
@@ -645,16 +686,27 @@ function quoteJoinedTerms(search: string): string {
   return out + search.slice(copiedTo);
 }
 
+/** A `search` after the rewrites that keep its length, and what a notice says about them. */
+interface PreprocessedSearch {
+  folds: SmartPunctuationFold[];
+  /** Each value whose single quotes were read as double quotes, as sent. */
+  phrases: string[];
+  search: string;
+}
+
 /**
  * Length-preserving pre-pass over a caller's `search`: spaces refused whitespace,
- * folds unambiguous smart punctuation to ASCII, and turns URL-form `+`
- * separators into spaces. Every rewrite is 1-for-1 in UTF-16 units so any
- * refused-character position reported later stays exact.
+ * folds unambiguous smart punctuation to ASCII, reads single quotes around a
+ * value as double quotes, turns URL-form `+` separators into spaces, and writes
+ * each range's `TO` in capitals. Every rewrite is 1-for-1 in UTF-16 units so any
+ * refused-character position reported later stays exact. The quotes come before
+ * anything that reads a delimiter, since one inside a quoted value is text.
  */
-function preprocessSearch(search: string): { folds: SmartPunctuationFold[]; search: string } {
-  const spaced = search.replace(EVERY_WHITESPACE, ' ');
-  const { folds, text: folded } = foldSmartPunctuation(spaced);
-  return { folds, search: normalizeSearchSeparators(folded) };
+function preprocessSearch(search: string): PreprocessedSearch {
+  const { folds, text } = foldSmartPunctuation(search.replace(EVERY_WHITESPACE, ' '));
+  const quoted = readSingleQuotes(text);
+  const ranged = readRanges(normalizeSearchSeparators(quoted.search));
+  return { folds, phrases: [...quoted.phrases, ...ranged.phrases], search: ranged.search };
 }
 
 /** Keep character positions intact until the endpoint is known. */
@@ -677,16 +729,34 @@ export function optionalSearchInput(tool?: string) {
   return blankAsUnset(nonBlankString().optional(), { field: 'search', tool });
 }
 
-/** Length-changing rewrites must leave refused characters at their original positions. */
+/**
+ * The rewrites that can change the length, which must leave refused characters at
+ * their original positions. A comparator joins its value before the date step
+ * reads it. The operator words come after the steps that quote a value, which
+ * settles whether the `and` beside it is an operator, and before letter case,
+ * which would quote the `or` in `product_code:(not or dxn)` as a value. Where
+ * that step quotes a value, the operators are read again, so a second pass over
+ * the result changes nothing.
+ */
 export function normalizeSearch(endpoint: string, search: string): string {
   if (SEARCH_REFUSED_CHARACTER.test(search)) return search;
-  return quoteJoinedTerms(rewriteSearchDates(endpoint, search));
+  const joined = joinComparators(endpoint, search);
+  const dated = rewriteSearchDates(endpoint, joined);
+  const read = capitalizeOperators(endpoint, quoteJoinedTerms(dated));
+  const cased = rewriteLetterCase(endpoint, read);
+  return cased === read ? read : capitalizeOperators(endpoint, cased);
 }
 
-/** Prepared `search` filter and any smart-punctuation fold notice for the call. */
+/** Prepared `search` filter, and the notice on what was rewritten and how openFDA reads the result. */
 export interface PreparedSearch<T extends string | undefined = string | undefined> {
-  foldNotice?: string | undefined;
   search: T;
+  searchNotice?: string | undefined;
+}
+
+/** Notice naming each value whose single quotes were read as double quotes. */
+function singleQuoteNotice(phrases: readonly string[]): string | undefined {
+  if (phrases.length === 0) return;
+  return `Read single quotes as double quotes: ${listed([...new Set(phrases)].map(codeLiteral))}.`;
 }
 
 /** The single caller filter for the service, cursor binding, staging, and notices. */
@@ -706,10 +776,22 @@ export function prepareSearch(
   ctx: MalformedSearchContext,
 ): PreparedSearch {
   if (search === undefined) return { search: undefined };
-  const { folds, search: pre } = preprocessSearch(search);
+  const { folds, phrases, search: pre } = preprocessSearch(search);
   const normalized = normalizeSearch(endpoint, pre);
   assertSearchDelimitersBalanced(normalized, ctx);
-  return { search: normalized, foldNotice: smartPunctuationNotice(folds) };
+  const parsed = parseSearch(normalized);
+  const fault =
+    impossibleDate(endpoint, normalized, parsed) ?? unsearchableValue(endpoint, normalized, parsed);
+  if (fault !== undefined) throw ctx.fail('malformed_search', fault);
+  const notices = [
+    smartPunctuationNotice(folds),
+    singleQuoteNotice(phrases),
+    searchReadingNotice(endpoint, normalized, parsed),
+  ].filter((notice) => notice !== undefined);
+  return {
+    search: normalized,
+    searchNotice: notices.length > 0 ? notices.join(' ') : undefined,
+  };
 }
 
 /**

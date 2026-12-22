@@ -1,20 +1,49 @@
 /**
  * @fileoverview Selection logic behind `openfda_drug_profile`: the Drugs@FDA ranking that
  * picks a drug's own application (`pickApplication`), the approval section built from it
- * and its original submission (`originalApproval`), and the shortage summary over the
- * newest records. Pure functions over openFDA records, kept apart from the tool's fan-out
- * and rendering.
+ * and its original submission (`originalApproval`), the supplement a label may predate
+ * (`supplementAfterLabel`), and the shortage section, whose record is the brand's own, else
+ * the ingredient's alone (`isIngredientAlone`), else the newest.
+ * Pure functions over openFDA records, kept apart from the tool's fan-out and rendering.
  * @module mcp-server/tools/drug-profile-sections
  */
 
 import { truncate } from '@/mcp-server/tools/format-utils.js';
 
+/** One run of letters and digits. */
+const WORD = /[\p{L}\p{N}]+/gu;
+
 /**
  * Lowercased runs of letters and digits — the words openFDA's analyzer keeps from a
  * quoted phrase, so `ADALIMUMAB-AACF` is `adalimumab aacf` and `metformin` stays one.
  */
-export function wordsOf(text: string): string[] {
-  return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+function wordsOf(text: string): string[] {
+  return text.toLowerCase().match(WORD) ?? [];
+}
+
+/**
+ * True when `needle`'s words occur, consecutively and in order, among `haystack`'s —
+ * the whole-word, case-insensitive match the phrase query itself makes. Matched with
+ * Knuth–Morris–Pratt over the word arrays, so it stays linear in both inputs whatever
+ * the caller types: a naive rescan from every start goes quadratic on repeated words.
+ */
+export function containsWords(haystack: string, needle: string): boolean {
+  const pattern = wordsOf(needle);
+  const words = wordsOf(haystack);
+  if (pattern.length === 0 || pattern.length > words.length) return false;
+  // fallback[i]: length of the longest proper prefix of pattern[0..i] that is also its suffix.
+  const fallback = new Array<number>(pattern.length).fill(0);
+  for (let i = 1, k = 0; i < pattern.length; i++) {
+    while (k > 0 && pattern[i] !== pattern[k]) k = fallback[k - 1] as number;
+    if (pattern[i] === pattern[k]) k++;
+    fallback[i] = k;
+  }
+  for (let i = 0, k = 0; i < words.length; i++) {
+    while (k > 0 && words[i] !== pattern[k]) k = fallback[k - 1] as number;
+    if (words[i] === pattern[k]) k++;
+    if (k === pattern.length) return true;
+  }
+  return false;
 }
 
 /** First non-empty string in an openFDA array field (or a bare string), else null. */
@@ -207,6 +236,11 @@ export interface Approval {
 /** What an application's original approval contributes to its approval section. */
 type OriginalApproval = Pick<Approval, 'approvalDate' | 'reviewPriority' | 'submissionClass'>;
 
+/** An application's `submissions[]`, empty when the record carries none. */
+function submissionsOf(app: Record<string, unknown>): Record<string, unknown>[] {
+  return Array.isArray(app.submissions) ? (app.submissions as Record<string, unknown>[]) : [];
+}
+
 /** Negative when `a` is the earlier original: by date (undated last), then by number. */
 function compareOriginals(a: Record<string, unknown>, b: Record<string, unknown>): number {
   const dateA = first(a.submission_status_date);
@@ -224,15 +258,12 @@ function compareOriginals(a: Record<string, unknown>, b: Record<string, unknown>
  * status `AP`, the earliest `submission_status_date`, ties to the lowest
  * `submission_number` — array order is not chronology. All three facts come from
  * that one submission, and all are null when there is none: a tentative approval
- * only, a record that starts at a supplement, or no `submissions`. A supplement's
- * date is never read.
+ * only, a record that starts at a supplement, or no `submissions`. No supplement
+ * stands in for it.
  */
 export function originalApproval(app: Record<string, unknown>): OriginalApproval {
-  const submissions = Array.isArray(app.submissions)
-    ? (app.submissions as Record<string, unknown>[])
-    : [];
   let original: Record<string, unknown> | undefined;
-  for (const submission of submissions) {
+  for (const submission of submissionsOf(app)) {
     if (submission.submission_type !== 'ORIG' || submission.submission_status !== 'AP') continue;
     if (original === undefined || compareOriginals(submission, original) < 0) original = submission;
   }
@@ -245,6 +276,53 @@ export function originalApproval(app: Record<string, unknown>): OriginalApproval
     submissionClass:
       first(original.submission_class_code_description) ?? first(original.submission_class_code),
   };
+}
+
+/** Supplement classes that change what a label says: a new use, or its text. */
+const LABEL_CLASSES = new Set(['EFFICACY', 'LABELING']);
+
+/**
+ * How many days a label may predate a supplement and still be taken to carry it: a label
+ * is often dated days before the approval of the text it already holds.
+ */
+const LABEL_LEAD_DAYS = 30;
+
+/**
+ * Days since the epoch of a `YYYYMMDD` date, or null when it is not eight digits. Counted
+ * in UTC, where every day is 24 hours, so a difference is a whole number of days anywhere.
+ */
+function dayNumber(date: string | null): number | null {
+  const [, year, month, day] = /^(\d{4})(\d{2})(\d{2})$/.exec(date ?? '') ?? [];
+  return year === undefined
+    ? null
+    : Date.UTC(Number(year), Number(month) - 1, Number(day)) / 86_400_000;
+}
+
+/**
+ * The `submission_status_date` (`YYYYMMDD`) of an application's latest approved efficacy or
+ * labeling supplement when it is more than {@link LABEL_LEAD_DAYS} days after a label's
+ * `effectiveTime`, else null. Array order is not chronology. A manufacturing, REMS, or
+ * tentatively approved supplement never counts, nor does one without a readable date.
+ */
+export function supplementAfterLabel(
+  app: Record<string, unknown>,
+  effectiveTime: string | null,
+): string | null {
+  const labelDay = dayNumber(effectiveTime);
+  if (labelDay === null) return null;
+  let latest: string | null = null;
+  let latestDay = labelDay + LABEL_LEAD_DAYS;
+  for (const submission of submissionsOf(app)) {
+    if (submission.submission_type !== 'SUPPL' || submission.submission_status !== 'AP') continue;
+    if (!LABEL_CLASSES.has(first(submission.submission_class_code) ?? '')) continue;
+    const date = first(submission.submission_status_date);
+    const day = dayNumber(date);
+    if (day !== null && day > latestDay) {
+      latest = date;
+      latestDay = day;
+    }
+  }
+  return latest;
 }
 
 /** The approval section for a picked application, ranked among `candidates` matches. */
@@ -263,12 +341,17 @@ export function approvalOf(app: Record<string, unknown>, candidates: number): Ap
 export interface Shortage {
   availability: string | null;
   company: string | null;
+  generic_name: string | null;
+  /** `MM/DD/YYYY`, as stored. */
+  initial_posting_date: string | null;
   namesInput: boolean;
   presentation: string | null;
   product: string | null;
   status: string | null;
   statusCounts: Array<{ status: string | null; count: number }>;
   total: number;
+  /** `MM/DD/YYYY`, as stored. */
+  update_date: string | null;
 }
 
 /** The lead of a shortage presentation (`Hyrimoz` of `Hyrimoz, Injection, …`), or null. */
@@ -303,16 +386,68 @@ function shortageMatch(records: Record<string, unknown>[], term: string) {
   return longer;
 }
 
-/** Summarize the newest records and retain the longer matched name for attribution. */
+/**
+ * What joins two ingredients, or a drug and its diluent, in a name (`Cefazolin in Dextrose`).
+ * Wider than {@link COMBINATION}: `in` joins no active ingredients, so it has no say in
+ * ranking applications.
+ */
+const INGREDIENT_SEPARATOR = /[,;/+]|\s(?:and|with|in)\s/i;
+
+/**
+ * True when `name` joins several ingredients, or a drug and its diluent: a separator with
+ * words on both sides, so the stray one that ends `epinephrine;` joins nothing.
+ */
+export function joinsIngredients(name: string): boolean {
+  return name.split(INGREDIENT_SEPARATOR).filter((part) => wordsOf(part).length > 0).length > 1;
+}
+
+/**
+ * The ingredients of a shortage record's `generic_name`: the text before the first word of
+ * its `dosage_form`, since a comma from there on is the form's own (`Metformin Hydrochloride
+ * Tablet, Extended Release`). The whole name when the record gives no form, or the name
+ * does not hold it past its first word.
+ */
+function ingredientText(genericName: string, dosageForm: string | null): string {
+  const form = wordsOf(dosageForm ?? '')[0];
+  const words = [...genericName.matchAll(WORD)];
+  const at = words.findIndex(([word]) => word.toLowerCase() === form);
+  return at > 0 ? genericName.slice(0, words[at]?.index) : genericName;
+}
+
+/**
+ * True when the shortage feed lists `rec` for the ingredient `key` names and nothing beside
+ * it. The name can be the longer (`Sterile Water Injection` for `water`) or the key can
+ * (`AZITHROMYCIN DIHYDRATE` for `Azithromycin Tablet`), so either may hold the other.
+ */
+export function isIngredientAlone(rec: Record<string, unknown>, key: string): boolean {
+  const name = first(rec.generic_name) ?? '';
+  const ingredients = ingredientText(name, first(rec.dosage_form));
+  return (
+    !joinsIngredients(ingredients) && (containsWords(name, key) || containsWords(key, ingredients))
+  );
+}
+
+/**
+ * The shortage section over `records`, newest first, of `total` matches. The record shown is
+ * the brand's own ({@link shortageMatch}), else the newest for the ingredient alone, else the
+ * newest. `keyIsCombination` skips the middle step: a key that names several ingredients
+ * has no one ingredient to look for.
+ *
+ * `longerName` is the brand name matched when it is longer than the input. `listedAs` is
+ * every distinct `generic_name` read when the middle step found no record, else empty.
+ */
 export function summarizeShortage(
   records: Record<string, unknown>[],
   total: number,
   term: string,
   key: string,
-): { shortage: Shortage | null; longerName: string | null } {
+  keyIsCombination: boolean,
+): { shortage: Shortage | null; longerName: string | null; listedAs: string[] } {
   const own = key === term ? undefined : shortageMatch(records, term);
-  const shown = own?.record ?? records[0];
-  if (shown === undefined) return { shortage: null, longerName: null };
+  const single = own === undefined && !keyIsCombination;
+  const alone = single ? records.find((rec) => isIngredientAlone(rec, key)) : undefined;
+  const shown = own?.record ?? alone ?? records[0];
+  if (shown === undefined) return { shortage: null, longerName: null, listedAs: [] };
   const counts = new Map<string | null, number>();
   for (const rec of records) {
     const status = first(rec.status);
@@ -322,13 +457,21 @@ export function summarizeShortage(
     status: first(shown.status),
     availability: shown.availability ? truncate(shown.availability as string, 300) : null,
     product: own?.product ?? first(openfdaOf(shown).brand_name) ?? presentationLead(shown),
+    generic_name: first(shown.generic_name),
     company: first(shown.company_name),
     presentation: first(shown.presentation),
+    initial_posting_date: first(shown.initial_posting_date),
+    update_date: first(shown.update_date),
     namesInput: key === term || own !== undefined,
     total,
     statusCounts: [...counts]
       .map(([status, count]) => ({ status, count }))
       .sort((a, b) => b.count - a.count),
   };
-  return { shortage, longerName: own?.longerName ?? null };
+  return {
+    shortage,
+    longerName: own?.longerName ?? null,
+    listedAs:
+      single && alone === undefined ? strings(records.map((rec) => first(rec.generic_name))) : [],
+  };
 }

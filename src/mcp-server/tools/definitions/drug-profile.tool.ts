@@ -5,8 +5,9 @@
  * approval, shortage). Resolving identity once and keying the recall and shortage sub-queries
  * off one fan-out key derived from it is what prevents the identifier drift that breaks naive
  * tool chaining. Identity, label, approval, and shortage are each chosen by a rule — an
- * original packager's label, the drug's own Drugs@FDA application (`pickApplication`) —
- * and name the product they describe, all inside one profile deadline.
+ * original packager's label (the newest of equal matches), the drug's own Drugs@FDA
+ * application (`pickApplication`), its own shortage record (`summarizeShortage`) — and name
+ * the product they describe, all inside one profile deadline.
  * @module mcp-server/tools/definitions/drug-profile
  */
 
@@ -15,13 +16,15 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { defaultIsTransient } from '@cyanheads/mcp-ts-core/utils';
 import {
   approvalOf,
+  containsWords,
   first,
+  joinsIngredients,
   openfdaOf,
   originalPackager,
   pickApplication,
   strings,
   summarizeShortage,
-  wordsOf,
+  supplementAfterLabel,
 } from '@/mcp-server/tools/drug-profile-sections.js';
 import { codeLiteral, recordItem, recordLine, truncate } from '@/mcp-server/tools/format-utils.js';
 import { nonBlankString } from '@/mcp-server/tools/schema-utils.js';
@@ -85,31 +88,6 @@ function phrase(term: string): string {
  */
 function hasSearchableCharacter(term: string): boolean {
   return /[A-Za-z0-9]/.test(term);
-}
-
-/**
- * True when `needle`'s words occur, consecutively and in order, among `haystack`'s —
- * the whole-word, case-insensitive match the phrase query itself makes. Matched with
- * Knuth–Morris–Pratt over the word arrays, so it stays linear in both inputs whatever
- * the caller types: a naive rescan from every start goes quadratic on repeated words.
- */
-function containsWords(haystack: string, needle: string): boolean {
-  const pattern = wordsOf(needle);
-  const words = wordsOf(haystack);
-  if (pattern.length === 0 || pattern.length > words.length) return false;
-  // fallback[i]: length of the longest proper prefix of pattern[0..i] that is also its suffix.
-  const fallback = new Array<number>(pattern.length).fill(0);
-  for (let i = 1, k = 0; i < pattern.length; i++) {
-    while (k > 0 && pattern[i] !== pattern[k]) k = fallback[k - 1] as number;
-    if (pattern[i] === pattern[k]) k++;
-    fallback[i] = k;
-  }
-  for (let i = 0, k = 0; i < words.length; i++) {
-    while (k > 0 && words[i] !== pattern[k]) k = fallback[k - 1] as number;
-    if (words[i] === pattern[k]) k++;
-    if (k === pattern.length) return true;
-  }
-  return false;
 }
 
 /**
@@ -369,20 +347,28 @@ function matchScore(generic: string, brand: string, termLower: string): number {
   return s;
 }
 
-/** Pick the candidate whose generic/brand names best match the requested term (see matchScore). */
-function bestMatch<T>(
-  results: T[],
+/**
+ * Pick the candidate whose generic/brand names best match the requested term (see
+ * matchScore), the latest `effective_time` (`YYYYMMDD`) among equal scores, then the first
+ * in response order. An undated record ranks behind a dated one, so drug/ndc records, which
+ * carry no date, keep response order.
+ */
+function bestMatch(
+  results: Record<string, unknown>[],
   termLower: string,
-  namesOf: (r: T) => { generic: string; brand: string },
-): T | undefined {
-  let best: T | undefined;
+  namesOf: (rec: Record<string, unknown>) => { generic: string; brand: string },
+): Record<string, unknown> | undefined {
+  let best: Record<string, unknown> | undefined;
   let bestScore = Number.NEGATIVE_INFINITY;
-  for (const r of results) {
-    const { generic, brand } = namesOf(r);
-    const s = matchScore(generic, brand, termLower);
-    if (s > bestScore) {
-      bestScore = s;
-      best = r;
+  let bestDate = '';
+  for (const rec of results) {
+    const { generic, brand } = namesOf(rec);
+    const score = matchScore(generic, brand, termLower);
+    const date = first(rec.effective_time) ?? '';
+    if (score > bestScore || (score === bestScore && date > bestDate)) {
+      best = rec;
+      bestScore = score;
+      bestDate = date;
     }
   }
   return best;
@@ -455,10 +441,16 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           .describe('SPL set ID for the drug label, when available.'),
       })
       .describe(
-        "Identity of one product: an original packager's drug/label record matching the name, else any label matching the name, else a drug/ndc record — replaced by the approval application's own original-packager label whenever the record found is not it.",
+        "Identity of one product: an original packager's drug/label record matching the name, else any label matching the name, else a drug/ndc record — replaced by the approval application's own original-packager label whenever the record found is not it. Of labels that match the name equally well, the newest by effective_time.",
       ),
     label: z
       .object({
+        effective_time: z
+          .string()
+          .nullable()
+          .describe(
+            "Effective date of the label shown (YYYYMMDD); a repackager's label carries its own.",
+          ),
         indications: z.string().nullable().describe('Indications and usage (truncated).'),
         warnings: z
           .string()
@@ -494,6 +486,12 @@ export const drugProfileTool = tool('openfda_drug_profile', {
               .describe('A reaction term paired with its report count.'),
           )
           .describe('Most-frequent reported reactions, descending.'),
+        last_updated: z
+          .string()
+          .nullable()
+          .describe(
+            'Date openFDA last updated its adverse-event data (YYYY-MM-DD), which can run weeks behind the rest.',
+          ),
       })
       .nullable()
       .describe('Adverse-event summary aggregated over drug/event, or null when unavailable.'),
@@ -572,11 +570,25 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           .describe(
             "Product the shown record covers: its openfda.brand_name, else its presentation's lead.",
           ),
+        generic_name: z
+          .string()
+          .nullable()
+          .describe(
+            'How the shortage feed lists the shown record (its own generic_name): ingredients, then dosage form.',
+          ),
         company: z.string().nullable().describe('Company the shown record names (company_name).'),
         presentation: z
           .string()
           .nullable()
           .describe('Presentation the shown record covers: product, dosage form, strength, NDC.'),
+        initial_posting_date: z
+          .string()
+          .nullable()
+          .describe('When the shown record was first posted (MM/DD/YYYY).'),
+        update_date: z
+          .string()
+          .nullable()
+          .describe('When the shown record was last updated (MM/DD/YYYY).'),
         namesInput: z
           .boolean()
           .describe(
@@ -600,7 +612,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       })
       .nullable()
       .describe(
-        'One drug/shortages record whose generic_name or openfda.generic_name matches meta.fanOutKey. Among the newest 100, prefer an exact brand name, then a whole-word prefix, newest first within each group. Use the presentation before the first comma when no linked brand name matches. Otherwise show the newest record. Null when no record matches the key or the search failed (listed in degraded).',
+        'One drug/shortages record whose generic_name or openfda.generic_name matches meta.fanOutKey. Among the newest 100, prefer an exact brand name, then a whole-word prefix, newest first within each group. Use the presentation before the first comma when no linked brand name matches. With no brand match, show the newest record listed for the ingredient alone (its generic_name names no other ingredient or diluent); when none is, or the key names a combination, show the newest record. Null when no record matches the key or the search failed (listed in degraded).',
       ),
     degraded: z
       .array(
@@ -648,7 +660,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       .string()
       .optional()
       .describe(
-        'Guidance when smart punctuation was folded, the drug could not be resolved, upstream errors degraded the profile, a failed label lookup left another label shown, the shortage matched a longer name, or the approval ranking or shortage counts covered only the first 100 matches. Absent otherwise.',
+        "Guidance when smart punctuation was folded, the drug could not be resolved, upstream errors degraded the profile, no label or Drugs@FDA application matched the name, a failed label lookup left another label shown, the label predates its application's latest efficacy or labeling supplement by over 30 days, the shortage matched a longer name, no shortage record is listed for the ingredient alone, the approval ranking or shortage counts covered only the first 100 matches, or none of the recalls shown names the input. Absent otherwise.",
       ),
   },
 
@@ -770,6 +782,10 @@ export const drugProfileTool = tool('openfda_drug_profile', {
      */
     const key = fanOutKeyFor(term, identity.generic_name, identity.brand_names[0]);
     const keyPhrase = phrase(key);
+    // Read off the name the key came from: a `;` between its ingredients is a space in the key.
+    const keyIsCombination = joinsIngredients(
+      key === term ? folded.text : (identity.generic_name ?? identity.brand_names[0] ?? key),
+    );
     const picked = selectionRes ? pickApplication(selectionRes.results, term, key) : undefined;
     const pickNumber = picked ? first(picked.application_number) : null;
     if (labelRecord && pickNumber !== null) identity = identityFromLabel(labelRecord, pickNumber);
@@ -828,6 +844,11 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           }),
         sink,
       ),
+      /**
+       * Newest first, so the application's newest label is on the page whatever number it
+       * has. The name searches stay unsorted: by date, newer combinations would take the
+       * places plain labels hold.
+       */
       ownLabelFor === null
         ? null
         : settle(
@@ -835,6 +856,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
             () =>
               query('drug/label', {
                 search: `openfda.application_number:"${phrase(ownLabelFor)}" AND openfda.is_original_packager:true`,
+                sort: 'effective_time:desc',
                 limit: 5,
               }),
             sink,
@@ -872,6 +894,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
 
     const label = labelRecord
       ? {
+          effective_time: first(labelRecord.effective_time),
           indications: section(labelRecord.indications_and_usage),
           /**
            * Rx SPL labels carry safety text in boxed_warning / warnings_and_cautions;
@@ -889,6 +912,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       total: number;
       seriousCount: number;
       topReactions: Array<{ term: string; count: number }>;
+      last_updated: string | null;
     } | null = null;
     /**
      * All three sub-queries or nothing: a failed one leaves the section unknown
@@ -899,12 +923,18 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         term: String(r.term),
         count: Number(r.count ?? 0),
       }));
-      const total = eventTotalRes.meta.total;
+      const { total, lastUpdated } = eventTotalRes.meta;
       const seriousBucket = seriousRes.results.find((b) => String(b.term) === '1');
       // A matched set with no serious=1 bucket has no serious reports.
       const seriousCount = Number(seriousBucket?.count ?? 0);
       if (topReactions.length > 0 || total > 0) {
-        adverse_events = { total, seriousCount, topReactions };
+        adverse_events = {
+          total,
+          seriousCount,
+          topReactions,
+          // `unknown` is the service's word for a response that carried no date.
+          last_updated: lastUpdated === 'unknown' ? null : lastUpdated,
+        };
       }
     }
 
@@ -932,9 +962,9 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           ? approvalOf(fallbackPick, fallbackRes.meta.total)
           : null;
 
-    const { shortage, longerName } = shortageRes
-      ? summarizeShortage(shortageRes.results, shortageRes.meta.total, term, key)
-      : { shortage: null, longerName: null };
+    const { shortage, longerName, listedAs } = shortageRes
+      ? summarizeShortage(shortageRes.results, shortageRes.meta.total, term, key, keyIsCombination)
+      : { shortage: null, longerName: null, listedAs: [] };
 
     const sectionsFound = [
       label,
@@ -1006,10 +1036,26 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       notices.push(
         `Could not resolve ${codeLiteral(input.drug)} to an FDA drug. Check the spelling, try the generic name, or query openfda_get_drug_label / openfda_lookup_ndc directly.`,
       );
+    } else if (resolvedVia !== 'label' && approval === null && key.toLowerCase() === termLower) {
+      /**
+       * Nothing failed, so every search named here ran and missed. An approval makes the
+       * name a US one, and under any other key the sections describe that key's drug.
+       */
+      const missed =
+        resolvedVia === 'none'
+          ? `No drug label, NDC Directory listing, or Drugs@FDA application matched ${codeLiteral(term)}`
+          : `No drug label or Drugs@FDA application matched ${codeLiteral(term)}, only an NDC Directory listing`;
+      const events = adverse_events
+        ? ' Adverse events are reports that used the name as typed.'
+        : '';
+      notices.push(
+        `${missed}, so an empty section describes that name, not the drug.${events} If US labels use another name for this drug, profile its US generic name.`,
+      );
     }
     /**
      * A failed lookup could only have found a label the rule ranks above the one
-     * shown — unless the one shown is already the picked application's own.
+     * shown — unless the one shown is already the picked application's own, where it
+     * could at most have found a newer label of that application.
      */
     const failedLookups = sink.failures.filter((f) => f.section === 'label');
     let shorten = degraded.some((d) => d.reason === 'query_too_long');
@@ -1031,10 +1077,32 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         `Label lookup partly failed — ${lookups}; the label shown is ${owner}${filing}.${advice}`,
       );
     }
+    /**
+     * Read on the shown label's own application, which can differ from the approval's, and
+     * only among the records already fetched: one that is not there leaves the age unsaid.
+     */
+    const { application_number: labelApplication } = identity;
+    if (label && labelApplication !== null) {
+      const application = [...(selectionRes?.results ?? []), ...(fallbackRes?.results ?? [])].find(
+        (app) => first(app.application_number) === labelApplication,
+      );
+      const approved = application && supplementAfterLabel(application, label.effective_time);
+      if (approved) {
+        notices.push(
+          `The label shown is dated ${label.effective_time}, and the latest efficacy or labeling supplement Drugs@FDA lists on ${labelApplication} was approved ${approved}, so the label may not carry recent changes.`,
+        );
+      }
+    }
     if (shorten) notices.push(SHORTER_NAME);
     if (longerName) {
       notices.push(
         `The shortage record matched the longer name ${codeLiteral(longerName)}. The name alone cannot confirm the same formulation or strength.`,
+      );
+    }
+    if (shortage && listedAs.length > 0) {
+      const window = shortage.total > CANDIDATE_LIMIT ? `newest ${CANDIDATE_LIMIT} ` : '';
+      notices.push(
+        `None of the ${window}matching shortage records is listed under ${codeLiteral(key)} alone; they are listed as ${listedAs.map(codeLiteral).join(', ')}.`,
       );
     }
     if (approval && approval.candidates > CANDIDATE_LIMIT) {
@@ -1131,6 +1199,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
     lines.push('## Label');
     if (label) {
       lines.push(
+        recordLine`**Effective date:** ${label.effective_time ?? 'n/a'}`,
         recordLine`**Indications:** ${label.indications ?? 'n/a'}`,
         recordLine`**Warnings:** ${label.warnings ?? 'n/a'}`,
         recordLine`**Dosage:** ${label.dosage ?? 'n/a'}`,
@@ -1145,7 +1214,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
     lines.push('## Adverse events');
     if (adverse_events) {
       lines.push(
-        `**Total reports:** ${adverse_events.total} | **Serious count:** ${adverse_events.seriousCount}`,
+        recordLine`**Total reports:** ${adverse_events.total} | **Serious count:** ${adverse_events.seriousCount} | **Data updated:** ${adverse_events.last_updated ?? 'n/a'}`,
       );
       lines.push('**Top reactions** (term — count):');
       if (adverse_events.topReactions.length) {
@@ -1219,7 +1288,9 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         recordLine`**Status:** ${shortage.status ?? 'n/a'}`,
         recordLine`**Availability:** ${shortage.availability ?? 'n/a'}`,
         recordLine`**Product:** ${shortage.product ?? 'n/a'} | **Company:** ${shortage.company ?? 'n/a'}`,
+        recordLine`**Generic name:** ${shortage.generic_name ?? 'n/a'}`,
         recordLine`**Presentation:** ${shortage.presentation ?? 'n/a'}`,
+        recordLine`**Initial posting date:** ${shortage.initial_posting_date ?? 'n/a'} | **Update date:** ${shortage.update_date ?? 'n/a'}`,
         shortage.total > CANDIDATE_LIMIT
           ? recordLine`**Records:** ${shortage.total} — by status over the newest ${CANDIDATE_LIMIT}: ${counts}`
           : recordLine`**Records:** ${shortage.total} — by status: ${counts}`,
@@ -1228,7 +1299,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         const window =
           shortage.total > CANDIDATE_LIMIT ? ` among the newest ${CANDIDATE_LIMIT}` : '';
         lines.push(
-          `No shortage record${window} names ${codeLiteral(meta.drug)} itself; the record above is the newest for the fan-out key.`,
+          `No shortage record${window} names ${codeLiteral(meta.drug)} itself; the record above matched the fan-out key.`,
         );
       }
     } else if (degraded.some((d) => d.section === 'shortage')) {

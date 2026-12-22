@@ -9,6 +9,7 @@ import {
   countExpression,
   getCatalogedEndpoints,
   getFieldGroups,
+  letterCase,
   sortExpression,
 } from '@/mcp-server/tools/field-catalog.js';
 
@@ -53,6 +54,7 @@ export const describeFieldsTool = tool('openfda_describe_fields', {
                       .describe(
                         'Verified single-key sort expression (bare or .exact — either works for cataloged fields); null when not sortable',
                       ),
+                    letterCase: z.string().describe('Letter case a value matches in'),
                     note: z.string().describe('What this field contains'),
                   })
                   .describe('A single searchable field entry'),
@@ -81,7 +83,7 @@ export const describeFieldsTool = tool('openfda_describe_fields', {
     ctx.log.info('Describe fields requested', { endpoint: input.endpoint });
 
     const queryTips =
-      'Use field:value syntax (e.g. generic_name:"carboplatin"). Phrase matching requires double quotes. Combine filters with AND or OR. Every phrase, group, range, and /regular expression/ must close, and a query cannot end on a backslash — write a literal delimiter as \\" \\( \\[ or \\\\. For listed fields, either bare or .exact works in openfda_count_values and sort — the server sends the verified countAs/sortAs form automatically; null means openFDA cannot aggregate or sort that field in any form. For a field not listed here, count identifier fields bare (product_ndc, application_number, pma_number, unique_aer_id_number) and free-text fields with .exact (e.g. patient.reaction.reactionmeddrapt.exact, openfda.brand_name.exact). Terms like a/b and A-12 are quoted automatically. On listed date fields, M/D/YYYY becomes YYYY-MM-DD in terms and range bounds. Inside a field group, write YYYY-MM-DD directly. Date fields take YYYYMMDD and range syntax [20200101 TO 20221231] unless the field\'s note names another form.';
+      'Use field:value syntax (e.g. generic_name:"carboplatin"). Put a value of several words in double quotes: openFDA searches a word with no field in every field. Combine filters with AND, OR, and NOT in capitals. openFDA gives AND and OR no precedence, so a query that uses both needs parentheses: (a:"x" OR b:"y") AND c:"z". Every phrase, group, range, and /regular expression/ must close, and a query cannot end on a backslash — write a literal delimiter as \\" \\( \\[ or \\\\. For listed fields, either bare or .exact works in openfda_count_values and sort — the server sends the verified countAs/sortAs form automatically; null means openFDA cannot aggregate or sort that field in any form. For a field not listed here, count identifier fields bare (product_ndc, application_number, pma_number, unique_aer_id_number) and free-text fields with .exact (e.g. patient.reaction.reactionmeddrapt.exact, openfda.brand_name.exact). Letter case is the case a value matches in, and the server sends a value that way where it can. Terms like a/b and A-12 are quoted automatically. On listed date fields, M/D/YYYY becomes YYYY-MM-DD, and a year or month alone (2024, 2024-01) means all of it, as a value or as a range bound. Date fields take YYYYMMDD and range syntax [20200101 TO 20221231] unless the field\'s note names another form.';
 
     return {
       endpoint: input.endpoint,
@@ -92,6 +94,7 @@ export const describeFieldsTool = tool('openfda_describe_fields', {
           type: field.type,
           countAs: countExpression(field),
           sortAs: sortExpression(field),
+          letterCase: letterCase(field),
           note: field.note,
         })),
       })),
@@ -104,13 +107,15 @@ export const describeFieldsTool = tool('openfda_describe_fields', {
 
     for (const group of result.groups) {
       lines.push(`### ${group.label}`);
-      lines.push('| Field path | Type | Count as | Sort as | Description |');
-      lines.push('|:---|:---|:---|:---|:---|');
+      lines.push('| Field path | Type | Count as | Sort as | Letter case | Description |');
+      lines.push('|:---|:---|:---|:---|:---|:---|');
       for (const field of group.fields) {
         const countAs = field.countAs === null ? 'not countable' : `\`${field.countAs}\``;
         const sortAs = field.sortAs === null ? 'not sortable' : `\`${field.sortAs}\``;
         const note = field.note.replace(/\b(_exists_|_missing_)\b/g, '`$1`');
-        lines.push(`| \`${field.path}\` | ${field.type} | ${countAs} | ${sortAs} | ${note} |`);
+        lines.push(
+          `| \`${field.path}\` | ${field.type} | ${countAs} | ${sortAs} | ${field.letterCase} | ${note} |`,
+        );
       }
       lines.push('');
     }

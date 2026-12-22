@@ -158,7 +158,7 @@ describe('openfda_search_drug_approvals', () => {
   });
 
   // #92 — the endpoint's default page size reaches the request and meta.limit.
-  it('pages drug/drugsfda at its default of 25 when limit is omitted', async () => {
+  it('pages drug/drugsfda at its default of 10 when limit is omitted', async () => {
     mockQuery.mockResolvedValue({
       meta: { total: 0, skip: 0, limit: 0, lastUpdated: '' },
       results: [],
@@ -169,8 +169,8 @@ describe('openfda_search_drug_approvals', () => {
       ctx,
     );
 
-    expect(mockQuery.mock.calls[0]![1]).toMatchObject({ limit: 25 });
-    expect(result.meta.limit).toBe(25);
+    expect(mockQuery.mock.calls[0]![1]).toMatchObject({ limit: 10 });
+    expect(result.meta.limit).toBe(10);
   });
 
   // #88 — a bare browse is newest first by each application's latest submission.
@@ -357,7 +357,8 @@ describe('openfda_search_drug_approvals', () => {
 
   /**
    * #93 adds `dataset`; a call that names none sends the request and returns
-   * both surfaces exactly as before. Pinned against the pre-change code.
+   * both surfaces exactly as before, ten to a page (#163). An application with no
+   * review documents loses nothing to the default cut.
    */
   describe('a call without dataset (#93 characterization)', () => {
     const RECORD = {
@@ -398,7 +399,7 @@ describe('openfda_search_drug_approvals', () => {
 
     it('sends drug/drugsfda with the default page, the newest-first sort, and no search', async () => {
       mockQuery.mockResolvedValue({
-        meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-11-20' },
+        meta: { total: 1, skip: 0, limit: 10, lastUpdated: '2026-11-20' },
         results: [RECORD],
       });
 
@@ -409,14 +410,14 @@ describe('openfda_search_drug_approvals', () => {
       expect(mockQuery.mock.calls[0]![1]).toEqual({
         search: undefined,
         sort: 'submissions.submission_status_date:desc',
-        limit: 25,
+        limit: 10,
         skip: 0,
       });
     });
 
     it('returns the record whole on structuredContent and renders it field by field in content[]', async () => {
       mockQuery.mockResolvedValue({
-        meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-11-20' },
+        meta: { total: 1, skip: 0, limit: 10, lastUpdated: '2026-11-20' },
         results: [RECORD],
       });
 
@@ -424,13 +425,13 @@ describe('openfda_search_drug_approvals', () => {
 
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toEqual({
-        meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-11-20' },
+        meta: { total: 1, skip: 0, limit: 10, lastUpdated: '2026-11-20' },
         results: [RECORD],
         totalResults: 1,
       });
       expect(textBlocks(result)[0]).toBe(
         [
-          '**1 total results** (returned: 1, skip: 0, limit: 25) | Data updated: 2026-11-20\n',
+          '**1 total results** (returned: 1, skip: 0, limit: 10) | Data updated: 2026-11-20\n',
           '### ELIQUIS',
           '**Application:** NDA202155 | **Sponsor:** BRISTOL MYERS SQUIBB',
           '**Brand:** ELIQUIS | **Generic:** APIXABAN',
@@ -466,10 +467,10 @@ describe('openfda_search_drug_approvals', () => {
       const notice = (result.structuredContent as { notice?: string }).notice;
 
       expect(notice).toBe(
-        'No drug approvals matched the query. Try broader terms, check field names — products.brand_name for a product name (openfda.* covers harmonized applications only), sponsor_name for the applicant, stored uppercase (sponsor_name:"PFIZER") — or remove filters. Key searchable fields for drug/drugsfda: application_number, sponsor_name, products.brand_name, submissions.submission_type, submissions.submission_status, submissions.submission_status_date. Call openfda_describe_fields({ endpoint: "drug/drugsfda" }) for the full list.',
+        'No drug approvals matched the query. Try broader terms, check field names — products.brand_name for a product name (openfda.* covers harmonized applications only), sponsor_name for the applicant, stored uppercase (sponsor_name:"PFIZER") — or remove filters. Key searchable fields for drug/drugsfda: application_number, sponsor_name, products.brand_name, submissions.submission_type, submissions.submission_status, submissions.submission_status_date. Call openfda_describe_fields({ endpoint: "drug/drugsfda" }) for the full list. `sponsor_name:"NOBODY"` matches only in the letter case openFDA stores, which openfda_count_values shows.',
       );
       expect(textBlocks(result)[0]).toBe(
-        '**0 total results** (returned: 0, skip: 0, limit: 25) | Data updated: 2026-11-20\n\nNo drug application records found.',
+        '**0 total results** (returned: 0, skip: 0, limit: 10) | Data updated: 2026-11-20\n\nNo drug application records found.',
       );
     });
   });
@@ -580,7 +581,7 @@ describe('openfda_search_drug_approvals', () => {
     const ROUTES = [
       ['orangebook', 'drug/orangebook', 'approval_date:desc', 25, 1000],
       ['crl', 'transparency/crl', 'letter_date:desc', 5, 75],
-      ['drugsfda', 'drug/drugsfda', 'submissions.submission_status_date:desc', 25, 375],
+      ['drugsfda', 'drug/drugsfda', 'submissions.submission_status_date:desc', 10, 375],
     ] as const;
 
     it.each(ROUTES)(
@@ -857,10 +858,13 @@ describe('openfda_search_drug_approvals', () => {
       '',
     ];
 
-    it('returns each letter whole and renders it, its address and text as fenced blocks', async () => {
+    it('returns each letter whole under include and renders it, its address and text as fenced blocks', async () => {
       mockQuery.mockResolvedValue({ meta: META, results: [CRL_LETTER, CRL_SPARSE] });
 
-      const result = await runToolContract(searchDrugApprovalsTool, { dataset: 'crl' });
+      const result = await runToolContract(searchDrugApprovalsTool, {
+        dataset: 'crl',
+        include: ['text'],
+      });
 
       // meta.limit is the page size applied: the letters' default of 5.
       expect(result.structuredContent).toEqual({
@@ -872,6 +876,31 @@ describe('openfda_search_drug_approvals', () => {
         [
           '**2 total results** (returned: 2, skip: 0, limit: 5) | Data updated: 2026-11-20\n',
           ...LETTER_LINES,
+          ...SPARSE_LINES,
+        ].join('\n'),
+      );
+    });
+
+    it('lists each letter without its text by default, naming the text and its bytes on both surfaces (#163)', async () => {
+      mockQuery.mockResolvedValue({ meta: META, results: [CRL_LETTER, CRL_SPARSE] });
+
+      const result = await runToolContract(searchDrugApprovalsTool, { dataset: 'crl' });
+
+      const { text: letterText, ...listed } = CRL_LETTER;
+      const bytes = Buffer.byteLength(JSON.stringify(letterText), 'utf8');
+      const notice = `Left out of each record by default: text (${bytes} bytes on this page). Re-call with include naming a path to return it, or a path beneath it for that field alone.`;
+      expect(result.structuredContent).toEqual({
+        meta: { ...META, limit: 5 },
+        results: [listed, CRL_SPARSE],
+        omitted_fields: [{ path: 'text', bytes }],
+        totalResults: 2,
+        notice,
+      });
+      expect(textBlocks(result)[0]).toBe(
+        [
+          '**2 total results** (returned: 2, skip: 0, limit: 5) | Data updated: 2026-11-20\n',
+          `> ${notice}\n`,
+          ...LETTER_LINES.filter((line) => !line.startsWith('**Text:**')),
           ...SPARSE_LINES,
         ].join('\n'),
       );
@@ -945,6 +974,255 @@ describe('openfda_search_drug_approvals', () => {
       );
 
       expect(text).toContain('**Text:** page 1, page 2');
+    });
+  });
+
+  describe('paths left out by default (#163)', () => {
+    /** Live NDA215830 (drug/drugsfda, 2026-12-21), two of its submissions and the documents of each cut to two. */
+    const LITFULO = {
+      submissions: [
+        {
+          submission_type: 'SUPPL',
+          submission_number: '3',
+          submission_status: 'AP',
+          submission_status_date: '20261218',
+          review_priority: 'STANDARD',
+          submission_class_code: 'LABELING',
+          application_docs: [
+            {
+              id: '88075',
+              url: 'https://www.accessdata.fda.gov/drugsatfda_docs/label/2026/215830s003lbl.pdf',
+              date: '20261218',
+              type: 'Label',
+            },
+            {
+              id: '88076',
+              url: 'https://www.accessdata.fda.gov/drugsatfda_docs/label/2026/215830s003lbl.pdf#page=21',
+              date: '20261218',
+              type: 'Medication Guide',
+            },
+          ],
+        },
+        {
+          submission_type: 'ORIG',
+          submission_number: '1',
+          submission_status: 'AP',
+          submission_status_date: '20230623',
+          review_priority: 'STANDARD',
+          submission_class_code: 'TYPE 1',
+          application_docs: [
+            {
+              id: '74624',
+              url: 'https://www.accessdata.fda.gov/drugsatfda_docs/appletter/2023/215830Orig1s000ltr.pdf',
+              date: '20230626',
+              type: 'Letter',
+            },
+          ],
+        },
+      ],
+      application_number: 'NDA215830',
+      sponsor_name: 'PFIZER',
+      products: [{ product_number: '001', brand_name: 'LITFULO' }],
+    };
+    /** An application whose one submission carries no documents. */
+    const NO_DOCS = {
+      application_number: 'ANDA060586',
+      sponsor_name: 'PFIZER',
+      submissions: [{ submission_type: 'ORIG', submission_number: '1', submission_status: 'AP' }],
+    };
+    /** `record` with `application_docs` on each submission as `keep` maps it, or gone. */
+    const withDocs = (
+      record: typeof LITFULO,
+      keep?: (doc: (typeof LITFULO.submissions)[number]['application_docs'][number]) => object,
+    ) => ({
+      ...record,
+      submissions: record.submissions.map(({ application_docs, ...rest }) => ({
+        ...rest,
+        ...(keep ? { application_docs: application_docs.map(keep) } : {}),
+      })),
+    });
+    const bytesOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+    const DOC_BYTES = LITFULO.submissions.reduce((sum, s) => sum + bytesOf(s.application_docs), 0);
+    const leftOut = (path: string, bytes: number) =>
+      `Left out of each record by default: ${path} (${bytes} bytes on this page). Re-call with include naming a path to return it, or a path beneath it for that field alone.`;
+    type Structured = {
+      notice?: string;
+      omitted_fields?: { bytes: number; path: string }[];
+      projected_fields?: string[];
+      results: Record<string, unknown>[];
+    };
+    const run = async (input: Record<string, unknown>, records: Record<string, unknown>[]) => {
+      mockQuery.mockResolvedValue({
+        meta: { ...META, total: records.length },
+        results: structuredClone(records),
+      });
+      const result = await runToolContract(searchDrugApprovalsTool, input as never);
+      expect(result.isError).toBeFalsy();
+      return {
+        structured: result.structuredContent as unknown as Structured,
+        text: textBlocks(result),
+      };
+    };
+
+    it('leaves the review documents out of every submission, naming them and their bytes on both surfaces', async () => {
+      const { structured, text } = await run({}, [LITFULO, NO_DOCS]);
+      const path = 'submissions.application_docs';
+
+      expect(structured.results).toEqual([withDocs(LITFULO), NO_DOCS]);
+      expect(structured.omitted_fields).toEqual([{ path, bytes: DOC_BYTES }]);
+      expect(structured.notice).toBe(leftOut(path, DOC_BYTES));
+      expect(text[0]).toBe(
+        [
+          '**2 total results** (returned: 2, skip: 0, limit: 10) | Data updated: 2026-11-20\n',
+          `> ${leftOut(path, DOC_BYTES)}\n`,
+          '### LITFULO',
+          '**Application:** NDA215830 | **Sponsor:** PFIZER',
+          '**Products:**',
+          '- LITFULO',
+          '**Product number:** 001',
+          '',
+          '**Submissions:**',
+          '- SUPPL | #3 | AP | 20261218 | (STANDARD)',
+          '**Submission class code:** LABELING',
+          '- ORIG | #1 | AP | 20230623 | (STANDARD)',
+          '**Submission class code:** TYPE 1',
+          '',
+          '',
+          '### ANDA060586',
+          '**Application:** ANDA060586 | **Sponsor:** PFIZER',
+          '**Submissions:**',
+          '- ORIG | #1 | AP',
+          '',
+          '',
+        ].join('\n'),
+      );
+    });
+
+    it.each([
+      ['the path', 'submissions.application_docs'],
+      ['its parent', 'submissions'],
+    ])('returns applications whole when include names %s', async (_label, entry) => {
+      const { structured, text } = await run({ include: [entry] }, [LITFULO, NO_DOCS]);
+
+      expect(structured.results).toEqual([LITFULO, NO_DOCS]);
+      expect(structured).not.toHaveProperty('omitted_fields');
+      expect(structured.notice).toBeUndefined();
+      expect(text[0]).toContain('appletter/2023/215830Orig1s000ltr.pdf');
+    });
+
+    it('returns the one document field include names on each submission', async () => {
+      const { structured } = await run({ include: ['submissions.application_docs.url'] }, [
+        LITFULO,
+      ]);
+
+      expect(structured.results).toEqual([withDocs(LITFULO, ({ url }) => ({ url }))]);
+      expect(structured.omitted_fields?.map((f) => f.path)).toEqual([
+        'submissions.application_docs',
+      ]);
+    });
+
+    it.each([
+      ['a clause', 'submissions.application_docs.type:"Letter"'],
+      ['a NOT clause', 'sponsor_name:"PFIZER" AND NOT submissions.application_docs.type:"Letter"'],
+      ['an _exists_ clause', '_exists_:submissions.application_docs.type'],
+    ])('returns the document field %s in search names', async (_label, search) => {
+      const { structured } = await run({ search }, [LITFULO]);
+      expect(structured.results).toEqual([withDocs(LITFULO, ({ type }) => ({ type }))]);
+    });
+
+    it('returns whole documents when an _exists_ clause names the array itself', async () => {
+      const { structured } = await run({ search: '_exists_:submissions.application_docs' }, [
+        LITFULO,
+      ]);
+      expect(structured.results).toEqual([LITFULO]);
+      expect(structured).not.toHaveProperty('omitted_fields');
+    });
+
+    it.each([
+      'text:"bioequivalence"',
+      'text:(bioequivalence OR sterility)',
+      '_exists_:text',
+      'company_name:"GlaxoSmithKline LLC" AND NOT text:"bioequivalence"',
+    ])('returns the letter text when search is %s', async (search) => {
+      const { structured, text } = await run({ dataset: 'crl', search }, [CRL_LETTER]);
+
+      expect(structured.results).toEqual([CRL_LETTER]);
+      expect(structured).not.toHaveProperty('omitted_fields');
+      expect(text[0]).toContain(`**Text:** \n\`\`\`\n${CRL_LETTER.text}`);
+    });
+
+    it('leaves the text out of a letter search that names another field', async () => {
+      const { structured } = await run(
+        { dataset: 'crl', search: 'application_number:"BLA 761458"' },
+        [CRL_LETTER],
+      );
+      expect(structured.results[0]).not.toHaveProperty('text');
+      expect(structured.omitted_fields?.map((f) => f.path)).toEqual(['text']);
+    });
+
+    it('joins include to a fields projection, a parent standing for the documents alone', async () => {
+      const { structured } = await run({ fields: ['sponsor_name'], include: ['submissions'] }, [
+        LITFULO,
+      ]);
+      expect(structured.results).toEqual([
+        {
+          application_number: 'NDA215830',
+          sponsor_name: 'PFIZER',
+          submissions: LITFULO.submissions.map(({ application_docs }) => ({ application_docs })),
+        },
+      ]);
+      expect(structured.projected_fields).toEqual(['sponsor_name', 'submissions.application_docs']);
+    });
+
+    it('leaves nothing out of an Orange Book page, and says so when include is passed', async () => {
+      const plain = await run({ dataset: 'orangebook' }, [OB_ELIQUIS]);
+      expect(plain.structured.results).toEqual([OB_ELIQUIS]);
+      expect(plain.structured).not.toHaveProperty('omitted_fields');
+      expect(plain.structured.notice).toBeUndefined();
+
+      const named = await run({ dataset: 'orangebook', include: ['patents'] }, [OB_ELIQUIS]);
+      const sentence =
+        'include ignored `patents`: drug/orangebook leaves no path out of its records by default.';
+      expect(named.structured.results).toEqual([OB_ELIQUIS]);
+      expect(named.structured.notice).toBe(sentence);
+      expect(named.text.join('\n')).toContain(`> ${sentence}`);
+    });
+
+    it('says which path include takes when it names a path of another dataset', async () => {
+      const { structured } = await run({ include: ['text'] }, [NO_DOCS]);
+      expect(structured.notice).toBe(
+        'include ignored `text`: on drug/drugsfda it takes submissions.application_docs, a path beneath one, or a parent of one.',
+      );
+    });
+
+    it('rejects a malformed include path before any upstream request', async () => {
+      const result = await runToolContract(searchDrugApprovalsTool, {
+        include: ['submissions..application_docs'],
+      });
+      expect(result.isError).toBe(true);
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it('states what default pages leave out, and names each path on include', () => {
+      const { properties } = z.toJSONSchema(searchDrugApprovalsTool.input) as unknown as {
+        properties: Record<'dataset' | 'include' | 'limit', { description: string }>;
+      };
+      expect(properties.include.description).toContain(
+        'submissions.application_docs on drugsfda; text on crl.',
+      );
+      expect(searchDrugApprovalsTool.description).toContain(
+        'Default pages leave out review-document links and letter text; include returns them.',
+      );
+      for (const text of [
+        searchDrugApprovalsTool.description,
+        properties.dataset.description,
+        properties.limit.description,
+      ]) {
+        expect(text).not.toMatch(/with (?:its|their) full text|carries its full text/);
+      }
+      expect(properties.limit.description).toContain(
+        'drugsfda 10 (cap 375), orangebook 25 (cap 1000), crl 5 (cap 75)',
+      );
     });
   });
 
@@ -1181,11 +1459,11 @@ describe('openfda_search_drug_approvals', () => {
 
   describe('inline paging across datasets (#93)', () => {
     it.each([
-      ['orangebook', [OB_ELIQUIS, OB_PRIOR_1982]],
-      ['crl', [CRL_LETTER, CRL_SPARSE]],
+      ['orangebook', [OB_ELIQUIS, OB_PRIOR_1982], {}],
+      ['crl', [CRL_LETTER, CRL_SPARSE], { include: ['text'] }],
     ] as const)(
       '%s sends skip and limit as given and reports the page it got',
-      async (dataset, records) => {
+      async (dataset, records, extra) => {
         mockQuery.mockResolvedValue({
           meta: { total: 3, skip: 1, limit: 2, lastUpdated: '2026-11-20' },
           results: records,
@@ -1195,7 +1473,8 @@ describe('openfda_search_drug_approvals', () => {
           dataset,
           skip: 1,
           limit: 2,
-        });
+          ...extra,
+        } as never);
 
         expect(mockQuery.mock.calls[0]![1]).toMatchObject({ skip: 1, limit: 2 });
         expect((result.structuredContent as { results: unknown[] }).results).toEqual(records);
@@ -1397,7 +1676,7 @@ describe('openfda_search_drug_approvals', () => {
     // An Orange Book record holds one product, so a pair ties only on the ingredients under it.
     const INGREDIENT_PAIR =
       'products.active_ingredients.name:"AMLODIPINE BESYLATE" AND products.active_ingredients.strength:"10MG"';
-    const INGREDIENT_FILTER = `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.products, '["json"]')) AS p) WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(p->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%AMLODIPINE BESYLATE%' AND a->>'strength' ILIKE '%10MG%'))`;
+    const INGREDIENT_FILTER = `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.products, '["json"]')) AS p) WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(p->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%AMLODIPINE%BESYLATE%' AND a->>'strength' ILIKE '%10MG%'))`;
     const INGREDIENT_LEAD =
       'openFDA matches each clause against the whole record, so the clauses on `products.active_ingredients.name` and `products.active_ingredients.strength` can be met by different `products.active_ingredients` entries.';
     const ONE_PRODUCT_PAIR =

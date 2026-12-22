@@ -10,6 +10,7 @@ vi.mock('@/services/openfda/openfda-service.js', () => ({
 import { searchRecallsTool } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { invalidCursorError } from '@/mcp-server/tools/pagination-cursor.js';
 import { paginationLimitReachedError } from '@/mcp-server/tools/schema-utils.js';
+import { setCanvas } from '@/services/canvas/canvas-accessor.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 import { textOf } from '../../../helpers/content.js';
 
@@ -762,7 +763,8 @@ describe('openfda_search_recalls — paths left out by default (#104)', () => {
     ]);
   });
 
-  it('changes nothing for an include entry that names no left-out path', async () => {
+  // #164 — the entry changes no record, and the notice names it.
+  it('changes no record for an include entry that names no left-out path, and names it', async () => {
     mockQuery.mockResolvedValue(page([ENFORCEMENT_LOT]));
     const plain = await run({ category: 'device' });
     mockQuery.mockResolvedValue(page([ENFORCEMENT_LOT]));
@@ -771,7 +773,46 @@ describe('openfda_search_recalls — paths left out by default (#104)', () => {
     expect(named.structured.results).toEqual(plain.structured.results);
     expect(named.structured.omitted_fields).toEqual(plain.structured.omitted_fields);
     expect(named.result.isError).toBeFalsy();
+    expect(named.structured.notice).toBe(
+      `include ignored \`recalling_firm\`, \`no_such_path\`: on device/enforcement it takes code_info, more_code_info, a path beneath one, or a parent of one. ${plain.structured.notice}`,
+    );
   });
+
+  it.each([
+    ['inline', {}],
+    ['staged', { stage: true }],
+  ])(
+    'says a food recall leaves nothing out when include names a path it carries, %s (#164)',
+    async (_label, extra) => {
+      setCanvas({
+        acquire: async () => ({
+          canvasId: 'cv_food01',
+          isNew: true,
+          registerTable: async (tableName: string, source: AsyncIterable<unknown>) => {
+            let rowCount = 0;
+            for await (const _row of source) rowCount++;
+            return { tableName, rowCount, columns: [] };
+          },
+        }),
+      } as never);
+      try {
+        mockQuery.mockResolvedValue(page([ENFORCEMENT_LOT]));
+        const { structured, text } = await run({
+          category: 'food',
+          include: ['code_info'],
+          ...extra,
+        });
+
+        const sentence =
+          'include ignored `code_info`: food/enforcement leaves no path out of its records by default.';
+        expect(structured.results).toEqual([ENFORCEMENT_LOT]);
+        expect(structured.notice?.startsWith(sentence)).toBe(true);
+        expect(text).toContain(`> ${sentence}`);
+      } finally {
+        setCanvas(undefined);
+      }
+    },
+  );
 
   it('projects a fields call exactly as before, with no default omission', async () => {
     mockQuery.mockResolvedValue(page([ENFORCEMENT_LOT]));

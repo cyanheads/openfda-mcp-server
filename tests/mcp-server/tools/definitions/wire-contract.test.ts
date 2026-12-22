@@ -34,6 +34,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core/tools';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { countValuesTool } from '@/mcp-server/tools/definitions/count-values.tool.js';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { lookupNdcTool } from '@/mcp-server/tools/definitions/lookup-ndc.tool.js';
 import { searchRecallsTool } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
@@ -42,6 +43,7 @@ import {
   CURSOR_END_NOTICE_TOPIC,
   fieldsDescription,
   notSortableError,
+  queryTooLongError,
   searchNoticeField,
   sortDescription,
 } from '@/mcp-server/tools/schema-utils.js';
@@ -94,6 +96,7 @@ describe('service-raised error reasons', () => {
     'rate_limited',
     'upstream_error',
     'query_error',
+    'query_too_long',
     'not_aggregatable',
     'not_sortable',
     'pagination_limit_reached',
@@ -109,6 +112,7 @@ describe('service-raised error reasons', () => {
    * through its own `ctx.fail`, so the entry is correctly left unmarked.
    */
   const RERAISED_BY_HANDLER = new Set([
+    'openfda_drug_profile:query_too_long',
     'openfda_dataframe_query:canvas_not_found',
     'openfda_dataframe_drop:canvas_not_found',
   ]);
@@ -136,6 +140,73 @@ describe('service-raised error reasons', () => {
 
     expect(entry).toBeDefined();
     expect(entry?.thrownBy).toBeUndefined();
+  });
+});
+
+/**
+ * #158 — a request openFDA answers 414 is `query_too_long`, raised by the service
+ * and declared from one shared entry by every tool taking `search`. The status
+ * mapping is tabled at the service seam.
+ */
+describe('requests too long for openFDA (#158)', () => {
+  const searchTools = allToolDefinitions.filter((definition) => 'search' in definition.input.shape);
+
+  it('finds the ten tools that take search', () => {
+    expect(searchTools).toHaveLength(10);
+  });
+
+  it.each(searchTools.map((definition) => [definition.name, definition] as const))(
+    '%s declares query_too_long from the shared entry',
+    (_name, definition: AnyToolDefinition) => {
+      expect(definition.errors?.find((entry) => entry.reason === 'query_too_long')).toEqual(
+        queryTooLongError,
+      );
+    },
+  );
+
+  describe('at the tool boundary', () => {
+    const http = createFetchMock();
+    beforeAll(() => initOpenFdaService());
+    beforeEach(() => {
+      http.reset();
+      http.install();
+    });
+    afterEach(() => http.restore());
+
+    const search = Array.from({ length: 600 }, (_, i) => `recall_number:"D-${i}-2026"`).join(
+      ' OR ',
+    );
+    it.each([
+      ['a search', () => runToolContract(searchRecallsTool, { category: 'drug', search })],
+      [
+        'a count',
+        () =>
+          runToolContract(countValuesTool, {
+            endpoint: 'drug/enforcement',
+            count: 'classification',
+            search,
+          }),
+      ],
+    ])('carries the reason and the fix on both surfaces for %s', async (_name, call) => {
+      http.route({ match: () => true, respond: () => new Response(null, { status: 414 }) });
+
+      const result = await call();
+
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: { code: number; data: Record<string, unknown> };
+      };
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data).toMatchObject({
+        reason: 'query_too_long',
+        retryable: false,
+        recovery: { hint: queryTooLongError.recovery },
+      });
+      const text = textOfResult(result);
+      expect(text).toContain('reason query_too_long');
+      expect(text).toContain(queryTooLongError.recovery);
+      expect(http.calls).toHaveLength(1);
+    });
   });
 });
 
@@ -175,7 +246,7 @@ describe('sort refusals (#113)', () => {
     const http = createFetchMock();
     // Uncataloged analyzed field so #151's catalog auto-rewrite leaves it untouched.
     const CORRECTION =
-      'Sort on "code_info.exact" instead; a field that fails both ways cannot be sorted, so sort on another field.';
+      'Sort on "product_quantity.exact" instead; a field that fails both ways cannot be sorted, so sort on another field.';
     /** openFDA's 5xx for analyzed text past the first sort key. */
     const ANALYZED_TEXT = () =>
       Response.json(
@@ -184,7 +255,7 @@ describe('sort refusals (#113)', () => {
             code: 'SERVER_ERROR',
             message: 'Check your request and try again',
             details:
-              '[illegal_argument_exception] Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [code_info] in order to load field data by uninverting the inverted index. Note that this can use significant memory.',
+              '[illegal_argument_exception] Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [product_quantity] in order to load field data by uninverting the inverted index. Note that this can use significant memory.',
           },
         },
         { status: 500 },
@@ -211,7 +282,7 @@ describe('sort refusals (#113)', () => {
 
       const result = await runToolContract(searchRecallsTool, {
         category: 'drug',
-        sort: 'report_date:desc,code_info:asc',
+        sort: 'report_date:desc,product_quantity:asc',
         limit: 1,
       });
 
@@ -221,7 +292,7 @@ describe('sort refusals (#113)', () => {
       expect(error.data).toMatchObject({
         reason: 'not_sortable',
         endpoint: 'drug/enforcement',
-        field: 'code_info',
+        field: 'product_quantity',
         recovery: { hint: CORRECTION },
       });
       const text = textOfResult(result);
@@ -279,7 +350,7 @@ describe('sort refusals (#113)', () => {
 
         const result = await runToolContract(searchRecallsTool, {
           category: 'drug',
-          sort: 'report_date:desc,code_info:asc',
+          sort: 'report_date:desc,product_quantity:asc',
           limit: 1,
           stage: true,
         });
@@ -288,7 +359,7 @@ describe('sort refusals (#113)', () => {
         const { error } = result.structuredContent as ErrorEnvelope;
         expect(error.data).toMatchObject({
           reason: 'not_sortable',
-          field: 'code_info',
+          field: 'product_quantity',
           recovery: { hint: CORRECTION },
         });
         expect(http.calls).toHaveLength(1);
@@ -426,7 +497,7 @@ describe('description size', () => {
    * one of these bytes before its first call, so raising it is a decision, made
    * here, not a side effect of a longer description.
    */
-  const SERVER_DESCRIPTION_CEILING_BYTES = 70_000;
+  const SERVER_DESCRIPTION_CEILING_BYTES = 73_000;
 
   const utf8Bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 

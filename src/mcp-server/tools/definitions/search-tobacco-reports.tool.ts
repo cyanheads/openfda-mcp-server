@@ -37,6 +37,7 @@ import {
   pageLimit,
   pageMetaOutput,
   paginationLimitReachedError,
+  queryTooLongError,
   rateLimitedError,
   resolvePageSize,
   searchNoticeField,
@@ -146,6 +147,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
     canvasCapacityExhaustedError,
     rateLimitedError,
     upstreamError,
+    queryTooLongError,
     malformedSearchError,
     {
       reason: 'query_error',
@@ -162,7 +164,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    const { search, foldNotice } = prepareSearch('tobacco/problem', input.search, ctx);
+    const { search, searchNotice } = prepareSearch('tobacco/problem', input.search, ctx);
     const size = resolvePageSize(input.limit, 'tobacco/problem', ctx);
     const query: CursorQuery = {
       endpoint: 'tobacco/problem',
@@ -196,7 +198,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
       const staged = canvasResult(spill);
       enrichSearchPage(ctx, {
         blankSearch: hasBlankSearch(input),
-        foldNotice,
+        searchNotice,
         query,
         page: staged,
         size,
@@ -231,7 +233,7 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
 
     enrichSearchPage(ctx, {
       blankSearch: hasBlankSearch(input),
-      foldNotice,
+      searchNotice,
       query,
       page,
       size,

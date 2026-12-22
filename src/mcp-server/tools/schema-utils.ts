@@ -187,6 +187,21 @@ export const upstreamError = {
 } as const;
 
 /**
+ * The `errors[]` entry every tool taking `search` declares for openFDA answering
+ * 414, raised by the service below the handler. The limit is openFDA's own and
+ * applies to the encoded request, so no length is checked before sending.
+ */
+export const queryTooLongError = {
+  reason: 'query_too_long',
+  code: JsonRpcErrorCode.ValidationError,
+  when: 'openFDA refused the request as too long (HTTP 414).',
+  retryable: false,
+  recovery:
+    'Shorten search, or split a long OR list across several calls. openFDA takes about 8 KB of URL-encoded request: roughly 400 K-numbers written once under the field, k_number:("K201189" OR "K050315"), or 280 as separate k_number: clauses.',
+  thrownBy: 'service',
+} as const;
+
+/**
  * The `errors[]` entry every tool taking `sort` declares for a sort key openFDA
  * cannot sort on, raised by the service below the handler from openFDA's own
  * refusal.
@@ -254,7 +269,7 @@ export const PAGE_SIZES = {
   'food/enforcement': { default: 25, cap: 1000 },
   'device/enforcement': { default: 10, cap: 125 },
   'device/recall': { default: 10, cap: 50 },
-  'drug/drugsfda': { default: 25, cap: 375 },
+  'drug/drugsfda': { default: 10, cap: 375 },
   'drug/orangebook': { default: 25, cap: 1000 },
   'transparency/crl': { default: 5, cap: 75 },
   'device/510k': { default: 10, cap: 175 },

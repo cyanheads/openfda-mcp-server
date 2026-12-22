@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   type Countable,
+  caseSensitiveField,
   countVerdict,
   ENDPOINT_SEARCH_ROUTES,
   type FieldEntry,
@@ -15,6 +16,7 @@ import {
   getCatalogedEndpoints,
   getFieldGroups,
   isCatalogedNonDateField,
+  letterCase,
   OBJECT_ARRAY_PATHS,
   perRecordIdGuidance,
   SINGLE_ENTRY_ARRAYS,
@@ -57,6 +59,175 @@ describe('field catalog', () => {
       ({ field }) => !['bare', 'exact', 'both', 'none'].includes(field.sortable),
     );
     expect(missing.map(({ endpoint, field }) => `${endpoint} ${field.path}`)).toEqual([]);
+  });
+
+  /**
+   * #156 — which form of a path matches only as stored, and in what case the
+   * values are stored, come from a probe like the count and sort forms do. An
+   * entry without a ruling would send a value openFDA cannot match, unnamed.
+   */
+  describe('letter case (#156)', () => {
+    it('annotates every entry with the forms that match only as stored', () => {
+      const missing = allEntries().filter(
+        ({ field }) => !['bare', 'exact', 'both', 'none'].includes(field.caseSensitive),
+      );
+      expect(missing.map(({ endpoint, field }) => `${endpoint} ${field.path}`)).toEqual([]);
+    });
+
+    it('records a stored case or a value list, never both, and only where case matters', () => {
+      const wrong = allEntries().filter(({ field }) => {
+        const { caseSensitive, storedCase, storedValues } = field;
+        if (caseSensitive === 'none') return storedCase !== undefined || storedValues !== undefined;
+        return storedCase !== undefined && storedValues !== undefined;
+      });
+      expect(wrong.map(({ endpoint, field }) => `${endpoint} ${field.path}`)).toEqual([]);
+    });
+
+    it('lists no value twice in different letter cases, which would leave no one spelling to send', () => {
+      const lists = allEntries().flatMap(({ endpoint, field }) =>
+        field.storedValues
+          ? [{ name: `${endpoint} ${field.path}`, values: field.storedValues }]
+          : [],
+      );
+      expect(lists).toHaveLength(37);
+      for (const { name, values } of lists) {
+        expect(values.length, name).toBeGreaterThan(0);
+        expect(new Set(values.map((value) => value.toLowerCase())).size, name).toBe(values.length);
+      }
+    });
+
+    /**
+     * Probed 2026-12-21: each stored value searched as stored, lowercase, and
+     * uppercase, with a regular expression over the whole index for "no stored
+     * value holds a lowercase letter".
+     */
+    it.each<[string, string, Partial<FieldEntry>]>([
+      ['drug/drugsfda', 'application_number', { caseSensitive: 'bare', storedCase: 'upper' }],
+      ['drug/drugsfda', 'sponsor_name', { caseSensitive: 'bare', storedCase: 'never-lower' }],
+      ['device/510k', 'product_code', { caseSensitive: 'bare', storedCase: 'upper' }],
+      ['device/510k', 'country_code', { caseSensitive: 'both', storedCase: 'upper' }],
+      ['device/recall', 'k_numbers', { caseSensitive: 'bare', storedCase: 'upper' }],
+      ['device/udi', 'is_rx', { caseSensitive: 'bare', storedCase: 'lower' }],
+      [
+        'drug/shortages',
+        'status',
+        { caseSensitive: 'bare', storedValues: ['Current', 'To Be Discontinued', 'Resolved'] },
+      ],
+      [
+        'food/event',
+        'consumer.gender',
+        { caseSensitive: 'bare', storedValues: ['Female', 'Male'] },
+      ],
+      ['drug/shortages', 'generic_name', { caseSensitive: 'exact' }],
+      ['drug/drugsfda', 'openfda.brand_name', { caseSensitive: 'exact', storedCase: 'upper' }],
+      // The one `.exact` form that ignores case.
+      ['drug/event', 'patient.reaction.reactionmeddrapt', { caseSensitive: 'none' }],
+      ['device/classification', 'device_class', { caseSensitive: 'none' }],
+    ])('rules %s %s as %j', (endpoint, path, ruling) => {
+      const entry = entryAt(endpoint, path);
+      expect({
+        caseSensitive: entry?.caseSensitive,
+        ...(entry?.storedCase ? { storedCase: entry.storedCase } : {}),
+        ...(entry?.storedValues ? { storedValues: entry.storedValues } : {}),
+      }).toEqual(ruling);
+    });
+
+    // Each holds a lowercase or mixed-case value a rewrite would turn into another record's.
+    it.each([
+      ['device/recall', 'product_code'],
+      ['device/recall', 'pma_numbers'],
+      ['device/pma', 'docket_number'],
+      ['device/udi', 'identifiers.id'],
+      ['drug/label', 'set_id'],
+      ['other/nsde', 'package_ndc11'],
+      ['other/nsde', 'marketing_category'],
+      ['other/substance', 'codes.code_system'],
+    ])('gives %s %s no spelling to rewrite a value to', (endpoint, path) => {
+      const entry = entryAt(endpoint, path);
+      expect(entry?.caseSensitive).toBe('bare');
+      expect(entry?.storedCase).toBeUndefined();
+      expect(entry?.storedValues).toBeUndefined();
+    });
+
+    it('finds the entry by the form that matches only as stored', () => {
+      const found = (endpoint: string, expression: string) =>
+        caseSensitiveField(endpoint, expression)?.path;
+      expect(found('drug/shortages', 'status')).toBe('status');
+      expect(found('drug/shortages', 'status.exact')).toBeUndefined();
+      expect(found('drug/shortages', 'generic_name')).toBeUndefined();
+      expect(found('drug/shortages', 'generic_name.exact')).toBe('generic_name');
+      expect(found('device/510k', 'country_code')).toBe('country_code');
+      expect(found('device/510k', 'country_code.exact')).toBe('country_code');
+      expect(found('drug/event', 'patient.reaction.reactionmeddrapt.exact')).toBeUndefined();
+      expect(found('drug/shortages', 'package_ndc')).toBeUndefined();
+      expect(found('other/unknown', 'status')).toBeUndefined();
+      expect(found('drug/shortages', '__proto__')).toBeUndefined();
+    });
+
+    it.each([
+      ['device/510k', 'decision_date', 'any'],
+      ['device/510k', 'product_code', 'upper'],
+      ['device/510k', 'country_code', 'upper'],
+      ['device/udi', 'is_rx', 'lower'],
+      ['drug/shortages', 'status', 'as stored'],
+      ['drug/drugsfda', 'sponsor_name', 'as stored'],
+      ['device/recall', 'product_code', 'as stored'],
+      ['drug/drugsfda', 'openfda.brand_name', '.exact: upper'],
+      ['drug/shortages', 'openfda.spl_id', '.exact: lower'],
+      ['drug/shortages', 'generic_name', '.exact: as stored'],
+    ])('words %s %s as %j', (endpoint, path, expected) => {
+      expect(letterCase(entryAt(endpoint, path) as FieldEntry)).toBe(expected);
+    });
+  });
+
+  /**
+   * #162 — the recall lists of lot, serial, and barcode numbers. Both count and
+   * sort forms are refused bare and as .exact on every endpoint (2026-12-21), and
+   * device/recall has no more_code_info on any record.
+   */
+  describe('recall code lists (#162)', () => {
+    it.each([
+      ['device/recall', 'code_info', ['lot, serial', 'UDI-DI', 'does not clear', 'include']],
+      [
+        'device/enforcement',
+        'code_info',
+        ['lot, serial', 'UDI-DI', 'does not clear', 'more_code_info', 'include'],
+      ],
+      ['drug/enforcement', 'code_info', ['lot numbers', 'does not clear', 'more_code_info']],
+      ['food/enforcement', 'code_info', ['UPC', 'does not clear', 'more_code_info']],
+      ['device/enforcement', 'more_code_info', ['code_info:', 'include']],
+      ['drug/enforcement', 'more_code_info', ['code_info:']],
+      ['food/enforcement', 'more_code_info', ['code_info:']],
+    ])(
+      '%s %s neither counts nor sorts, matches in any case, and notes %j',
+      (endpoint, path, fragments) => {
+        const entry = entryAt(endpoint, path);
+        expect(entry).toMatchObject({
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          caseSensitive: 'none',
+        });
+        for (const fragment of fragments) {
+          expect(entry?.note.toLowerCase()).toContain(fragment.toLowerCase());
+        }
+      },
+    );
+
+    it('lists no more_code_info on device/recall, and says include only where a page leaves the list out', () => {
+      expect(entryAt('device/recall', 'more_code_info')).toBeUndefined();
+      for (const endpoint of ['drug/enforcement', 'food/enforcement']) {
+        expect(entryAt(endpoint, 'code_info')?.note).not.toContain('include');
+      }
+    });
+
+    it('keeps the six fields the enforcement empty-result hints name', () => {
+      for (const endpoint of ['drug/enforcement', 'food/enforcement', 'device/enforcement']) {
+        expect(formatFieldHint(endpoint)).toContain(
+          `${endpoint}: recall_number, event_id, classification, status, voluntary_mandated, recalling_firm.`,
+        );
+      }
+    });
   });
 
   it('never repeats a path within an endpoint', () => {
@@ -109,9 +280,9 @@ describe('field catalog', () => {
       'queried as YYYY-MM-DD',
       '[2026-01-01 TO 2026-12-31]',
       'a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form',
+      'a year or month alone means all of it',
     ];
-    /** HDE is indexed lowercase on the harmonized openfda.* paths: `"F"` answers 404, `"f"` matches. */
-    const HARMONIZED_DEVICE_CLASS = ['"U"', '"N"', '"f"', '"F" matches nothing'];
+    const HARMONIZED_DEVICE_CLASS = ['"U"', '"N"', '"f" (HDE)'];
 
     it.each<[string, string, string[]]>([
       [
@@ -171,10 +342,8 @@ describe('field catalog', () => {
       ['device/510k', 'decision_date', ['stored YYYY-MM-DD', 'query as YYYYMMDD']],
       ['device/pma', 'decision_date', ['stored YYYY-MM-DD', 'query as YYYYMMDD']],
       /**
-       * #132 — on device/510k the panel name is a keyword: "cardiovascular",
-       * "CARDIOVASCULAR", and "Plastic Surgery" answer 404, "Cardiovascular"
-       * matches. The uppercase code keywords miss in lowercase on both
-       * pathways (probed 2026-12-11).
+       * #132 — on device/510k the panel name is a keyword: "Plastic Surgery"
+       * answers 404 (probed 2026-12-11).
        */
       [
         'device/510k',
@@ -182,41 +351,33 @@ describe('field catalog', () => {
         [
           'Name of the advisory_committee panel',
           'not review_advisory_committee, the panel that reviewed the submission',
-          'Title Case',
+          'only as the whole value',
           '"Cardiovascular" matches',
-          '"cardiovascular" and "CARDIOVASCULAR" match nothing',
           '"Plastic Surgery" misses "General, Plastic Surgery"',
         ],
       ],
+      ['device/510k', 'product_code', ['"DXN"']],
+      ['device/pma', 'pma_number', ['"P980040"']],
+      ['device/pma', 'product_code', ['"LPB"']],
+      ['device/pma', 'decision_code', ['"APPR"', '"OK30"']],
+      ['device/pma', 'advisory_committee', ['"CV"', 'advisory_committee_description']],
+      // #156 — every quoted value returned records on 2026-12-21.
+      ['tobacco/problem', 'reported_product_problems', ['"Exploded"', '"Overheated"']],
+      ['other/substance', 'codes.code_system', ['"CAS"', '"FDA UNII"', '"ECHA"']],
+      ['device/covid19serology', 'control', ['"Pass"', '"NA"']],
+      // One category is stored in up to four letter cases, so no one spelling finds it all.
       [
-        'device/510k',
-        'product_code',
-        ['stored uppercase', 'product_code:"DXN"', '"dxn" matches nothing'],
+        'other/nsde',
+        'marketing_category',
+        ['up to four letter cases', '"OTC Monograph Drug" OR "OTC MONOGRAPH DRUG"'],
       ],
+      // `"Death"` 225,238 reports and `" D"` 11,100, most of them received since 2021.
+      ['device/event', 'patient.sequence_number_outcome', ['("Death" OR " D")']],
+      // `"5MG"` 1,635 products; `5MG*` 2,072, 74 of them with the appended sentence.
       [
-        'device/pma',
-        'pma_number',
-        ['stored uppercase', 'pma_number:"P980040"', '"p980040" matches nothing'],
-      ],
-      [
-        'device/pma',
-        'product_code',
-        ['stored uppercase', 'product_code:"LPB"', '"lpb" matches nothing'],
-      ],
-      [
-        'device/pma',
-        'decision_code',
-        ['stored uppercase', '"APPR"', '"OK30"', '"appr" matches nothing'],
-      ],
-      [
-        'device/pma',
-        'advisory_committee',
-        [
-          'stored uppercase',
-          'advisory_committee:"CV"',
-          '"cv" matches nothing',
-          'advisory_committee_description',
-        ],
+        'drug/orangebook',
+        'products.active_ingredients.strength',
+        ['"5MG" misses', '5MG* finds them', '"5MG/ML"'],
       ],
       ['tobacco/problem', 'date_submitted', ['stored MM/DD/YYYY', 'query as YYYYMMDD']],
       ['tobacco/problem', 'nonuser_affected', ['"No information provided"', '"Neither"']],
@@ -236,6 +397,10 @@ describe('field catalog', () => {
       ['drug/ndc', 'product_ndc', '10-digit'],
       ['device/event', 'source_type', '"Manufacturer"'],
       ['animalandveterinary/event', 'outcome.medical_status', '"Death"'],
+      // #156 — these answered 404.
+      ['tobacco/problem', 'reported_product_problems', 'Exploding'],
+      ['other/substance', 'codes.code_system', '"EC"'],
+      ['device/covid19serology', 'control', 'Fail'],
       // #132 — the field names the product code's panel, not the reviewing one.
       ['device/510k', 'advisory_committee_description', 'Review panel'],
       ['device/pma', 'advisory_committee', 'Review advisory committee'],
@@ -357,11 +522,12 @@ describe('field catalog', () => {
   // products.brand_name is on nearly every one. The bare path is analyzed text:
   // `count=products.brand_name` answers illegal_argument_exception, `.exact` counts.
   describe('drug/drugsfda products.brand_name (#89)', () => {
-    it('says sponsor_name is stored uppercase, which a quoted value must match', () => {
+    it('says sponsor_name is stored uppercase with exceptions, and which value is sent that way', () => {
       const field = (getFieldGroups('drug/drugsfda') ?? [])
         .flatMap((g) => g.fields)
         .find((f) => f.path === 'sponsor_name');
-      expect(field?.note).toContain('stored uppercase');
+      expect(field?.note).toContain('stored uppercase with a few exceptions');
+      expect(field?.note).toContain('all-lowercase value without a wildcard is sent uppercase');
     });
 
     it('catalogs products.brand_name, counted as .exact', () => {
@@ -554,12 +720,12 @@ describe('field catalog', () => {
       });
     });
 
-    it('notes the CRL application-number spelling, letter-date form, and status case', () => {
+    it('notes the CRL application-number spelling, letter-date form, and status values', () => {
       const note = noteOn('transparency/crl');
       expect(note('application_number')).toContain('"NDA 210274"');
       expect(note('application_number')).toContain('text:"217225"');
       expect(note('letter_date')).toContain('stored MM/DD/YYYY; query as YYYYMMDD');
-      expect(note('approval_status')).toContain('"unapproved" matches nothing');
+      expect(note('approval_status')).toContain('"Approved" or "Unapproved"');
       const verdict = countVerdict('transparency/crl', 'text');
       expect(verdict.kind).toBe('none');
       if (verdict.kind === 'none') expect(verdict.alternatives).toContain('company_name.exact');
@@ -615,13 +781,13 @@ describe('field catalog', () => {
       });
     });
 
-    it('notes the free-text event_date, the food/event link, and the gender case', () => {
+    it('notes the free-text event_date, the food/event link, and the gender values', () => {
       const note = noteOn('cosmetic/event');
       expect(entryAt('cosmetic/event', 'event_date')?.type).toBe('string');
       expect(note('event_date')).toContain('free text, not a date');
       expect(note('event_date')).toContain('a YYYYMMDD range matches nothing');
       expect(note('legacy_report_id')).toContain('its report_number on food/event');
-      expect(note('patient.gender')).toContain('"female" matches nothing');
+      expect(note('patient.gender')).toContain('"Female" or "Male"');
       expect(formatFieldHint('cosmetic/event')).toContain(
         'cosmetic/event: report_number, initial_received_date, latest_received_date, event_date, products.product_name, products.role.',
       );
@@ -834,6 +1000,7 @@ describe('field catalog', () => {
         type: 'string',
         countable: 'bare',
         sortable,
+        caseSensitive: 'none',
         note: 'sample',
       });
       expect(sortExpression(sample('receivedate', 'bare'))).toBe('receivedate');
@@ -1074,12 +1241,7 @@ describe('field catalog', () => {
       [
         'device/510k',
         'review_advisory_committee',
-        [
-          'panel that reviewed the submission',
-          'stored uppercase',
-          '"cv" matches nothing',
-          'can differ from advisory_committee',
-        ],
+        ['panel that reviewed the submission', '"CV"', 'can differ from advisory_committee'],
       ],
       [
         'device/510k',
@@ -1091,17 +1253,9 @@ describe('field catalog', () => {
           'review_advisory_committee',
         ],
       ],
-      [
-        'device/510k',
-        'third_party_flag',
-        ['"Y" or "N"', 'stored uppercase', '"y" matches nothing'],
-      ],
+      ['device/510k', 'third_party_flag', ['"Y" or "N"']],
       ['device/510k', 'expedited_review_flag', ['"Y" on very few records', 'empty on the rest']],
-      [
-        'device/510k',
-        'country_code',
-        ['stored uppercase', 'country_code:"US"', '"us" matches nothing'],
-      ],
+      ['device/510k', 'country_code', ['"US"']],
       [
         'device/510k',
         'openfda.device_class',
@@ -1118,7 +1272,6 @@ describe('field catalog', () => {
         'supplement_number',
         [
           '"S001"',
-          '"s001" matches nothing',
           'Empty on an original approval',
           '_missing_:supplement_number matches nothing',
           'pma_number:P* AND NOT supplement_number:S*',
@@ -1131,11 +1284,7 @@ describe('field catalog', () => {
       ],
       ['device/pma', 'supplement_reason', ['search only']],
       ['device/pma', 'date_received', ['stored YYYY-MM-DD', 'query as YYYYMMDD']],
-      [
-        'device/pma',
-        'expedited_review_flag',
-        ['"Y" or "N"', 'stored uppercase', '"y" matches nothing', 'device/510k'],
-      ],
+      ['device/pma', 'expedited_review_flag', ['"Y" or "N"', 'device/510k']],
       [
         'device/pma',
         'docket_number',
@@ -1147,7 +1296,7 @@ describe('field catalog', () => {
         [
           'Name of the advisory_committee panel',
           '"Cardiovascular"',
-          'Any case and any word of it match here',
+          'Any word of it matches here',
           'unlike device/510k',
         ],
       ],
@@ -1160,7 +1309,7 @@ describe('field catalog', () => {
       [
         'device/pma',
         'openfda.device_class',
-        ['"1"', '"2"', '"3"', '"U" (unclassified)', '"f" (HDE', '"F" matches nothing'],
+        ['"1"', '"2"', '"3"', '"U" (unclassified)', '"f" (HDE)'],
       ],
     ])('%s %s notes %j', (endpoint, path, fragments) => {
       const note = entryAt(endpoint, path)?.note ?? '';

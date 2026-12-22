@@ -1705,7 +1705,7 @@ describe('openfda_search_adverse_events', () => {
     });
 
     it.each(OTHER_CATEGORIES)(
-      'include changes nothing on a %s page',
+      'include changes no record on a %s page, and the notice says the endpoint leaves nothing out (#164)',
       async (category, limit, record, body) => {
         mockQuery.mockResolvedValue(pageOf(limit, structuredClone(record)));
 
@@ -1714,12 +1714,46 @@ describe('openfda_search_adverse_events', () => {
           include: ['patient.drug.openfda', 'device.openfda'],
         });
 
+        const notice = `include ignored \`patient.drug.openfda\`, \`device.openfda\`: ${category}/event leaves no path out of its records by default.`;
         expect(surfaces(result)).toEqual({
-          structured: { ...pageOf(limit, record), totalResults: 1 },
-          text: [`${header(limit)}${body}`, TRAILER],
+          structured: { ...pageOf(limit, record), totalResults: 1, notice },
+          text: [`${header(limit)}${body}`, `${TRAILER}\n> ${notice}`],
         });
       },
     );
+
+    // #164 — a parent path stands for the block beneath it.
+    it('include naming a parent of the block returns the block, with nothing disclosed', async () => {
+      mockQuery.mockResolvedValue(pageOf(5, drugReport()));
+
+      const result = await runToolContract(searchAdverseEventsTool, {
+        category: 'drug',
+        include: ['patient.drug'],
+      });
+
+      expect(surfaces(result)).toEqual({
+        structured: { ...pageOf(5, reportAs(OPENFDA)), totalResults: 1 },
+        text: [
+          `${header(5)}${reportText('**Openfda:** brand_name=ELIQUIS; generic_name=APIXABAN')}`,
+          TRAILER,
+        ],
+      });
+    });
+
+    it('names an include path beneath the block that no report carries, ahead of the omission (#164)', async () => {
+      mockQuery.mockResolvedValue(pageOf(5, drugReport()));
+
+      const result = await runToolContract(searchAdverseEventsTool, {
+        category: 'drug',
+        include: ['patient.drug.openfda.brand_nam'],
+      });
+
+      const structured = structuredOf(result);
+      expect(structured.results).toEqual([reportAs()]);
+      const notice = `No record in this page carries \`patient.drug.openfda.brand_nam\` — check it against the keys records carry (openfda_describe_fields lists the searchable ones); records are sparse, so a path can be absent from one page and present on another. ${leftOut(size(OPENFDA))}`;
+      expect(structured.notice).toBe(notice);
+      expect(surfaces(result).text[1]).toBe(`${TRAILER}\n> ${notice}`);
+    });
 
     it.each([
       ['nothing to leave out', {}, pageOf(5, reportAs())],
@@ -1867,6 +1901,18 @@ describe('openfda_search_adverse_events', () => {
         );
         expect(structured.notice?.startsWith(`${omission} Staged 2 of 2`)).toBe(true);
         expect(surfaces(result).text[0]).toContain(`> ${omission}\n`);
+      });
+
+      it('stage: true names an include entry that matches no left-out path, ahead of the omission (#164)', async () => {
+        const result = await runToolContract(searchAdverseEventsTool, {
+          category: 'drug',
+          include: ['receivedate'],
+          stage: true,
+        });
+
+        const lead = `include ignored \`receivedate\`: on drug/event it takes patient.drug.openfda, a path beneath one, or a parent of one. ${leftOut(2 * size(OPENFDA))} Staged 2 of 2`;
+        expect(structuredOf(result).notice?.startsWith(lead)).toBe(true);
+        expect(surfaces(result).text[1]).toContain(`> ${lead}`);
       });
     });
 

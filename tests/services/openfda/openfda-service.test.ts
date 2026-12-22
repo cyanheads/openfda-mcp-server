@@ -570,13 +570,32 @@ describe('OpenFdaService', () => {
     it('names an HTML error page by its title, never its markup', async () => {
       mockFetch.mockResolvedValue(
         mockResponse(
-          414,
-          '<html>\r\n<head><title>414 Request-URI Too Large</title></head>\r\n<body>\r\n<center><h1>414 Request-URI Too Large</h1></center>\r\n<hr><center>openresty</center>\r\n</body>\r\n</html>',
+          413,
+          '<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>\r\n<hr><center>openresty</center>\r\n</body>\r\n</html>',
         ),
       );
 
       const err = (await service.query('drug/event', {}, ctx).catch((e: unknown) => e)) as McpError;
-      expect(err.message).toBe('openFDA returned HTTP 414: 414 Request-URI Too Large');
+      expect(err.message).toBe('openFDA returned HTTP 413: 413 Request Entity Too Large');
+    });
+
+    // `data.status` stays on the error: `openfda_drug_profile` keys its own 414 handling on it.
+    it.each([
+      ['a search', {}],
+      ['a count', { count: 'serious' }],
+      ['a cursor page', { searchAfter: { position: 1, value: '0=1' } }],
+    ])('fails %s openFDA answers 414 as query_too_long, in one request', async (_name, params) => {
+      mockFetch.mockResolvedValue(
+        mockResponse(414, '<html><head><title>414 Request-URI Too Large</title></head></html>'),
+      );
+
+      const err = (await service
+        .query('drug/event', { search: 'serious:1', ...params }, ctx)
+        .catch((e: unknown) => e)) as McpError;
+      expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(err.message).toBe('openFDA refused the request as too long (HTTP 414).');
+      expect(err.data).toEqual({ reason: 'query_too_long', endpoint: 'drug/event', status: 414 });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
     it('falls back to the status for an HTML error page with no title', async () => {
@@ -1973,12 +1992,12 @@ describe('OpenFdaService', () => {
       [
         'uncataloged analyzed text past the first key (5xx illegal_argument_exception)',
         'drug/enforcement',
-        'report_date:desc, code_info:asc',
+        'report_date:desc, product_quantity:asc',
         500,
-        ANALYZED_500('code_info'),
-        'code_info',
-        'openFDA cannot sort drug/enforcement by "code_info": it is an analyzed text field.',
-        `Sort on "code_info.exact" instead; ${BOTH_WAYS}`,
+        ANALYZED_500('product_quantity'),
+        'product_quantity',
+        'openFDA cannot sort drug/enforcement by "product_quantity": it is an analyzed text field.',
+        `Sort on "product_quantity.exact" instead; ${BOTH_WAYS}`,
       ],
       [
         'an uncataloged .exact form the field lacks (5xx query_shard_exception)',
@@ -2052,10 +2071,10 @@ describe('OpenFdaService', () => {
       [
         'a later key',
         'drug/enforcement',
-        'report_date:desc,code_info',
+        'report_date:desc,product_quantity',
         500,
-        ANALYZED_500('code_info'),
-        'code_info',
+        ANALYZED_500('product_quantity'),
+        'product_quantity',
       ],
     ])(
       'raises not_sortable naming %s sent with no direction',

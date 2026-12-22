@@ -65,6 +65,7 @@ import {
   pageLimitBy,
   pageMetaOutput,
   paginationLimitReachedError,
+  queryTooLongError,
   rateLimitedError,
   resolvePageSize,
   searchNoticeField,
@@ -333,6 +334,7 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
     canvasCapacityExhaustedError,
     rateLimitedError,
     upstreamError,
+    queryTooLongError,
     malformedSearchError,
     {
       reason: 'query_error',
@@ -351,7 +353,7 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
     assertSkipWithinCeiling(input.skip, ctx);
 
     const endpoint = `${input.category}/event` as const;
-    const { search, foldNotice } = prepareSearch(endpoint, input.search, ctx);
+    const { search, searchNotice } = prepareSearch(endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, endpoint, ctx);
     const query: CursorQuery = {
       endpoint,
@@ -388,7 +390,8 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
       const staged = canvasResult(spill);
       enrichSearchPage(ctx, {
         blankSearch: hasBlankSearch(input),
-        foldNotice,
+        include: input.include,
+        searchNotice,
         query,
         page: staged,
         size,
@@ -424,7 +427,8 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
 
     enrichSearchPage(ctx, {
       blankSearch: hasBlankSearch(input),
-      foldNotice,
+      include: input.include,
+      searchNotice,
       query,
       page,
       size,

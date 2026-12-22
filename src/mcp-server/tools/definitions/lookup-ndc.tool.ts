@@ -39,6 +39,7 @@ import {
   pageLimit,
   pageMetaOutput,
   paginationLimitReachedError,
+  queryTooLongError,
   rateLimitedError,
   resolvePageSize,
   searchNoticeField,
@@ -261,6 +262,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
     canvasCapacityExhaustedError,
     rateLimitedError,
     upstreamError,
+    queryTooLongError,
     malformedSearchError,
     {
       reason: 'query_error',
@@ -278,7 +280,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
     const { endpoint, schema } = DATASETS[input.dataset];
-    const { search, foldNotice } = prepareSearch(endpoint, input.search, ctx);
+    const { search, searchNotice } = prepareSearch(endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, endpoint, ctx);
     const query: CursorQuery = { endpoint, search, sort: input.sort };
     const searchAfter = resolveCursor(input, query, ctx);
@@ -307,7 +309,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
         ctx,
       });
       const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { foldNotice, query, page: staged, size, noMatch, spill });
+      enrichSearchPage(ctx, { searchNotice, query, page: staged, size, noMatch, spill });
       return staged;
     }
 
@@ -336,7 +338,7 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
       returned: page.results.length,
     });
 
-    enrichSearchPage(ctx, { foldNotice, query, page, size, noMatch, response, searchAfter });
+    enrichSearchPage(ctx, { searchNotice, query, page, size, noMatch, response, searchAfter });
     return page;
   },
 

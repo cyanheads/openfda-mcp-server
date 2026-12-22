@@ -153,6 +153,50 @@ function spillOf(
 
 const AFTER = { position: 8, value: '0=20260101;1=abc' };
 
+describe('enrichSearchPage — letter case on an empty page', () => {
+  const RECALLS = 'product_code:"lro" AND recalling_firm:"philips"';
+  const CASE_HINT =
+    '`product_code:"lro"` matches only in the letter case openFDA stores, which openfda_count_values shows.';
+
+  /** An inline page of `total` matches, the one record on it when there are any. */
+  const inlineCall = (search: string, total: number): Call => {
+    const { page, response } = inline(0, Math.min(total, 1), total);
+    return {
+      query: { endpoint: 'device/recall', search, sort: undefined },
+      page,
+      size: UNCLAMPED,
+      noMatch,
+      response,
+      searchAfter: undefined,
+    };
+  };
+
+  it('names the clause that matches only as stored, right after the empty result', async () => {
+    const { structured, trailer } = await surfaces(inlineCall(RECALLS, 0));
+    expect(structured.notice).toBe(`${EMPTY} ${CASE_HINT}`);
+    expect(trailer).toContain(`> ${EMPTY} ${CASE_HINT}`);
+  });
+
+  it('names it on an empty staged page', async () => {
+    const { structured } = await surfaces({
+      query: { endpoint: 'device/recall', search: RECALLS, sort: undefined },
+      page: canvasResult(spillOf(0, [])),
+      size: UNCLAMPED,
+      noMatch,
+      spill: spillOf(0, []),
+    });
+    expect(structured.notice).toContain(`${EMPTY} ${CASE_HINT}`);
+  });
+
+  it.each([
+    ['the search matched', RECALLS, 9],
+    ['every field in the search ignores case', 'recalling_firm:"philips"', 0],
+  ])('says nothing about letter case when %s', async (_when, search, total) => {
+    const { structured } = await surfaces(inlineCall(search, total));
+    expect(structured.notice ?? '').not.toContain('letter case');
+  });
+});
+
 describe('enrichSearchPage — the notice order', () => {
   it('joins every notice an inline page with records carries, after the total and the echo', async () => {
     const { page, response } = inline(0, 1, 9, { blocked: true, disclosed: true });

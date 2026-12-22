@@ -171,8 +171,8 @@ describe('searchExpression reads a URL-form + as a space in separator positions'
       ['a:x\\)+b:y', 'a:x\\) b:y'],
       ['a:x\\"+b:y', 'a:x\\" b:y'],
       ['a:x\\ +b:y', 'a:x\\  b:y'],
-      // Lowercase `and` is a term, not an operator, so only the second + separates.
-      ['a:x+and+b:y', 'a:x+and b:y'],
+      // Before a clause a lowercase `and` can only be an operator (#154).
+      ['a:x+and+b:y', 'a:x AND b:y'],
     ])('%j → %j', (search, normalized) => {
       expect(parse(search)).toBe(normalized);
     });
@@ -212,7 +212,7 @@ describe('searchExpression leaves every other + as sent', () => {
     'a:x+b',
     'a:x+b c:d',
     'a:x+1b:y',
-    'receivedate:[2018+0101 TO 2023]',
+    'receivedate:[2018+0101 TO 20231231]',
     'a:x+ b:y',
     'a:x+-b:y',
     'a:x+!b:y',
@@ -223,9 +223,8 @@ describe('searchExpression leaves every other + as sent', () => {
     'a:/re+gex/',
     'a:x+',
     '+',
-    // Operators are uppercase whole words.
+    // Between two plain words a lowercase operator can be text.
     'a:x+or+b',
-    'receivedate:[20180101+to+20231231]',
     'a:x+ANDROID',
     'a:BAND+b',
     'a:x+TOTAL',
@@ -511,9 +510,10 @@ describe('the guard refuses each character openFDA refuses (#103)', () => {
     expect(guard(search)).toBeUndefined();
   });
 
-  it('advertises the refused characters in its when and recovery', () => {
+  it('advertises the refused characters and values in its when and recovery', () => {
     expect(malformedSearchError.when).toMatch(/character openFDA refuses/);
-    expect(malformedSearchError.recovery).toMatch(/character the message names/);
+    expect(malformedSearchError.when).toContain('a date that does not exist');
+    expect(malformedSearchError.recovery).toMatch(/character or value the message names/);
   });
 });
 
@@ -639,7 +639,7 @@ describe('smart punctuation folding and contextual refusal (#147)', () => {
     expect(err3?.message).toContain('"y"');
   });
 
-  it('returns search and foldNotice from prepareSearch and stays silent on ASCII', () => {
+  it('returns search and searchNotice from prepareSearch and stays silent on ASCII', () => {
     const ctx = createMockContext({ errors: [malformedSearchError] });
     const folded = prepareSearch(
       'drug/event',
@@ -647,7 +647,9 @@ describe('smart punctuation folding and contextual refusal (#147)', () => {
       ctx,
     );
     expect(folded.search).toBe('patient.reaction.reactionmeddrapt:"liver injury"');
-    expect(folded.foldNotice).toBe('Folded smart punctuation to ASCII (U+201C -> ", U+201D -> ").');
+    expect(folded.searchNotice).toBe(
+      'Folded smart punctuation to ASCII (U+201C -> ", U+201D -> ").',
+    );
 
     const ascii = prepareSearch(
       'drug/event',
@@ -655,7 +657,7 @@ describe('smart punctuation folding and contextual refusal (#147)', () => {
       ctx,
     );
     expect(ascii.search).toBe('patient.reaction.reactionmeddrapt:"liver injury"');
-    expect(ascii.foldNotice).toBeUndefined();
+    expect(ascii.searchNotice).toBeUndefined();
   });
 });
 
@@ -782,6 +784,43 @@ describe('searchExpression quotes an unquoted hyphenated term (#101)', () => {
 
   it('balances every quote it adds', () => {
     expect(findSearchDelimiterFault(parse('a-b c:d-e (-f-g OR +h-i)'))).toBeUndefined();
+  });
+});
+
+/*
+ * #156 — where the letter-case step sits in the pipeline. The values it rewrites
+ * and the ones it leaves alone are tabled in search-letter-case.test.ts.
+ */
+describe('letter case, after every other rewrite (#156)', () => {
+  const ctx = createMockContext({ errors: [malformedSearchError] });
+  const sent = (endpoint: string, search: string) => prepareSearch(endpoint, search, ctx).search;
+
+  it.each([
+    ['drug/shortages', 'status:"current"', 'status:"Current"'],
+    ['drug/shortages', "status:'to be discontinued'", 'status:"To Be Discontinued"'],
+    [
+      'drug/shortages',
+      'status:"current" and update_date:2026',
+      'status:"Current" AND update_date:[2026-01-01 TO 2026-12-31]',
+    ],
+    ['drug/drugsfda', 'application_number:nda-021436', 'application_number:"NDA-021436"'],
+    // `not` is a stored product code, `or` joins two of them.
+    ['device/510k', 'product_code:(not or dxn)', 'product_code:("NOT" OR DXN)'],
+    ['device/510k', 'product_code:(dxn OR not)', 'product_code:(DXN OR "NOT")'],
+    // The rewrite quotes `or`, which settles the `and` after it as an operator.
+    ['device/510k', 'product_code:or and catheter', 'product_code:"OR" AND catheter'],
+  ])('on %s sends %j as %j, and the same again', (endpoint, search, expected) => {
+    expect(sent(endpoint, search)).toBe(expected);
+    expect(sent(endpoint, expected)).toBe(expected);
+  });
+
+  it.each([
+    ['a value stored in lowercase', 'device/recall', 'product_code:"cac"'],
+    ['a comparison', 'drug/drugsfda', 'application_number:>=nda021430'],
+    ['a field that ignores case', 'drug/enforcement', 'classification:"class i"'],
+    ['an uncataloged path', 'drug/shortages', 'status_code:"current"'],
+  ])('leaves %s as written', (_what, endpoint, search) => {
+    expect(sent(endpoint, search)).toBe(search);
   });
 });
 

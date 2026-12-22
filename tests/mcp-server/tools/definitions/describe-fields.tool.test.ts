@@ -3,13 +3,13 @@
  * @module tests/mcp-server/tools/definitions/describe-fields.tool.test
  */
 
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { describeFieldsTool } from '@/mcp-server/tools/definitions/describe-fields.tool.js';
 import { getCatalogedEndpoints } from '@/mcp-server/tools/field-catalog.js';
 import { codeLiteralsIn, renderCommonMark } from '../../../helpers/commonmark.js';
-import { textOf } from '../../../helpers/content.js';
+import { textOf, textOfResult } from '../../../helpers/content.js';
 
 describe('openfda_describe_fields', () => {
   let ctx: ReturnType<typeof createMockContext<typeof describeFieldsTool.errors>>;
@@ -39,10 +39,10 @@ describe('openfda_describe_fields', () => {
     const text = textOf(describeFieldsTool.format!(result));
 
     expect(text).toMatch(
-      /^\| `patient\.patientonsetageunit` \| string \| not countable \| not sortable \| [^|]*802 = month[^|]*\|$/m,
+      /^\| `patient\.patientonsetageunit` \| string \| not countable \| not sortable \| any \| [^|]*802 = month[^|]*\|$/m,
     );
     expect(text).toMatch(
-      /^\| `patient\.drug\.actiondrug` \| string \| `patient\.drug\.actiondrug` \| not sortable \| [^|]*1 = drug withdrawn[^|]*\|$/m,
+      /^\| `patient\.drug\.actiondrug` \| string \| `patient\.drug\.actiondrug` \| not sortable \| any \| [^|]*1 = drug withdrawn[^|]*\|$/m,
     );
   });
 
@@ -114,6 +114,31 @@ describe('openfda_describe_fields', () => {
     expect(text).toContain('### Drug');
   });
 
+  it('queryTips tells how to group AND with OR, and what a word with no field does', async () => {
+    const result = await runToolContract(describeFieldsTool, { endpoint: 'drug/label' });
+    const { queryTips } = result.structuredContent as { queryTips: string };
+
+    expect(queryTips).toContain('(a:"x" OR b:"y") AND c:"z"');
+    expect(queryTips).toContain('searches a word with no field in every field');
+    expect(textOfResult(result)).toContain(queryTips);
+  });
+
+  it('queryTips says what the letter-case column is for (#156)', async () => {
+    const result = await runToolContract(describeFieldsTool, { endpoint: 'drug/shortages' });
+    const { queryTips } = result.structuredContent as { queryTips: string };
+    expect(queryTips).toContain('Letter case is the case a value matches in');
+    expect(textOfResult(result)).toContain(queryTips);
+  });
+
+  it('queryTips says what a year or month alone means, and gives field groups no rule of their own (#155)', async () => {
+    const result = await runToolContract(describeFieldsTool, { endpoint: 'drug/shortages' });
+    const { queryTips } = result.structuredContent as { queryTips: string };
+
+    expect(queryTips).toContain('a year or month alone (2024, 2024-01) means all of it');
+    expect(queryTips).not.toContain('Inside a field group');
+    expect(textOfResult(result)).toContain(queryTips);
+  });
+
   it('queryTips mentions syntax reminders', async () => {
     const result = await describeFieldsTool.handler(
       describeFieldsTool.input.parse({ endpoint: 'drug/label' }),
@@ -152,7 +177,7 @@ describe('openfda_describe_fields', () => {
 
     const text = textOf(describeFieldsTool.format!(result));
     expect(text).toMatch(
-      /\| `update_date` \| date \| `update_date` \| `update_date` \| [^|]*\[2026-01-01 TO 2026-12-31\][^|]*\|$/m,
+      /\| `update_date` \| date \| `update_date` \| `update_date` \| any \| [^|]*\[2026-01-01 TO 2026-12-31\][^|]*\|$/m,
     );
   });
 
@@ -217,10 +242,10 @@ describe('openfda_describe_fields', () => {
 
       const text = textOf(describeFieldsTool.format!(result));
       expect(text).toMatch(
-        /^\| `submission_type_id` \| string \| not countable \| not sortable \| [^|]*"4" = 510\(k\) exempt[^|]*\|$/m,
+        /^\| `submission_type_id` \| string \| not countable \| not sortable \| any \| [^|]*"4" = 510\(k\) exempt[^|]*\|$/m,
       );
       expect(text).toMatch(
-        /^\| `device_class` \| string \| not countable \| not sortable \| [^|]*"f" \(HDE[^|]*\|$/m,
+        /^\| `device_class` \| string \| not countable \| not sortable \| any \| [^|]*"f" \(HDE[^|]*\|$/m,
       );
       expect(text).toContain(
         '| `summary_malfunction_reporting` | string | `summary_malfunction_reporting` | `summary_malfunction_reporting` |',
@@ -254,7 +279,9 @@ describe('openfda_describe_fields', () => {
       );
       const text = textOf(describeFieldsTool.format!(result));
 
-      expect(text).toContain('| Field path | Type | Count as | Sort as | Description |');
+      expect(text).toContain(
+        '| Field path | Type | Count as | Sort as | Letter case | Description |',
+      );
       expect(text).toMatch(/\| `device_class` \| string \| not countable \| not sortable \|/);
       expect(text).toContain(
         '| `medical_specialty_description` | string | `medical_specialty_description.exact` | `medical_specialty_description.exact` |',
@@ -285,6 +312,72 @@ describe('openfda_describe_fields', () => {
         '| `products.brand_name` | string | `products.brand_name.exact` | `products.brand_name.exact` |',
       );
     });
+  });
+
+  /**
+   * #156 — the case a value must be in, per form, reaches both surfaces: the
+   * `letterCase` string in structuredContent is the Letter case cell in content[].
+   */
+  describe('letter case (#156)', () => {
+    it.each([
+      ['device/510k', 'product_code', 'upper'],
+      ['device/510k', 'k_number', '.exact: upper'],
+      ['device/510k', 'applicant', '.exact: as stored'],
+      ['device/510k', 'decision_date', 'any'],
+      ['device/udi', 'is_rx', 'lower'],
+      ['drug/shortages', 'status', 'as stored'],
+    ])('%s %s reads %j on both surfaces', async (endpoint, path, letterCase) => {
+      const result = await runToolContract(describeFieldsTool, { endpoint });
+
+      expect(result.isError).toBeFalsy();
+      const { groups } = result.structuredContent as {
+        groups: { fields: { letterCase: string; path: string }[] }[];
+      };
+      expect(groups.flatMap((g) => g.fields).find((f) => f.path === path)?.letterCase).toBe(
+        letterCase,
+      );
+      const row = textOfResult(result)
+        .split('\n')
+        .find((line) => line.startsWith(`| \`${path}\` |`));
+      expect(row?.split(' | ')[4]).toBe(letterCase);
+    });
+
+    it('keeps the cell short on every cataloged field', async () => {
+      for (const endpoint of getCatalogedEndpoints()) {
+        const { groups } = await describeFieldsTool.handler(
+          describeFieldsTool.input.parse({ endpoint }),
+          ctx,
+        );
+        for (const { letterCase, path } of groups.flatMap((g) => g.fields)) {
+          expect(letterCase, `${endpoint} ${path}`).toMatch(
+            /^(?:any|(?:\.exact: )?(?:upper|lower|as stored))$/,
+          );
+        }
+      }
+    });
+  });
+
+  // #162 — the lists a barcode or lot number is looked up in.
+  it('lists the recall code lists on both surfaces, neither countable nor sortable (#162)', async () => {
+    for (const [endpoint, paths] of [
+      ['device/recall', ['code_info']],
+      ['device/enforcement', ['code_info', 'more_code_info']],
+    ] as const) {
+      const result = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint }),
+        ctx,
+      );
+      const text = textOf(describeFieldsTool.format!(result));
+      for (const path of paths) {
+        expect(result.groups.flatMap((g) => g.fields).find((f) => f.path === path)).toMatchObject({
+          type: 'string',
+          countAs: null,
+          sortAs: null,
+          letterCase: 'any',
+        });
+        expect(text).toContain(`| \`${path}\` | string | not countable | not sortable | any |`);
+      }
+    }
   });
 
   // #117 + #129 — sortAs alongside countAs and newly cataloged join/filter fields.
@@ -530,7 +623,7 @@ describe('openfda_describe_fields', () => {
     const orClause = 'generic_name:"ORAL SEMAGLUTIDE" OR openfda.generic_name:"ORAL SEMAGLUTIDE"';
     expect(fields.find((f) => f.path === 'openfda.generic_name')?.note).toContain(orClause);
     expect(text).toMatch(
-      /^\| `openfda\.generic_name` \| string \| `openfda\.generic_name\.exact` \| `openfda\.generic_name\.exact` \| [^|]*generic_name:"ORAL SEMAGLUTIDE" OR openfda\.generic_name:"ORAL SEMAGLUTIDE"[^|]*\|$/m,
+      /^\| `openfda\.generic_name` \| string \| `openfda\.generic_name\.exact` \| `openfda\.generic_name\.exact` \| \.exact: upper \| [^|]*generic_name:"ORAL SEMAGLUTIDE" OR openfda\.generic_name:"ORAL SEMAGLUTIDE"[^|]*\|$/m,
     );
   });
 

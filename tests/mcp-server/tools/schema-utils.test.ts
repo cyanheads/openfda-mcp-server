@@ -63,7 +63,7 @@ describe('PAGE_SIZES', () => {
       'food/enforcement': { default: 25, cap: 1000 },
       'device/enforcement': { default: 10, cap: 125 },
       'device/recall': { default: 10, cap: 50 },
-      'drug/drugsfda': { default: 25, cap: 375 },
+      'drug/drugsfda': { default: 10, cap: 375 },
       'drug/orangebook': { default: 25, cap: 1000 },
       'transparency/crl': { default: 5, cap: 75 },
       'device/510k': { default: 10, cap: 175 },

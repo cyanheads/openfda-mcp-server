@@ -1,17 +1,22 @@
 /**
  * @fileoverview The enrichment a multi-row search tool sets on the page it
  * returns, staged or inline: the matched total, the query echo, and one notice
- * joining what applies to the page, in order — the empty result, the phrase-plus
- * hint, the limit clamp or else the end of a cursor walk, a walk openFDA cannot
- * continue, the `fields` projection, the paths left out by default, the
- * oversized record, the staging pointer, and the AND-ed clauses one array entry
- * may not meet together. A notice that does not apply to the page or its
- * endpoint returns nothing, so every tool shares the one list.
+ * joining what applies to the page, in order — the empty result, the letter-case
+ * and phrase-plus hints, the limit clamp or else the end of a cursor walk, a walk openFDA cannot
+ * continue, the `fields` projection, the `include` entries that brought nothing
+ * back, the paths left out by default, the oversized record, the staging
+ * pointer, and the AND-ed clauses one array entry may not meet together. A
+ * notice that does not apply to the page or its endpoint returns nothing, so
+ * every tool shares the one list.
  * @module mcp-server/tools/search-enrichment
  */
 
 import type { Enrich } from '@cyanheads/mcp-ts-core';
-import { OBJECT_ARRAY_PATHS, SINGLE_ENTRY_ARRAYS } from '@/mcp-server/tools/field-catalog.js';
+import {
+  comparisonOf,
+  OBJECT_ARRAY_PATHS,
+  SINGLE_ENTRY_ARRAYS,
+} from '@/mcp-server/tools/field-catalog.js';
 import { emptyResultMessage } from '@/mcp-server/tools/format-utils.js';
 import {
   type CursorQuery,
@@ -27,12 +32,14 @@ import {
 import { type ArrayTieRoute, arrayTieNotice } from '@/mcp-server/tools/search-clauses.js';
 import { uncatalogedSlashDateHint } from '@/mcp-server/tools/search-dates.js';
 import { phrasePlusHint } from '@/mcp-server/tools/search-expression.js';
+import { letterCaseHint } from '@/mcp-server/tools/search-letter-case.js';
 import { type OpenFdaSpillResult, stagingNotice } from '@/services/openfda/canvas-spill.js';
 import {
   type OversizedRecordFields,
   oversizedRecordNotice,
 } from '@/services/openfda/page-budget.js';
 import {
+  includeNotice,
   type OmissionFields,
   omissionNotice,
   type ProjectionFields,
@@ -67,8 +74,10 @@ type PageSource =
 type SearchPageEnrichment = PageSource & {
   /** True when the caller supplied an empty `search: ""` that was treated as omitted. */
   blankSearch?: boolean | undefined;
-  /** Disclosure when smart punctuation in `search` was folded to ASCII. */
-  foldNotice?: string | undefined;
+  /** The call's `include`, on a tool that takes one. */
+  include?: readonly string[] | undefined;
+  /** The notice `prepareSearch` returned with `search`. */
+  searchNotice?: string | undefined;
   /** The tool's no-match hint, wrapped by `emptyResultMessage` when the page is empty. */
   noMatch: () => string;
   page: SearchPage;
@@ -86,7 +95,8 @@ export function enrichSearchPage(
   ctx: { enrich: Enrich<{ totalResults: number }> },
   {
     blankSearch,
-    foldNotice,
+    include,
+    searchNotice,
     noMatch,
     page,
     query,
@@ -109,22 +119,31 @@ export function enrichSearchPage(
     : { kind: 'restage', byCursor: searchAfter !== undefined };
   const notices = [
     blankSearchNotice(blankSearch, 'page'),
-    foldNotice,
+    searchNotice,
     sortRewriteNotice(response?.rewrittenSort ?? spill?.rewrittenSort),
     page.results.length === 0
       ? emptyResultMessage(skip, total, noMatch(), totalUnverified, searchAfter !== undefined)
       : undefined,
+    letterCaseHint(query.endpoint, query.search, total),
     phrasePlusHint(query.search, total),
     uncatalogedSlashDateHint(query.endpoint, query.search, total),
     pageSizeNotice(size, { ...page, searchAfterBlocked: response?.searchAfterBlocked }) ??
       cursorEndNotice(page, searchAfter),
     response && cursorBlockedNotice(response, query),
     projectionNotice(page),
+    includeNotice(query.endpoint, include, page),
     omissionNotice(page),
     oversizedRecordNotice(page),
     spill && stagingNotice(spill),
     arrays &&
-      arrayTieNotice(query.search, total, arrays, tieRoute, SINGLE_ENTRY_ARRAYS[query.endpoint]),
+      arrayTieNotice(
+        query.search,
+        total,
+        arrays,
+        tieRoute,
+        SINGLE_ENTRY_ARRAYS[query.endpoint],
+        (path) => comparisonOf(query.endpoint, path),
+      ),
   ].filter(Boolean);
   if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 }

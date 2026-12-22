@@ -2,9 +2,10 @@
  * @fileoverview How the search tools cut their inline records: the `fields`
  * projection (#66) — dotted paths through nested objects and arrays, identity
  * keys, the record count invariant, and the not-carried disclosure — and the
- * paths three endpoints leave out by default (#104): the per-endpoint table, the
- * `include` and search-named merge, the copy-on-write walk through nested arrays,
- * the byte tally, and the `omitted_fields` disclosure.
+ * paths some endpoints leave out by default (#104): the per-endpoint table, the
+ * `include` and search-named merge, the notice for an `include` entry that
+ * returns nothing (#164), the copy-on-write walk through nested arrays, the byte
+ * tally, and the `omitted_fields` disclosure.
  * @module tests/services/openfda/record-projection.test
  */
 
@@ -14,6 +15,7 @@ import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
 import {
   cutRecords,
   includeDescription,
+  includeNotice,
   omissionLine,
   omissionNotice,
   pageProjection,
@@ -261,6 +263,8 @@ describe('pageProjection', () => {
     ],
     ['device/510k', ['openfda.registration_number', 'openfda.fei_number']],
     ['device/pma', ['openfda.registration_number', 'openfda.fei_number']],
+    ['drug/drugsfda', ['submissions.application_docs']],
+    ['transparency/crl', ['text']],
   ])('leaves the %s paths out whole by default', (endpoint, paths) => {
     expect(omission(endpoint)).toEqual({
       kind: 'omission',
@@ -274,6 +278,7 @@ describe('pageProjection', () => {
     'food/event',
     'device/event',
     'device/classification',
+    'drug/orangebook',
     'drug/label',
     'constructor',
     '__proto__',
@@ -318,7 +323,6 @@ describe('pageProjection', () => {
   });
 
   it.each([
-    ['a parent of a left-out path', ['patient.drug', 'patient']],
     ['a path that only shares its prefix', ['patient.drug.openfdax', 'patient.drug.open']],
     ['a path elsewhere on the record', ['receivedate', 'no_such_path']],
   ])('changes nothing for an entry naming %s', (_label, entries) => {
@@ -326,6 +330,36 @@ describe('pageProjection', () => {
     expect(omission('drug/event', { include: entries })).toEqual(whole);
     expect(omission('drug/event', { searched: entries })).toEqual(whole);
   });
+
+  it.each([
+    ['drug/event', 'patient.drug', []],
+    ['drug/event', 'patient', []],
+    ['drug/drugsfda', 'submissions', []],
+    ['device/510k', 'openfda', []],
+    ['device/recall', 'openfda', ['code_info']],
+  ])(
+    'on %s, an include of the parent %s returns every left-out path beneath it',
+    (endpoint, parent, stillOut) => {
+      expect(omission(endpoint, { include: [parent] })).toEqual(
+        stillOut.length > 0
+          ? { kind: 'omission', leftOut: stillOut.map((path) => ({ keep: [], path })) }
+          : undefined,
+      );
+    },
+  );
+
+  it.each(['openfda:"x"', '_exists_:openfda', 'NOT openfda:"x"'])(
+    'reads the search clause %s, on a parent path, as naming no left-out path',
+    (search) => {
+      expect(omission('device/510k', { searched: fieldPathsNamed(search) })).toEqual({
+        kind: 'omission',
+        leftOut: [
+          { keep: [], path: 'openfda.registration_number' },
+          { keep: [], path: 'openfda.fei_number' },
+        ],
+      });
+    },
+  );
 
   it('projects a fields call, joined by the include entries that name a left-out path', () => {
     expect(
@@ -340,6 +374,42 @@ describe('pageProjection', () => {
     });
   });
 
+  it.each([
+    [
+      'device/510k',
+      ['applicant'],
+      ['openfda'],
+      ['applicant', 'openfda.registration_number', 'openfda.fei_number'],
+    ],
+    [
+      'device/recall',
+      ['openfda.device_class'],
+      ['openfda', 'status'],
+      [
+        'openfda.device_class',
+        'openfda.k_number',
+        'openfda.fei_number',
+        'openfda.registration_number',
+      ],
+    ],
+    [
+      'drug/drugsfda',
+      ['sponsor_name'],
+      ['submissions'],
+      ['sponsor_name', 'submissions.application_docs'],
+    ],
+    ['food/enforcement', ['recalling_firm'], ['openfda'], ['recalling_firm']],
+  ])(
+    'on %s, fields %j with include %j joins only the left-out paths beneath a parent',
+    (endpoint, fields, include, paths) => {
+      expect(omission(endpoint, { fields, include })).toEqual({
+        identityKeys: ID,
+        kind: 'fields',
+        paths,
+      });
+    },
+  );
+
   // The paths come from the shared clause scanner, as the tools pass them.
   it.each([
     [
@@ -352,6 +422,11 @@ describe('pageProjection', () => {
       'device/enforcement',
       'reason_for_recall:"code_info:x" AND _exists_:more_code_info',
       [{ keep: [], path: 'code_info' }],
+    ],
+    [
+      'drug/drugsfda',
+      'submissions.application_docs.url:"label" AND NOT submissions.application_docs.type:"Letter"',
+      [{ keep: ['url', 'type'], path: 'submissions.application_docs' }],
     ],
   ])('on %s, reads %s as an include of what it names', (endpoint, search, leftOut) => {
     expect(omission(endpoint, { searched: fieldPathsNamed(search) })).toEqual({
@@ -630,6 +705,78 @@ describe('omissionNotice / omissionLine', () => {
   });
 });
 
+describe('includeNotice', () => {
+  const CLEARANCE = { k_number: 'K1', openfda: { device_class: '2', fei_number: ['1'] } };
+  const page = (results: Record<string, unknown>[], projected_fields?: string[]) => ({
+    results,
+    ...(projected_fields ? { projected_fields } : {}),
+  });
+  const notCarried = (paths: string) =>
+    `No record in this page carries ${paths} — check it against the keys records carry (openfda_describe_fields lists the searchable ones); records are sparse, so a path can be absent from one page and present on another.`;
+
+  it.each([
+    ['no include', undefined],
+    ['an empty include', []],
+    ['a left-out path the page carries', ['openfda.fei_number']],
+    ['a parent of a left-out path the page carries', ['openfda']],
+  ])('says nothing for %s', (_label, include) => {
+    expect(includeNotice('device/510k', include, page([CLEARANCE]))).toBeUndefined();
+  });
+
+  it('names once an entry that matches no left-out path, with the paths include takes there', () => {
+    const include = ['openfda.fei_number', 'openfda.fei_numbr', 'openfda.fei_numbr'];
+    const sentence =
+      'include ignored `openfda.fei_numbr`: on device/510k it takes openfda.registration_number, openfda.fei_number, a path beneath one, or a parent of one.';
+
+    expect(includeNotice('device/510k', include, page([CLEARANCE]))).toBe(sentence);
+    // The same on an empty page and beside a fields projection.
+    expect(includeNotice('device/510k', include, page([]))).toBe(sentence);
+    expect(includeNotice('device/510k', include, page([CLEARANCE], ['k_number']))).toBe(sentence);
+  });
+
+  it.each(['food/enforcement', 'drug/orangebook', 'device/classification', 'food/event'])(
+    'says %s leaves nothing out, without claiming the path is missing from the record',
+    (endpoint) => {
+      expect(includeNotice(endpoint, ['code_info', '_id'], page([{ code_info: 'Lot 1' }]))).toBe(
+        `include ignored \`code_info\`, \`_id\`: ${endpoint} leaves no path out of its records by default.`,
+      );
+    },
+  );
+
+  it.each([
+    ['a misspelled path beneath a left-out one', 'openfda.fei_number.x'],
+    ['a left-out path', 'openfda.registration_number'],
+  ])('names %s that no record on the page carries', (_label, entry) => {
+    expect(includeNotice('device/510k', [entry], page([CLEARANCE]))).toBe(
+      notCarried(`\`${entry}\``),
+    );
+    // An empty page has nothing to check against, and the projection notice names it on a fields page.
+    expect(includeNotice('device/510k', [entry], page([]))).toBeUndefined();
+    expect(includeNotice('device/510k', [entry], page([CLEARANCE], [entry]))).toBeUndefined();
+  });
+
+  it('names the paths a parent stands for when no record carries any of them', () => {
+    expect(
+      includeNotice('device/510k', ['openfda'], page([{ openfda: { device_class: '2' } }])),
+    ).toBe(notCarried('`openfda.registration_number`, `openfda.fei_number`'));
+  });
+
+  it('joins an ignored entry to one no record carries', () => {
+    expect(includeNotice('transparency/crl', ['txt', 'text'], page([{ file_name: 'a' }]))).toBe(
+      `include ignored \`txt\`: on transparency/crl it takes text, a path beneath one, or a parent of one. ${notCarried('`text`')}`,
+    );
+  });
+
+  it('reads every caller path back exactly from the rendered notice', () => {
+    const include = ['_exists_', '__proto__', 'a_b.c_d', 'constructor'];
+    const html = renderCommonMark(
+      `> ${includeNotice('device/510k', include, page([CLEARANCE])) ?? ''}`,
+    );
+    expect(codeLiteralsIn(html)).toEqual(include);
+    expect(html).not.toMatch(/<(?:em|strong)>/);
+  });
+});
+
 describe('includeDescription', () => {
   it('names the left-out paths per labelled endpoint', () => {
     expect(
@@ -638,7 +785,7 @@ describe('includeDescription', () => {
         ['device recall', 'device/recall'],
       ]),
     ).toBe(
-      'Paths left out of each record by default, to return: code_info, more_code_info on device enforcement; code_info, openfda.k_number, openfda.fei_number, openfda.registration_number on device recall. Name one whole, or a path beneath one for that field alone; with fields, entries join the projection. A search clause on a left-out path also returns it.',
+      'Paths left out of each record by default, to return: code_info, more_code_info on device enforcement; code_info, openfda.k_number, openfda.fei_number, openfda.registration_number on device recall. Name one, a parent for each left out beneath it, or a field beneath one; with fields, these join the projection. A search clause on a left-out path also returns it.',
     );
     expect(includeDescription([['drug', 'drug/event']])).toContain(
       'to return: patient.drug.openfda on drug.',

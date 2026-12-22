@@ -809,13 +809,13 @@ describe('openfda_search_device_clearances — classification pathway (#96)', ()
 });
 
 /*
- * #132 — device/510k stores advisory_committee_description as a Title Case
- * keyword, so "cardiovascular" matches nothing there; device/pma matches any
- * case. The example and the shared 510(k)/PMA no-match hint give the stored case.
+ * #132 — device/510k matches advisory_committee_description only as its whole
+ * Title Case value; device/pma matches any word of it. The example and the shared
+ * 510(k)/PMA no-match hint give one whole value in its stored case.
  */
 describe('openfda_search_device_clearances — advisory_committee_description case (#132)', () => {
   const HINT =
-    'No matching device clearances found. Try broadening the search — use applicant, product_code, advisory_committee_description, or openfda.device_name fields. advisory_committee_description is stored Title Case (advisory_committee_description:"Cardiovascular"); 510(k) matches only the whole value in that case.';
+    'No matching device clearances found. Try broadening the search — use applicant, product_code, advisory_committee_description, or openfda.device_name fields. On 510(k), advisory_committee_description matches only the whole value, e.g. advisory_committee_description:"Cardiovascular".';
 
   beforeEach(() => {
     mockQuery.mockReset();
@@ -838,7 +838,7 @@ describe('openfda_search_device_clearances — advisory_committee_description ca
       'Key searchable fields for device/pma: pma_number, decision_date, decision_code, applicant, product_code, advisory_committee.',
     ],
   ] as const)(
-    'names the stored case when nothing matched on %s, on both surfaces',
+    'names a whole stored value when nothing matched on %s, on both surfaces',
     async (pathway, fieldHint) => {
       serve([]);
       const result = await runToolContract(searchDeviceClearancesTool, {
@@ -1105,6 +1105,118 @@ describe('openfda_search_device_clearances — paths left out by default (#149)'
     expect(structured.results[0]?.openfda).toHaveProperty('k_number');
     expect(structured.results[0]?.openfda).toHaveProperty('registration_number');
     expect(structured.results[0]?.openfda).toHaveProperty('fei_number');
+  });
+
+  // #164 — every include entry brings a path back or is named in the notice.
+  describe('include entries (#164)', () => {
+    const IGNORED =
+      'include ignored `openfda.fei_numbr`: on device/510k it takes openfda.registration_number, openfda.fei_number, a path beneath one, or a parent of one.';
+    type Structured = {
+      notice?: string;
+      omitted_fields?: { bytes: number; path: string }[];
+      projected_fields?: string[];
+      results: Record<string, unknown>[];
+    };
+    const run = async (input: Record<string, unknown>) => {
+      const result = await runToolContract(searchDeviceClearancesTool, input as never);
+      expect(result.isError).toBeFalsy();
+      return { structured: result.structuredContent as Structured, text: contractText(result) };
+    };
+
+    afterEach(() => {
+      setCanvas(undefined);
+    });
+
+    it('returns every left-out path beneath a parent, with nothing left to disclose', async () => {
+      serve(LIVE_510K);
+      const { structured, text } = await run({ pathway: '510k', include: ['openfda'], limit: 1 });
+
+      expect(structured.results).toEqual([LIVE_510K[0]]);
+      expect(structured).not.toHaveProperty('omitted_fields');
+      expect(structured.notice).toBeUndefined();
+      expect(text).toContain('2249852');
+      expect(text).toContain('1000125147');
+    });
+
+    it('joins only the left-out paths beneath a parent to a fields projection', async () => {
+      serve(LIVE_510K);
+      const { structured } = await run({
+        pathway: '510k',
+        fields: ['applicant'],
+        include: ['openfda'],
+        limit: 1,
+      });
+
+      expect(structured.results).toEqual([
+        {
+          k_number: 'K260132',
+          applicant: 'Botiss Biomaterials GmbH',
+          openfda: { registration_number: ['', '2249852'], fei_number: ['', '1000125147'] },
+        },
+      ]);
+      expect(structured.projected_fields).toEqual([
+        'applicant',
+        'openfda.registration_number',
+        'openfda.fei_number',
+      ]);
+    });
+
+    it('returns the default page for a misspelled path and names it ahead of what was left out, on both surfaces', async () => {
+      serve(LIVE_510K);
+      const plain = await run({ pathway: '510k' });
+      const { structured, text } = await run({
+        pathway: '510k',
+        include: ['openfda.fei_numbr'],
+      });
+
+      expect(structured.results).toEqual(plain.structured.results);
+      expect(structured.omitted_fields).toEqual(plain.structured.omitted_fields);
+      expect(structured.notice).toBe(`${IGNORED} ${plain.structured.notice}`);
+      expect(text).toContain(`> ${IGNORED} `);
+    });
+
+    it.each([
+      ['an empty page', [], {}],
+      ['a page no record of which lost a path', [SPARSE_510K], {}],
+      ['a staged call', LIVE_510K, { stage: true }],
+      ['a fields page', LIVE_510K, { fields: ['applicant'] }],
+    ] as const)('names it on %s', async (_label, rows, extra) => {
+      stubCanvas();
+      serve(rows);
+      const { structured, text } = await run({
+        pathway: '510k',
+        include: ['openfda.fei_numbr'],
+        ...extra,
+      });
+
+      expect(structured.notice).toContain(IGNORED);
+      expect(text).toContain(IGNORED);
+    });
+
+    it('says a classification page leaves nothing out', async () => {
+      serve(LIVE_CLASSIFICATION.slice(0, 1));
+      const { structured, text } = await run({
+        pathway: 'classification',
+        include: ['openfda.fei_number'],
+      });
+
+      const sentence =
+        'include ignored `openfda.fei_number`: device/classification leaves no path out of its records by default.';
+      expect(structured.results).toEqual([LIVE_CLASSIFICATION[0]]);
+      expect(structured.notice).toBe(sentence);
+      expect(text).toContain(`> ${sentence}`);
+    });
+
+    it('reads a search clause on the parent path as no include', async () => {
+      serve(LIVE_510K);
+      const { structured } = await run({ pathway: '510k', search: '_exists_:openfda' });
+
+      expect(structured.omitted_fields?.map((f) => f.path)).toEqual([
+        'openfda.registration_number',
+        'openfda.fei_number',
+      ]);
+      expect(structured.notice).not.toContain('include ignored');
+    });
   });
 
   // #151 — sort rewrite notice surfaces on inline and staged pages, omitted when not rewritten.

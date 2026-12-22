@@ -38,6 +38,7 @@ import {
   pageLimit,
   pageMetaOutput,
   paginationLimitReachedError,
+  queryTooLongError,
   rateLimitedError,
   resolvePageSize,
   searchNoticeField,
@@ -174,6 +175,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
     canvasCapacityExhaustedError,
     rateLimitedError,
     upstreamError,
+    queryTooLongError,
     malformedSearchError,
     {
       reason: 'query_error',
@@ -190,7 +192,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    const { search, foldNotice } = prepareSearch('animalandveterinary/event', input.search, ctx);
+    const { search, searchNotice } = prepareSearch('animalandveterinary/event', input.search, ctx);
     const size = resolvePageSize(input.limit, 'animalandveterinary/event', ctx);
     const query: CursorQuery = {
       endpoint: 'animalandveterinary/event',
@@ -228,7 +230,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
       const staged = canvasResult(spill);
       enrichSearchPage(ctx, {
         blankSearch: hasBlankSearch(input),
-        foldNotice,
+        searchNotice,
         query,
         page: staged,
         size,
@@ -263,7 +265,7 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
 
     enrichSearchPage(ctx, {
       blankSearch: hasBlankSearch(input),
-      foldNotice,
+      searchNotice,
       query,
       page,
       size,

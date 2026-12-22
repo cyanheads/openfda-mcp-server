@@ -40,6 +40,7 @@ import {
   pageLimitBy,
   pageMetaOutput,
   paginationLimitReachedError,
+  queryTooLongError,
   rateLimitedError,
   resolvePageSize,
   searchNoticeField,
@@ -190,7 +191,7 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
     category: Category,
     endpoint: Endpoint,
     search: optionalSearchInput('openfda_search_recalls').describe(
-      `openFDA search query, e.g. classification:"Class I" (or "Class II", "Class III"), recalling_firm:"pfizer", reason_for_recall:"undeclared allergen". Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
+      `openFDA search query, e.g. classification:"Class I" (or "Class II", "Class III"), recalling_firm:"pfizer", reason_for_recall:"undeclared allergen", code_info:"00643169782396" (lot number or barcode; no match does not clear the item). Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
     ),
     sort: optionalSortExpression('openfda_search_recalls').describe(
       sortDescription({
@@ -260,6 +261,7 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
     canvasCapacityExhaustedError,
     rateLimitedError,
     upstreamError,
+    queryTooLongError,
     malformedSearchError,
     {
       reason: 'query_error',
@@ -280,7 +282,7 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
     const endpointValue = input.endpoint ?? 'enforcement';
     const resolvedEndpoint =
       endpointValue === 'recall' ? 'device/recall' : (`${input.category}/enforcement` as const);
-    const { search, foldNotice } = prepareSearch(resolvedEndpoint, input.search, ctx);
+    const { search, searchNotice } = prepareSearch(resolvedEndpoint, input.search, ctx);
 
     if (endpointValue === 'recall' && input.category !== 'device') {
       throw ctx.fail(
@@ -330,7 +332,16 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
         ctx,
       });
       const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { query, page: staged, size, noMatch, spill, blankSearch, foldNotice });
+      enrichSearchPage(ctx, {
+        query,
+        page: staged,
+        size,
+        noMatch,
+        spill,
+        blankSearch,
+        include: input.include,
+        searchNotice,
+      });
       return staged;
     }
 
@@ -367,7 +378,8 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
       response,
       searchAfter,
       blankSearch,
-      foldNotice,
+      include: input.include,
+      searchNotice,
     });
     return page;
   },

@@ -379,11 +379,12 @@ describe('openfda_count_values', () => {
     const COUNT = 'openfda.brand_name.exact';
     const EMPTY = { meta: { lastUpdated: '2026-10-26' }, results: [] };
 
-    /** The notice on both surfaces, and the code literals a CommonMark parse finds in the trailer. */
+    /** The notice on both surfaces, and the code literals a CommonMark parse finds in its quote. */
     async function run(input: { count: string; search?: string }) {
       const result = await runToolContract(countValuesTool, { endpoint: 'drug/label', ...input });
       const notice = String((result.structuredContent as { notice?: string }).notice);
-      const html = renderCommonMark(textOf(result.content, result.content.length - 1));
+      const trailer = textOf(result.content, result.content.length - 1);
+      const html = renderCommonMark(trailer.slice(trailer.indexOf('\n> ')));
       return { notice, html, literals: codeLiteralsIn(html) };
     }
 
@@ -581,21 +582,126 @@ describe('openfda_count_values', () => {
       expect(textOf(result.content, result.content.length - 1)).toContain(`> ${notice}`);
     });
 
-    // A `field:(…)` group's dates are sent as written, so an eight-digit one matches nothing.
-    it('says how to write the dates of a date-field group that matched nothing', async () => {
+    it.each([
+      ['a value sent in its stored case', 'status:"current"', 'status:"Current"'],
+      ['a value sent as written', 'generic_name:"carboplatin"', 'generic_name:"carboplatin"'],
+    ])('echoes %s, on both surfaces (#156)', async (_what, search, sent) => {
+      mockQuery.mockResolvedValue(TALLY);
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/shortages',
+        count: 'dosage_form',
+        search,
+      });
+
+      expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({ search: sent });
+      expect(result.structuredContent).toMatchObject({ effectiveQuery: sent });
+      expect(textOf(result.content, result.content.length - 1)).toContain(`Query: \`${sent}\``);
+    });
+
+    it.each([undefined, ''])('echoes no query for search %j (#156)', async (search) => {
+      mockQuery.mockResolvedValue(TALLY);
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/shortages',
+        count: 'dosage_form',
+        ...(search !== undefined && { search }),
+      });
+
+      expect(result.structuredContent).not.toHaveProperty('effectiveQuery');
+      expect(textOf(result.content, result.content.length - 1)).not.toContain('Query:');
+    });
+
+    describe('letter case on an empty tally (#156)', () => {
+      const search = 'product_code:"lro"';
+      const hint =
+        '`product_code:"lro"` matches only in the letter case openFDA stores, which openfda_count_values shows.';
+      const count = () =>
+        runToolContract(countValuesTool, {
+          endpoint: 'device/recall',
+          count: 'recall_status',
+          search,
+        });
+
+      it('names the value that matches only as stored, on both surfaces', async () => {
+        mockQuery.mockResolvedValue(EMPTY);
+
+        const result = await count();
+
+        const { notice } = result.structuredContent as { notice?: string };
+        expect(notice).toContain(hint);
+        expect(textOf(result.content, result.content.length - 1)).toContain(`> ${notice}`);
+      });
+
+      it('says nothing when records matched and only the counted field is missing', async () => {
+        mockQuery.mockResolvedValue({ ...EMPTY, meta: { ...EMPTY.meta, nothingToCount: true } });
+
+        const result = await count();
+
+        expect((result.structuredContent as { notice?: string }).notice).not.toContain(
+          'letter case',
+        );
+      });
+    });
+
+    it('names a date-field group as sent when it matched nothing (#155)', async () => {
       mockQuery.mockResolvedValue(EMPTY);
 
       const result = await runToolContract(countValuesTool, {
         endpoint: 'drug/shortages',
         count: 'status',
-        search: 'update_date:(20261120 OR 20261119)',
+        search: 'update_date:(20261120 OR 2026-1)',
       });
 
       const notice = String((result.structuredContent as { notice?: string }).notice);
       expect(notice).toBe(
-        '`status` is countable on drug/shortages, but nothing matched search: `update_date:(20261120 OR 20261119)`. Dates inside the update_date:(...) group keep their original format, so write each one YYYY-MM-DD. Broaden or drop the search filter; call openfda_describe_fields for the endpoint field list.',
+        '`status` is countable on drug/shortages, but nothing matched search: `update_date:("2026-11-20" OR [2026-01-01 TO 2026-01-31])`. Broaden or drop the search filter; call openfda_describe_fields for the endpoint field list.',
       );
       expect(textOf(result.content, result.content.length - 1)).toContain(`> ${notice}`);
+    });
+
+    // By year, 2025 held 10 reports, those of 1 January, where it has 18,646.
+    it('counts by year over every day of the years a range names (#155)', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { lastUpdated: '2026-12-11' },
+        results: [
+          { time: '20240105', count: 2 },
+          { time: '20251231', count: 3 },
+        ],
+      });
+
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'receivedate',
+        interval: 'year',
+        search: 'patient.drug.medicinalproduct:"ozempic" AND receivedate:[2024 TO 2025]',
+      });
+
+      const sent = 'patient.drug.medicinalproduct:"ozempic" AND receivedate:[20240101 TO 20251231]';
+      expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({ search: sent });
+      expect(result.structuredContent).toMatchObject({
+        results: [
+          { term: '2024', count: 2 },
+          { term: '2025', count: 3 },
+        ],
+      });
+    });
+
+    it('fails on a date that does not exist, on both surfaces, before any request (#155)', async () => {
+      const result = await runToolContract(countValuesTool, {
+        endpoint: 'drug/event',
+        count: 'receivedate',
+        search: 'receivedate:[20241301 TO *]',
+      });
+
+      const message =
+        'receivedate holds "20241301", which is not a date: there is no month 13. To fix it, write a day as YYYYMMDD or a whole month as YYYYMM.';
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { message, data: { reason: 'malformed_search' } },
+      });
+      expect(textOf(result.content, 0)).toContain(message);
+      expect(mockQuery).not.toHaveBeenCalled();
     });
 
     // The guard reads the caller's search, so a position it names counts the caller's characters.
@@ -651,9 +757,13 @@ describe('openfda_count_values', () => {
       expect(result.structuredContent).toEqual({
         ...TALLY,
         termCount: 1,
+        effectiveQuery: NESTED,
         notice: NESTED_NOTICE,
       });
-      expect(texts(result)).toEqual([TABLE, `\n\n**termCount:** 1\n> ${NESTED_NOTICE}`]);
+      expect(texts(result)).toEqual([
+        TABLE,
+        `\n\n**termCount:** 1\nQuery: \`${NESTED}\`\n> ${NESTED_NOTICE}`,
+      ]);
     });
 
     it.each([
@@ -669,37 +779,59 @@ describe('openfda_count_values', () => {
       ],
       [
         'drug/orangebook',
-        'patents.patent_number:"1" AND patents.drug_substance_flag:"Y"',
-        `openFDA matches each clause against the whole record, so the clauses on \`patents.patent_number\` and \`patents.drug_substance_flag\` can be met by different \`patents\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (dataset: "orangebook", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.patents, '["json"]')) AS p) WHERE p->>'patent_number' ILIKE '%1%' AND p->>'drug_substance_flag' ILIKE '%Y%')\`.`,
+        'patents.patent_number:"1" AND patents.drug_substance_flag:"true"',
+        `openFDA matches each clause against the whole record, so the clauses on \`patents.patent_number\` and \`patents.drug_substance_flag\` can be met by different \`patents\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (dataset: "orangebook", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.patents, '["json"]')) AS p) WHERE p->>'patent_number' ILIKE '%1%' AND p->>'drug_substance_flag' ILIKE '%true%')\`.`,
       ],
       [
         'animalandveterinary/event',
         'drug.route:"Oral" AND drug.dosage_form:"Tablet"',
         `openFDA matches each clause against the whole record, so the clauses on \`drug.route\` and \`drug.dosage_form\` can be met by different \`drug\` entries. For one entry meeting them together, stage this search with openfda_search_animal_events (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.drug, '["json"]')) AS d) WHERE d->>'route' ILIKE '%Oral%' AND d->>'dosage_form' ILIKE '%Tablet%')\`.`,
       ],
+      [
+        'drug/drugsfda',
+        'submissions.submission_type:"ORIG" AND submissions.submission_status_date:[20230101 TO *]',
+        `openFDA matches each clause against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.submission_status_date\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%' AND rpad(replace(s->>'submission_status_date', '-', ''), 8, '01') >= '20230101')\`.`,
+      ],
     ] as const)('names the %s search tool, on both surfaces', async (endpoint, search, notice) => {
       mockQuery.mockResolvedValue(TALLY);
 
       const result = await runToolContract(countValuesTool, { endpoint, count: 'serious', search });
 
-      expect(result.structuredContent).toEqual({ ...TALLY, termCount: 1, notice });
-      expect(texts(result)).toEqual([TABLE, `\n\n**termCount:** 1\n> ${notice}`]);
+      expect(result.structuredContent).toEqual({
+        ...TALLY,
+        termCount: 1,
+        effectiveQuery: search,
+        notice,
+      });
+      expect(texts(result)).toEqual([
+        TABLE,
+        `\n\n**termCount:** 1\nQuery: \`${search}\`\n> ${notice}`,
+      ]);
     });
 
     // An Orange Book record holds one product, so a pair ties only on the ingredients under it.
     it('names the ingredient array under the one Orange Book product, on both surfaces', async () => {
       mockQuery.mockResolvedValue(TALLY);
 
+      const search =
+        'products.active_ingredients.name:"AMLODIPINE BESYLATE" AND products.active_ingredients.strength:"10MG"';
       const result = await runToolContract(countValuesTool, {
         endpoint: 'drug/orangebook',
         count: 'serious',
-        search:
-          'products.active_ingredients.name:"AMLODIPINE BESYLATE" AND products.active_ingredients.strength:"10MG"',
+        search,
       });
 
-      const notice = `openFDA matches each clause against the whole record, so the clauses on \`products.active_ingredients.name\` and \`products.active_ingredients.strength\` can be met by different \`products.active_ingredients\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (dataset: "orangebook", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.products, '["json"]')) AS p) WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(p->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%AMLODIPINE BESYLATE%' AND a->>'strength' ILIKE '%10MG%'))\`.`;
-      expect(result.structuredContent).toEqual({ ...TALLY, termCount: 1, notice });
-      expect(texts(result)).toEqual([TABLE, `\n\n**termCount:** 1\n> ${notice}`]);
+      const notice = `openFDA matches each clause against the whole record, so the clauses on \`products.active_ingredients.name\` and \`products.active_ingredients.strength\` can be met by different \`products.active_ingredients\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (dataset: "orangebook", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.products, '["json"]')) AS p) WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(p->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%AMLODIPINE%BESYLATE%' AND a->>'strength' ILIKE '%10MG%'))\`.`;
+      expect(result.structuredContent).toEqual({
+        ...TALLY,
+        termCount: 1,
+        effectiveQuery: search,
+        notice,
+      });
+      expect(texts(result)).toEqual([
+        TABLE,
+        `\n\n**termCount:** 1\nQuery: \`${search}\`\n> ${notice}`,
+      ]);
     });
 
     it('joins the notice after the truncation guidance', async () => {
@@ -759,7 +891,7 @@ describe('openfda_count_values', () => {
       expect(String(noticeOf(result))).not.toContain('openFDA matches each clause');
     });
 
-    // A count with no conjoined pair under one array returns what it returned before #100.
+    // A count with no conjoined pair under one array adds only the query it sent.
     it.each([
       [
         'drug/drugsfda',
@@ -781,7 +913,7 @@ describe('openfda_count_values', () => {
         'two fields of the one product an Orange Book record holds',
         'products.application_number:"210274" AND products.application_type:"N"',
       ],
-    ] as const)('returns %s with %s exactly as before', async (endpoint, _case, search) => {
+    ] as const)('returns %s with %s and no notice', async (endpoint, _case, search) => {
       mockQuery.mockResolvedValue(TALLY);
 
       const result = await runToolContract(countValuesTool, {
@@ -790,8 +922,8 @@ describe('openfda_count_values', () => {
         search,
       });
 
-      expect(result.structuredContent).toEqual({ ...TALLY, termCount: 1 });
-      expect(texts(result)).toEqual([TABLE, '\n\n**termCount:** 1']);
+      expect(result.structuredContent).toEqual({ ...TALLY, termCount: 1, effectiveQuery: search });
+      expect(texts(result)).toEqual([TABLE, `\n\n**termCount:** 1\nQuery: \`${search}\``]);
     });
 
     // drug/shortages lists no array of objects, so its date rewrite runs with no notice beside it.
@@ -805,11 +937,10 @@ describe('openfda_count_values', () => {
         search: 'initial_posting_date:[20260101 TO 20261231] AND update_date:20261120',
       });
 
-      expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({
-        search: 'initial_posting_date:[2026-01-01 TO 2026-12-31] AND update_date:"2026-11-20"',
-      });
-      expect(result.structuredContent).toEqual({ ...TALLY, termCount: 1 });
-      expect(texts(result)).toEqual([TABLE, '\n\n**termCount:** 1']);
+      const sent = 'initial_posting_date:[2026-01-01 TO 2026-12-31] AND update_date:"2026-11-20"';
+      expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({ search: sent });
+      expect(result.structuredContent).toEqual({ ...TALLY, termCount: 1, effectiveQuery: sent });
+      expect(texts(result)).toEqual([TABLE, `\n\n**termCount:** 1\nQuery: \`${sent}\``]);
     });
 
     /**
@@ -1293,7 +1424,7 @@ describe('openfda_count_values', () => {
       });
 
       const expected =
-        '2026 holds records only through the 2026-12-09 update, so its count is partial.';
+        'The newest 2026 record counted is dated 2026-06-01 (dataset updated 2026-12-09), so its count is partial.';
       expect((result.structuredContent as { notice?: string }).notice).toBe(expected);
       expect(textOf(result.content, result.content.length - 1)).toContain(expected);
     });
@@ -1360,35 +1491,141 @@ describe('openfda_count_values', () => {
       const notice = (result.structuredContent as { notice?: string }).notice ?? '';
       expect(notice).toContain('Showing the most recent 2 years of the 3 years counted.');
       expect(notice).toContain(
-        '2026 holds records only through the 2026-12-09 update, so its count is partial.',
+        'The newest 2026 record counted is dated 2026-06-01 (dataset updated 2026-12-09), so its count is partial.',
       );
       expect(notice).toContain('The newest period with records, 2027, is after today');
-      expect(notice).not.toContain('2027 holds records');
+      expect(notice.match(/so its count is partial/g)).toHaveLength(1);
     });
 
-    it('falls back to today when meta.lastUpdated is unknown and joins with other notices', async () => {
-      const todayIso = new Date().toISOString().slice(0, 10);
-      const year = todayIso.slice(0, 4);
-      const isDec31 = todayIso.endsWith('-12-31');
-      mockQuery.mockResolvedValue({
-        meta: { lastUpdated: 'unknown' },
-        results: [{ time: `${year}0101`, count: 5 }],
+    /**
+     * #159 — the date is the newest this call counted in the flagged period, on
+     * or before the update date (UTC today, 2026-12-11 here, when that is
+     * unknown). A flagged period with none keeps the update-date sentence.
+     */
+    describe('the newest date counted (#159)', () => {
+      beforeEach(() => {
+        vi.useFakeTimers({ now: new Date('2026-12-11T12:00:00Z'), toFake: ['Date'] });
       });
 
-      const result = await runToolContract(countValuesTool, {
-        endpoint: 'device/event',
-        count: 'date_received',
-        search: '',
-        interval: 'year',
+      afterEach(() => {
+        vi.useRealTimers();
       });
 
-      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
-      expect(notice).toContain('Empty search "" was treated as omitted');
-      if (!isDec31) {
-        expect(notice).toContain(
-          `${year} holds records only through ${todayIso} (dataset update date unknown), so its count is partial.`,
+      const noticeFor = async (
+        lastUpdated: string,
+        days: readonly string[],
+        input: { interval: 'month' | 'quarter' | 'year'; limit?: number; search?: string },
+      ) => {
+        mockQuery.mockResolvedValue({
+          meta: { lastUpdated },
+          results: days.map((time) => ({ time, count: 2 })),
+        });
+        const result = await runToolContract(countValuesTool, {
+          endpoint: 'animalandveterinary/event',
+          count: 'original_receive_date',
+          ...input,
+        });
+        expect(result.isError).toBeFalsy();
+        const { notice } = result.structuredContent as { notice?: string };
+        if (notice) expect(textOf(result.content, result.content.length - 1)).toContain(notice);
+        return notice;
+      };
+      const dated = (period: string, newest: string, updated: string) =>
+        `The newest ${period} record counted is dated ${newest} (${updated}), so its count is partial.`;
+
+      it.each([
+        [
+          'months before the update date',
+          '2026-10-05',
+          ['20250601', '20260102', '20260626'],
+          'year',
+          dated('2026', '2026-06-26', 'dataset updated 2026-10-05'),
+        ],
+        [
+          'days before it',
+          '2026-12-09',
+          ['20261201', '20261204'],
+          'month',
+          dated('2026-12', '2026-12-04', 'dataset updated 2026-12-09'),
+        ],
+        [
+          'on it',
+          '2026-12-09',
+          ['20261001', '20261209'],
+          'quarter',
+          dated('2026Q4', '2026-12-09', 'dataset updated 2026-12-09'),
+        ],
+        [
+          'before it, with future-dated records later in the period',
+          '2026-10-05',
+          ['20260626', '20261006', '20261230'],
+          'year',
+          dated('2026', '2026-06-26', 'dataset updated 2026-10-05'),
+        ],
+        [
+          'before it, sent out of date order beside an invalid date',
+          '2026-10-05',
+          ['20260626', '20260301', '20260931'],
+          'year',
+          `${dated('2026', '2026-06-26', 'dataset updated 2026-10-05')} openFDA returned 1 count row with an invalid date or no numeric count; it is left out of the tally.`,
+        ],
+        [
+          'on or before today, the update date unknown',
+          'unknown',
+          ['20260626', '20261215'],
+          'year',
+          dated('2026', '2026-06-26', 'dataset update date unknown'),
+        ],
+      ] as const)('names a date %s', async (_case, lastUpdated, days, interval, expected) => {
+        expect(await noticeFor(lastUpdated, days, { interval })).toBe(expected);
+      });
+
+      it.each([
+        [
+          'an empty period between counted ones',
+          '2026-10-05',
+          ['20250601', '20270101'],
+          '2026 holds records only through the 2026-10-05 update, so its count is partial.',
+        ],
+        [
+          'only records dated after the update',
+          '2026-10-05',
+          ['20250601', '20261120'],
+          '2026 holds records only through the 2026-10-05 update, so its count is partial.',
+        ],
+        [
+          'only records dated after today, the update date unknown',
+          '',
+          ['20250601', '20261215'],
+          '2026 holds records only through 2026-12-11 (dataset update date unknown), so its count is partial.',
+        ],
+      ] as const)(
+        'keeps the update-date sentence on %s',
+        async (_case, updated, days, expected) => {
+          expect(await noticeFor(updated, days, { interval: 'year' })).toBe(expected);
+        },
+      );
+
+      it('flags nothing when limit drops the period holding the update date', async () => {
+        const notice = await noticeFor('2026-10-05', ['20260626', '20270601'], {
+          interval: 'year',
+          limit: 1,
+        });
+        expect(notice).toContain('Showing the most recent 1 year of the 2 years counted.');
+        expect(notice).not.toContain('so its count is partial');
+      });
+
+      it('joins the sentence after a blank-search notice', async () => {
+        expect(await noticeFor('unknown', ['20260101'], { interval: 'year', search: '' })).toBe(
+          `Empty search "" was treated as omitted, so this tally counts across every record in the endpoint. ${dated('2026', '2026-01-01', 'dataset update date unknown')}`,
         );
-      }
+      });
+
+      it('says on interval that a partial period comes with its newest date', () => {
+        expect(countValuesTool.input.shape.interval.description).toContain(
+          'flags a partial period with the newest date counted in it',
+        );
+      });
     });
 
     it('is unchanged when interval is omitted', async () => {

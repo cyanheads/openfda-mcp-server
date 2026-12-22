@@ -69,8 +69,36 @@ export type Countable = 'bare' | 'exact' | 'both' | 'none';
  */
 export type Sortable = 'bare' | 'exact' | 'both' | 'none';
 
+/**
+ * Which forms of a path match a value only in the letter case openFDA stores,
+ * verified by searching stored values as stored, lowercase, and uppercase
+ * against the live API:
+ *
+ * - `bare` — `<path>` does; the path has no `.exact` form.
+ * - `exact` — only `<path>.exact` does; the bare path is analyzed text, which
+ *   ignores case.
+ * - `both` — either form does.
+ * - `none` — neither does, or no stored value holds a letter.
+ *
+ * Neither {@link Countable} nor the field type settles it: `drug/event`
+ * `patient.reaction.reactionmeddrapt.exact` counts whole phrases and still
+ * ignores case. Like the count form, it needs a re-probe after a remap.
+ */
+export type CaseSensitive = 'bare' | 'exact' | 'both' | 'none';
+
+/**
+ * The letter case every stored value is in, read over the whole index:
+ *
+ * - `upper` — no stored value holds a lowercase letter.
+ * - `lower` — no stored value holds an uppercase letter.
+ * - `never-lower` — a few values are mixed case, and none is wholly lowercase.
+ */
+export type StoredCase = 'upper' | 'lower' | 'never-lower';
+
 /** A single searchable field entry. */
 export interface FieldEntry {
+  /** The forms that match a value only in the letter case openFDA stores. */
+  caseSensitive: CaseSensitive;
   /** How the field aggregates in openfda_count_values. */
   countable: Countable;
   /** One-line description of what this field contains. */
@@ -79,6 +107,13 @@ export interface FieldEntry {
   path: string;
   /** How the field sorts as a single-key `sort` expression. */
   sortable: Sortable;
+  /** Letter case of the stored values. Absent when it is mixed, or when {@link storedValues} lists them. */
+  storedCase?: StoredCase;
+  /**
+   * Stored values a differently cased input is sent as: every value the field
+   * holds, or its commonest. No stored value may be a case variant of one of these.
+   */
+  storedValues?: readonly string[];
   /** Data type reported by openFDA. */
   type: 'string' | 'date' | 'integer' | 'float' | 'boolean';
   /**
@@ -106,6 +141,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           uniquePerRecord: true,
           note: 'FDA report ID',
         },
@@ -114,6 +151,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA received the report (YYYYMMDD)',
         },
         {
@@ -121,6 +159,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: '1 = serious, 2 = non-serious',
         },
         {
@@ -128,6 +167,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'never-lower',
           note: 'Country of the reporter',
         },
       ],
@@ -140,6 +181,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: '0 = unknown, 1 = male, 2 = female',
         },
         {
@@ -147,6 +189,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: `Age group code: ${codeList(PATIENT_AGE_GROUPS)}`,
         },
         {
@@ -154,6 +197,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'float',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Weight in kg',
         },
         {
@@ -161,6 +205,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'float',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Numeric patient age at onset (unit in patient.patientonsetageunit; supports ranges such as [50 TO 60])',
         },
         {
@@ -168,6 +213,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: `Unit of patient.patientonsetage: ${codeList(ONSET_AGE_UNITS)}`,
         },
       ],
@@ -180,6 +226,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: 'MedDRA preferred term for the adverse reaction',
         },
         {
@@ -187,6 +234,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: `Outcome code: ${codeList(REACTION_OUTCOMES)}`,
         },
       ],
@@ -199,6 +247,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Drug name as reported (use .exact for phrase matching)',
         },
         {
@@ -206,6 +255,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Active substance name reported for the drug (e.g. "ASPIRIN")',
         },
         {
@@ -213,6 +264,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: '1 = suspect, 2 = concomitant, 3 = interacting',
         },
         {
@@ -220,6 +272,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Indication for use',
         },
         {
@@ -227,6 +280,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: `Route of administration as a 3-digit code, not a name ("ORAL" matches nothing) — e.g. ${codeList(ADMINISTRATION_ROUTES, ['048', '058', '042', '061', '030', '065'])}`,
         },
         {
@@ -234,6 +288,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'OpenFDA brand name',
         },
         {
@@ -241,6 +297,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'OpenFDA generic name',
         },
         {
@@ -248,6 +306,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'OpenFDA manufacturer',
         },
         {
@@ -255,6 +314,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'none',
           note: `Action taken with the drug: ${codeList(DRUG_ACTIONS)}`,
         },
         {
@@ -262,6 +322,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'none',
           note: `Dechallenge — did the reaction abate once the drug was stopped or reduced: ${codeList(DECHALLENGE_OUTCOMES)}; openFDA also stores 4, which FDA's field reference leaves undefined`,
         },
         {
@@ -269,6 +330,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: `Rechallenge — did the reaction recur when the drug was given again: ${codeList(RECHALLENGE_OUTCOMES)}`,
         },
         {
@@ -276,6 +338,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: `Unit of patient.drug.drugtreatmentduration: ${codeList(TREATMENT_DURATION_UNITS)}`,
         },
         {
@@ -283,6 +346,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: `Unit of patient.drug.drugintervaldosageunitnumb: ${codeList(DOSAGE_INTERVAL_UNITS)}; openFDA also stores 807, which FDA's field reference labels trimester like 811`,
         },
         {
@@ -290,6 +354,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: `Unit of patient.drug.drugstructuredosagenumb: ${codeList(DOSE_UNITS)}; openFDA also stores codes 005 and above, which FDA's field reference leaves unlabelled`,
         },
         {
@@ -297,6 +362,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: `Unit of patient.drug.drugcumulativedosagenumb: ${codeList(DOSE_UNITS)}; openFDA also stores codes 005 and above, which FDA's field reference leaves unlabelled`,
         },
       ],
@@ -309,6 +375,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: `Circumstances of the report: ${codeList(REPORT_TYPES)}`,
         },
         {
@@ -316,6 +383,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: `Who submitted the report: ${codeList(REPORTER_QUALIFICATIONS)}`,
         },
         {
@@ -323,6 +391,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: `Expedited (15-day) report: ${codeList(EXPEDITED_REPORT_FLAGS)}; openFDA also stores 3, 4, and 5, which FDA's field reference leaves undefined`,
         },
         {
@@ -330,6 +399,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'ISO country code where the event occurred (e.g. "US")',
         },
       ],
@@ -342,6 +413,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Death outcome flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
         },
         {
@@ -349,6 +421,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Hospitalization flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
         },
         {
@@ -356,6 +429,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Life-threatening flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
         },
         {
@@ -363,6 +437,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Disability flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
         },
         {
@@ -370,6 +445,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Congenital anomaly flag (FDA truncated spelling without "es"): 1 = yes, 2 = no (filter with "1", not _exists_)',
         },
         {
@@ -377,6 +453,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Other medically important condition flag: 1 = yes, 2 = no (filter with "1", not _exists_)',
         },
       ],
@@ -389,6 +466,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date of most recent report update received by FDA (YYYYMMDD)',
         },
         {
@@ -396,6 +474,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the report was transmitted (YYYYMMDD)',
         },
       ],
@@ -411,6 +490,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Brand name',
         },
         {
@@ -418,6 +498,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Generic name',
         },
         {
@@ -425,6 +507,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Manufacturer',
         },
         {
@@ -432,6 +515,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Product type (e.g. "HUMAN OTC DRUG", "HUMAN PRESCRIPTION DRUG")',
         },
         {
@@ -439,6 +524,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Route of administration',
         },
         {
@@ -446,6 +533,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'NDA, ANDA, or BLA number, or an OTC monograph ID (e.g. "M020")',
         },
         {
@@ -453,6 +541,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'boolean',
           countable: 'both',
           sortable: 'exact',
+          caseSensitive: 'both',
+          storedCase: 'lower',
           note: "Set true on the original packager's label (filter with openfda.is_original_packager:true); absent on repackagers' copies and on labels with an empty openfda block, never stored false",
         },
       ],
@@ -465,6 +555,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Full text of indications section',
         },
         {
@@ -472,6 +563,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Warnings section text',
         },
         {
@@ -479,6 +571,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Dosage and administration text',
         },
         {
@@ -486,6 +579,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Contraindications text',
         },
         {
@@ -493,6 +587,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Adverse reactions section text',
         },
         {
@@ -500,6 +595,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Active ingredient names/strengths',
         },
         {
@@ -507,6 +603,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: "The label's own product text (product names and ingredients); search it when an openfda.* field finds nothing, since openFDA fills the openfda block only on labels it linked to a product",
         },
       ],
@@ -519,6 +616,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           uniquePerRecord: true,
           note: 'SPL set ID, one per product label; openFDA holds its current revision only',
         },
@@ -527,6 +625,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Label effective date (YYYYMMDD) — sort by this for most recent',
         },
       ],
@@ -542,6 +641,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           uniquePerRecord: true,
           note: 'FDA recall number',
         },
@@ -550,6 +651,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'FDA recall event ID (joins device/recall res_event_number)',
         },
         {
@@ -557,6 +659,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Hazard class: "Class I", "Class II", "Class III"',
         },
         {
@@ -564,6 +667,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Recall status (e.g. Ongoing, Completed)',
         },
         {
@@ -571,6 +675,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Voluntary or FDA mandated',
         },
       ],
@@ -583,6 +688,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Firm conducting the recall',
         },
         {
@@ -590,6 +696,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Description of recalled product',
         },
         {
@@ -597,13 +704,31 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Reason stated for the recall',
+        },
+        {
+          path: 'code_info',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          caseSensitive: 'none',
+          note: 'Lot numbers and expiry dates, some with an NDC, as the firm wrote them. A recall can name only a lot range or "All lots", so no match does not clear a product. openFDA cuts the list at about 32,600 characters, sometimes mid-number, and continues it in more_code_info',
+        },
+        {
+          path: 'more_code_info',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          caseSensitive: 'none',
+          note: 'Rest of a code_info list that openFDA cut, on few records. Search both for one number: code_info:"200201" OR more_code_info:"200201"',
         },
         {
           path: 'product_type',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Product type — always "Drugs" on this endpoint',
         },
         {
@@ -611,6 +736,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Geographic scope of distribution',
         },
       ],
@@ -623,6 +749,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Report date (YYYYMMDD)',
         },
         {
@@ -630,6 +757,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'When recall was initiated',
         },
         {
@@ -637,6 +765,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA classified the recall (YYYYMMDD)',
         },
         {
@@ -644,6 +773,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the recall was terminated (YYYYMMDD)',
         },
       ],
@@ -659,6 +789,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Two-segment labeler-product code (e.g. "0363-0218"), not the package NDC',
         },
         {
@@ -666,6 +797,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Brand name',
         },
         {
@@ -673,6 +805,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Generic name',
         },
         {
@@ -680,6 +813,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Labeler/manufacturer name',
         },
         {
@@ -687,6 +821,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Dosage form (e.g. TABLET, CAPSULE)',
         },
         {
@@ -694,6 +830,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Route of administration',
         },
         {
@@ -701,6 +839,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Marketing category (e.g. "ANDA", "NDA", "BLA", "OTC MONOGRAPH DRUG", "NDA AUTHORIZED GENERIC", "UNAPPROVED HOMEOPATHIC")',
         },
       ],
@@ -713,6 +853,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Active ingredient name',
         },
         {
@@ -720,6 +862,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Active ingredient strength',
         },
       ],
@@ -732,6 +875,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Manufacturer name',
         },
         {
@@ -739,6 +883,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: 'RxCUI identifier',
         },
         {
@@ -746,6 +891,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: 'UPC barcode',
         },
       ],
@@ -758,6 +904,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Start date of product marketing (YYYYMMDD)',
         },
         {
@@ -765,6 +912,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'End date of product marketing, if discontinued (YYYYMMDD)',
         },
         {
@@ -772,6 +920,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the product listing expires if not renewed (YYYYMMDD)',
         },
       ],
@@ -787,6 +936,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           uniquePerRecord: true,
           note: 'Application number (e.g. NDA012345, ANDA000001)',
         },
@@ -795,7 +946,9 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Sponsor/applicant name, stored uppercase — a quoted value must match (sponsor_name:"PFIZER"; "pfizer" matches nothing)',
+          caseSensitive: 'bare',
+          storedCase: 'never-lower',
+          note: 'Sponsor/applicant name, matched as the whole value and stored uppercase with a few exceptions (sponsor_name:"PFIZER"). An all-lowercase value without a wildcard is sent uppercase, any other as written',
         },
       ],
     },
@@ -807,6 +960,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'never-lower',
           note: 'Brand name of each product in the application (e.g. "ELIQUIS"), matched in any letter case; set on nearly every application, including those without an openfda block',
         },
       ],
@@ -819,6 +974,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Submission type (ORIG, SUPPL)',
         },
         {
@@ -826,6 +983,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Submission status (AP = approved, TA = tentative approval)',
         },
         {
@@ -833,6 +992,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Status date (YYYYMMDD)',
         },
         {
@@ -840,6 +1000,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Submission class: "TYPE 1" (new molecular entity; "TYPE 1/4" is a separate value) through "TYPE 10", or a supplement class such as "LABELING", "EFFICACY", "MANUF (CMC)"',
         },
         {
@@ -847,6 +1009,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Review priority: "STANDARD", "PRIORITY", "UNKNOWN", "N/A", "901 REQUIRED", or "901 ORDER"',
         },
         {
@@ -854,7 +1018,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Date of an application document (letter, label, review) attached to a submission (YYYYMMDD)',
+          caseSensitive: 'none',
+          note: 'Date of an application document (letter, label, review) attached to a submission (YYYYMMDD). Left out of default inline pages (use include to return)',
         },
       ],
     },
@@ -866,6 +1031,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Active ingredient name (e.g. "ACETAMINOPHEN")',
         },
         {
@@ -873,6 +1039,13 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: [
+            'Discontinued',
+            'Prescription',
+            'None (Tentative Approval)',
+            'Over-the-counter',
+          ],
           note: 'Marketing status (e.g. "Prescription", "Discontinued", "None (Tentative Approval)")',
         },
         {
@@ -880,6 +1053,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Therapeutic equivalence code (e.g. "AB", "AP")',
         },
         {
@@ -887,6 +1062,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['No', 'Yes', 'TBD'],
           note: 'Reference drug flag: "Yes", "No", or "TBD"',
         },
       ],
@@ -899,6 +1076,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Brand name, on harmonized applications only — search products.brand_name to reach the rest',
         },
         {
@@ -906,6 +1085,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Generic name',
         },
         {
@@ -913,6 +1094,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Product type',
         },
         {
@@ -920,6 +1103,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Route of administration',
         },
         {
@@ -927,6 +1112,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Substance name',
         },
       ],
@@ -942,6 +1129,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Application number, six digits with no prefix (e.g. "202155", which Drugs@FDA writes NDA202155); pair it with products.application_type',
         },
         {
@@ -949,6 +1137,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Application type: "N" (NDA) or "A" (ANDA)',
         },
         {
@@ -956,6 +1146,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Applicant (e.g. "BRISTOL MYERS SQUIBB")',
         },
       ],
@@ -968,6 +1160,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Product number within the application (e.g. "001"); each strength is its own product record',
         },
         {
@@ -975,6 +1168,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'never-lower',
           note: 'Brand name (e.g. "ELIQUIS")',
         },
         {
@@ -982,6 +1177,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Product approval date (YYYYMMDD)',
         },
         {
@@ -989,6 +1185,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'boolean',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: 'Set true on a product approved before 1982, which carries no approval_date (approved_prior_to_1982:true); absent otherwise',
         },
         {
@@ -996,6 +1194,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Marketing status (e.g. "HUMAN PRESCRIPTION DRUG", "HUMAN OTC DRUG", "DISCONTINUED")',
         },
         {
@@ -1003,6 +1203,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Dosage form (e.g. "TABLET")',
         },
         {
@@ -1010,6 +1212,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Route of administration (e.g. "ORAL")',
         },
         {
@@ -1017,6 +1221,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Therapeutic equivalence codes (e.g. "AB"), on rated products only',
         },
         {
@@ -1024,6 +1230,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'boolean',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: 'Whether the product is a reference listed drug (true or false)',
         },
         {
@@ -1031,6 +1239,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'boolean',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: 'Whether FDA selected the product as the reference standard for ANDA bioequivalence studies (true or false)',
         },
       ],
@@ -1043,6 +1253,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Active ingredient name (e.g. "APIXABAN")',
         },
         {
@@ -1050,7 +1262,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Active ingredient strength (e.g. "5MG")',
+          caseSensitive: 'bare',
+          note: 'Active ingredient strength, matched as the whole value (e.g. "5MG"). Some values end in a Federal Register sentence, which "5MG" misses; 5MG* finds them along with other strengths such as "5MG/ML"',
         },
       ],
     },
@@ -1062,6 +1275,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Patent number (e.g. "6967208"); a "*PED" suffix marks its pediatric exclusivity extension',
         },
         {
@@ -1069,6 +1284,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Patent expiration date with extensions (YYYYMMDD)',
         },
         {
@@ -1076,6 +1292,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Method-of-use code (e.g. "U-1729")',
         },
         {
@@ -1083,6 +1301,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA received the patent information (YYYYMMDD); not every patent entry carries one',
         },
         {
@@ -1090,6 +1309,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'boolean',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: 'Set true when the patent claims the drug substance; absent otherwise',
         },
         {
@@ -1097,6 +1318,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'boolean',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: 'Set true when the patent claims the drug product; absent otherwise',
         },
       ],
@@ -1109,6 +1332,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Exclusivity code (e.g. "NCE", "PED", "NPP")',
         },
         {
@@ -1116,6 +1341,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Exclusivity expiration date (YYYYMMDD)',
         },
       ],
@@ -1131,6 +1357,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Generic name of the drug in shortage',
         },
         {
@@ -1138,6 +1365,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Current', 'To Be Discontinued', 'Resolved'],
           note: 'Shortage status: "Current", "To Be Discontinued", or "Resolved"',
         },
         {
@@ -1145,6 +1374,33 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: [
+            'Anesthesia',
+            'Psychiatry',
+            'Pediatric',
+            'Cardiovascular',
+            'Analgesia/Addiction',
+            'Neurology',
+            'Gastroenterology',
+            'Endocrinology/Metabolism',
+            'Oncology',
+            'Other',
+            'Anti-Infective',
+            'Rheumatology',
+            'Hematology',
+            'Pulmonary/Allergy',
+            'Renal',
+            'Ophthalmology',
+            'Dermatology',
+            'Antiviral',
+            'Medical Imaging',
+            'Total Parenteral Nutrition',
+            'Transplant',
+            'Musculoskeletal',
+            'Urology',
+            'Inborn Errors',
+          ],
           note: 'Therapeutic category (e.g. "Oncology")',
         },
         {
@@ -1152,6 +1408,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Dosage form (e.g. "Injection")',
         },
         {
@@ -1159,6 +1416,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Manufacturer or distributor name',
         },
       ],
@@ -1171,6 +1429,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Presentation/package description',
         },
         {
@@ -1178,6 +1437,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'NDC code for the package',
         },
         {
@@ -1185,6 +1445,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Available', 'Limited Availability', 'Unavailable'],
           note: 'Current availability: "Available", "Limited Availability", or "Unavailable"',
         },
         {
@@ -1192,6 +1454,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Reverified', 'New', 'Revised'],
           note: 'Type of the most recent update',
         },
         {
@@ -1199,6 +1463,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Stated reason for the shortage (e.g. "Demand increase for the drug")',
         },
         {
@@ -1206,6 +1471,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Available'],
           note: 'Resolution note on resolved shortages (e.g. "Available")',
         },
       ],
@@ -1218,28 +1485,32 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Date the shortage was first posted — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form',
+          caseSensitive: 'none',
+          note: 'Date the shortage was first posted — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form, and a year or month alone means all of it',
         },
         {
           path: 'update_date',
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Date of the last update — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form',
+          caseSensitive: 'none',
+          note: 'Date of the last update — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form, and a year or month alone means all of it',
         },
         {
           path: 'discontinued_date',
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Date the presentation was discontinued — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form',
+          caseSensitive: 'none',
+          note: 'Date the presentation was discontinued — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form, and a year or month alone means all of it',
         },
         {
           path: 'change_date',
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Date of the last change to the presentation — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form',
+          caseSensitive: 'none',
+          note: 'Date of the last change to the presentation — stored MM/DD/YYYY, queried as YYYY-MM-DD (e.g. [2026-01-01 TO 2026-12-31]); a YYYYMMDD, M/D/YYYY, or YYYY-M-D date is rewritten to that form, and a year or month alone means all of it',
         },
       ],
     },
@@ -1251,6 +1522,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'OpenFDA brand name',
         },
         {
@@ -1258,6 +1531,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: 'OpenFDA product NDC',
         },
         {
@@ -1265,6 +1539,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: 'RxCUI identifier',
         },
         {
@@ -1272,6 +1547,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'lower',
           note: 'SPL set ID for label cross-linking',
         },
         {
@@ -1279,6 +1556,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Generic name from the drug label openFDA linked the record to (e.g. "ORAL SEMAGLUTIDE" where generic_name reads "Semaglutide Tablet"); generic_name words combinations, salts, and formulations its own way, so search a label-derived name in both: generic_name:"ORAL SEMAGLUTIDE" OR openfda.generic_name:"ORAL SEMAGLUTIDE". A record carries the openfda block only when openFDA linked it to a label, so a miss on openfda.* alone does not show the drug is absent',
         },
         {
@@ -1286,6 +1565,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Active ingredient substance name on the linked label (e.g. "BUPIVACAINE HYDROCHLORIDE")',
         },
         {
@@ -1293,6 +1574,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Labeler on the linked label (e.g. "Hospira, Inc."); can differ from company_name',
         },
         {
@@ -1300,6 +1582,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'NDA, ANDA, or BLA number, or an OTC monograph ID, of the linked product (e.g. "ANDA040416"); search it in openfda_search_drug_approvals',
         },
         {
@@ -1307,6 +1591,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: 'Every package NDC on the linked label, often several; package_ndc names the presentation in shortage',
         },
         {
@@ -1314,6 +1599,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'lower',
           note: 'SPL document ID of the linked label version; changes with each label revision, unlike openfda.spl_set_id',
         },
         {
@@ -1321,6 +1608,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'UNII of each active ingredient (e.g. "SJT761GEGS"), the identifier other/substance records use',
         },
         {
@@ -1328,6 +1617,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Route of administration (e.g. "INTRAVENOUS", "ORAL")',
         },
         {
@@ -1335,6 +1626,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Product type: "HUMAN PRESCRIPTION DRUG" or "HUMAN OTC DRUG"',
         },
         {
@@ -1342,6 +1635,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Established pharmacologic class (e.g. "Benzodiazepine [EPC]"); set only where the linked label carries class data',
         },
         {
@@ -1349,6 +1643,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Mechanism of action class (e.g. "Cytochrome P450 3A4 Inhibitors [MoA]"); set only where the linked label carries class data',
         },
         {
@@ -1356,6 +1651,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Physiologic effect class (e.g. "General Anesthesia [PE]"); set only where the linked label carries class data',
         },
         {
@@ -1363,6 +1659,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Chemical structure class (e.g. "Benzodiazepines [CS]"); set only where the linked label carries class data',
         },
         {
@@ -1370,6 +1667,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'NUI code of each pharmacologic class on the linked label (e.g. "N0000175694")',
         },
       ],
@@ -1385,6 +1684,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Report ID',
         },
         {
@@ -1392,6 +1692,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date report was created (YYYYMMDD)',
         },
         {
@@ -1399,6 +1700,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date event started (YYYYMMDD)',
         },
       ],
@@ -1411,6 +1713,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Brand name of the product',
         },
         {
@@ -1418,6 +1721,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Industry category name',
         },
         {
@@ -1425,6 +1729,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Industry code',
         },
         {
@@ -1432,6 +1737,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Product role in the event',
         },
         {
@@ -1439,6 +1746,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Reported reactions — an array of MedDRA terms (e.g. "DIARRHOEA"), not comma-separated text',
         },
         {
@@ -1446,6 +1755,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Medical outcomes',
         },
       ],
@@ -1458,6 +1768,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Female', 'Male'],
           note: 'Consumer gender',
         },
         {
@@ -1465,6 +1777,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Consumer age as a numeric string (unit in consumer.age_unit)',
         },
         {
@@ -1472,6 +1785,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: 'Age unit (e.g. "year(s)")',
         },
       ],
@@ -1487,6 +1802,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           uniquePerRecord: true,
           note: 'FDA recall number',
         },
@@ -1495,6 +1811,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'FDA recall event ID (joins device/recall res_event_number)',
         },
         {
@@ -1502,6 +1819,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Hazard class: "Class I", "Class II", "Class III"',
         },
         {
@@ -1509,6 +1827,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Recall status',
         },
         {
@@ -1516,6 +1835,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Voluntary or FDA mandated',
         },
       ],
@@ -1528,6 +1848,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Firm conducting the recall',
         },
         {
@@ -1535,6 +1856,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Recalled product description',
         },
         {
@@ -1542,13 +1864,31 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Reason for recall',
+        },
+        {
+          path: 'code_info',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          caseSensitive: 'none',
+          note: 'Lot codes, UPC numbers, and best-by dates, as the firm wrote them (a UPC can hold spaces). A recall can name only a date range or "All lots", so no match does not clear a product. openFDA cuts the list at about 32,600 characters, sometimes mid-number, and continues it in more_code_info',
+        },
+        {
+          path: 'more_code_info',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          caseSensitive: 'none',
+          note: 'Rest of a code_info list that openFDA cut, on few records. Search both for one number: code_info:"200201" OR more_code_info:"200201"',
         },
         {
           path: 'distribution_pattern',
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Geographic distribution scope',
         },
         {
@@ -1556,6 +1896,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Product type',
         },
       ],
@@ -1568,6 +1909,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Report date (YYYYMMDD)',
         },
         {
@@ -1575,6 +1917,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Recall initiation date',
         },
         {
@@ -1582,6 +1925,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA classified the recall (YYYYMMDD)',
         },
         {
@@ -1589,6 +1933,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the recall was terminated (YYYYMMDD)',
         },
       ],
@@ -1604,6 +1949,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           uniquePerRecord: true,
           note: 'Report ID, unique per report',
         },
@@ -1612,6 +1958,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA first received the report (YYYYMMDD)',
         },
         {
@@ -1619,6 +1966,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA received the latest version of the report (YYYYMMDD)',
         },
         {
@@ -1626,6 +1974,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Event start date as free text, not a date ("08-Jul-14", "01-Apr", "2015"): search a written value (event_date:"2015"); a YYYYMMDD range matches nothing',
         },
       ],
@@ -1638,6 +1987,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Product name as reported (e.g. "J And J Baby Powder")',
         },
         {
@@ -1645,6 +1995,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Suspect', 'Concomitant'],
           note: 'Product role: "Suspect" or "Concomitant"',
         },
         {
@@ -1652,6 +2004,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Reported reactions — an array of MedDRA terms (e.g. "Ovarian Cancer")',
         },
         {
@@ -1659,6 +2012,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Outcomes (e.g. "Death", "Hospitalization", "Other Serious or Important Medical Event")',
         },
       ],
@@ -1671,6 +2025,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Pre-MoCRA', 'Expedited (15-Day)', 'Direct', 'Non-Expedited (Periodic)'],
           note: 'Report type (e.g. "Pre-MoCRA", "Expedited (15-Day)", "Direct")',
         },
         {
@@ -1678,6 +2034,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Report version (e.g. "1")',
         },
         {
@@ -1685,6 +2042,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'CAERS number of the same report, its report_number on food/event (e.g. "2023-CFS-006510"); absent on some reports',
         },
         {
@@ -1692,6 +2051,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'MedDRA version of the reaction terms (e.g. "28")',
         },
       ],
@@ -1704,13 +2064,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Patient gender in stored case: "Female" or "Male" ("female" matches nothing)',
+          caseSensitive: 'bare',
+          storedValues: ['Female', 'Male'],
+          note: 'Patient gender: "Female" or "Male"',
         },
         {
           path: 'patient.age',
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Patient age as a numeric string (unit in patient.age_unit)',
         },
         {
@@ -1718,6 +2081,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Year(s)', 'Decade(s)', 'Month(s)', 'Day(s)', 'Week(s)'],
           note: 'Age unit (e.g. "Year(s)", "Month(s)", "Decade(s)")',
         },
       ],
@@ -1733,6 +2098,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'MDR report number',
         },
         {
@@ -1740,6 +2106,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           uniquePerRecord: true,
           note: 'MDR database key',
         },
@@ -1748,6 +2115,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Event type (e.g. "Malfunction", "Injury", "Death")',
         },
         {
@@ -1755,6 +2123,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the event occurred (YYYYMMDD)',
         },
         {
@@ -1762,6 +2131,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA received the report (YYYYMMDD)',
         },
         {
@@ -1769,6 +2139,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Report source (e.g. "Health Professional", "Consumer", "User facility", "Company representation", "Distributor", "Foreign")',
         },
         {
@@ -1776,6 +2147,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the report was submitted (YYYYMMDD)',
         },
         {
@@ -1783,6 +2155,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the user facility became aware of the event (YYYYMMDD)',
         },
         {
@@ -1790,6 +2163,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the initial reporter submitted the report (YYYYMMDD)',
         },
         {
@@ -1797,6 +2171,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the user facility sent the report to FDA (YYYYMMDD)',
         },
         {
@@ -1804,6 +2179,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the user facility sent the report to the manufacturer (YYYYMMDD)',
         },
         {
@@ -1811,6 +2187,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the manufacturer received the report (YYYYMMDD)',
         },
       ],
@@ -1823,6 +2200,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Device brand name',
         },
         {
@@ -1830,6 +2208,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Device generic name',
         },
         {
@@ -1837,6 +2216,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Device manufacturer name',
         },
         {
@@ -1844,13 +2224,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'FDA device class: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE; indexed lowercase, so "F" matches nothing)',
+          caseSensitive: 'bare',
+          storedValues: ['2', '3', '1', 'U', 'N', 'f'],
+          note: 'FDA device class: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE)',
         },
         {
           path: 'device.device_report_product_code',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'FDA product code (3-letter) reported for the device',
         },
         {
@@ -1858,6 +2241,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Device model number',
         },
       ],
@@ -1870,13 +2254,26 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'both',
           sortable: 'both',
-          note: 'Patient outcome code',
+          caseSensitive: 'both',
+          storedValues: [
+            'Required Intervention',
+            'Other',
+            'Hospitalization',
+            'Death',
+            'Life Threatening',
+            'Disability',
+            'Congenital Anomaly',
+            'Invalid Data',
+            'Not Applicable',
+          ],
+          note: 'Patient outcome as words (e.g. "Death", "Hospitalization") or, on some reports, one letter after a space (" D", " H"), so match both: patient.sequence_number_outcome:("Death" OR " D")',
         },
         {
           path: 'patient.patient_problems',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Patient problems reported',
         },
       ],
@@ -1892,6 +2289,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           uniquePerRecord: true,
           note: '510(k) number (e.g. K123456)',
         },
@@ -1900,6 +2299,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Decision code (SESE = substantial equivalence)',
         },
         {
@@ -1907,6 +2308,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Decision date — stored YYYY-MM-DD; query as YYYYMMDD (e.g. [20200101 TO 20201231])',
         },
         {
@@ -1914,6 +2316,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Clearance type (Traditional, Special, Abbreviated)',
         },
       ],
@@ -1926,6 +2329,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Company name submitting the 510(k)',
         },
         {
@@ -1933,6 +2337,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Device name as submitted',
         },
         {
@@ -1940,20 +2345,47 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'FDA 3-letter product code, stored uppercase (product_code:"DXN"; "dxn" matches nothing)',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: 'FDA 3-letter product code (e.g. "DXN")',
         },
         {
           path: 'advisory_committee_description',
           type: 'string',
           countable: 'both',
           sortable: 'both',
-          note: 'Name of the advisory_committee panel, the product code\'s panel (not review_advisory_committee, the panel that reviewed the submission). Stored Title Case and matched only whole and as stored: "Cardiovascular" matches, while "cardiovascular" and "CARDIOVASCULAR" match nothing and "Plastic Surgery" misses "General, Plastic Surgery"',
+          caseSensitive: 'both',
+          storedValues: [
+            'Cardiovascular',
+            'Orthopedic',
+            'General, Plastic Surgery',
+            'General Hospital',
+            'Radiology',
+            'Clinical Chemistry',
+            'Dental',
+            'Gastroenterology, Urology',
+            'Anesthesiology',
+            'Microbiology',
+            'Neurology',
+            'Physical Medicine',
+            'Ophthalmic',
+            'Unknown',
+            'Obstetrics/Gynecology',
+            'Hematology',
+            'Ear, Nose, Throat',
+            'Immunology',
+            'Clinical Toxicology',
+            'Pathology',
+            'Medical Genetics',
+          ],
+          note: 'Name of the advisory_committee panel, the product code\'s panel (not review_advisory_committee, the panel that reviewed the submission). Matched only as the whole value: "Cardiovascular" matches, while "Plastic Surgery" misses "General, Plastic Surgery"',
         },
         {
           path: 'openfda.device_name',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'OpenFDA normalized device name',
         },
       ],
@@ -1966,6 +2398,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA received the 510(k) — stored YYYY-MM-DD; query as YYYYMMDD (e.g. [20260101 TO 20261231]); its gap to decision_date is the review time',
         },
         {
@@ -1973,6 +2406,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Decision in words (e.g. "Substantially Equivalent"), search only',
         },
         {
@@ -1980,6 +2414,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: '510(k) summary or statement: "Summary", "Statement", or empty',
         },
         {
@@ -1987,13 +2422,17 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Code of the panel that reviewed the submission (e.g. "CV"), stored uppercase ("cv" matches nothing); can differ from advisory_committee, the product code\'s panel',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: 'Code of the panel that reviewed the submission (e.g. "CV"); can differ from advisory_committee, the product code\'s panel',
         },
         {
           path: 'advisory_committee',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Code of the product code\'s panel (e.g. "CV"), named by advisory_committee_description; any case matches. Can differ from review_advisory_committee, the panel that reviewed the submission',
         },
         {
@@ -2001,13 +2440,17 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: '"Y" or "N", stored uppercase ("y" matches nothing)',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: '"Y" or "N"',
         },
         {
           path: 'expedited_review_flag',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: '"Y" on very few records, empty on the rest',
         },
       ],
@@ -2020,13 +2463,17 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'both',
           sortable: 'both',
-          note: 'Applicant country code, stored uppercase (country_code:"US"; "us" matches nothing)',
+          caseSensitive: 'both',
+          storedCase: 'upper',
+          note: 'Applicant country code (e.g. "US")',
         },
         {
           path: 'openfda.device_class',
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Harmonized device class of the product code: "1", "2", "3", "U" (unclassified), or "N" (not classified)',
         },
         {
@@ -2034,6 +2481,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: 'CFR regulation number of the product code (e.g. "880.6250")',
         },
         {
@@ -2041,6 +2489,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Registration numbers of every establishment registered under this product code — identical on every 510(k) of the code, not the applicant; a search matches every 510(k) under each product code the establishment holds, not its own submissions. Left out of default inline pages (use include to return)',
         },
         {
@@ -2048,6 +2497,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'FEI numbers of every establishment registered under this product code — identical on every 510(k) of the code, not the applicant; a search matches every 510(k) under each product code the establishment holds, not its own submissions. Left out of default inline pages (use include to return)',
         },
       ],
@@ -2063,13 +2513,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'PMA number, stored uppercase (pma_number:"P980040"; "p980040" matches nothing). It matches the original approval and every supplement to it; supplement_number tells them apart',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: 'PMA number (e.g. "P980040"). It matches the original approval and every supplement to it; supplement_number tells them apart',
         },
         {
           path: 'decision_date',
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Decision date — stored YYYY-MM-DD; query as YYYYMMDD (e.g. [20200101 TO 20201231])',
         },
         {
@@ -2077,7 +2530,9 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Decision code, stored uppercase (e.g. "APPR", "OK30"; "appr" matches nothing)',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: 'Decision code (e.g. "APPR", "OK30")',
         },
       ],
     },
@@ -2089,6 +2544,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Applicant company name',
         },
         {
@@ -2096,14 +2552,18 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'FDA 3-letter product code, stored uppercase (product_code:"LPB"; "lpb" matches nothing)',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: 'FDA 3-letter product code (e.g. "LPB")',
         },
         {
           path: 'advisory_committee',
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Advisory committee (panel) code, stored uppercase (advisory_committee:"CV"; "cv" matches nothing), named by advisory_committee_description',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: 'Advisory committee (panel) code (e.g. "CV"), named by advisory_committee_description',
         },
       ],
     },
@@ -2115,13 +2575,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Supplement number (e.g. "S001"), stored uppercase ("s001" matches nothing). Empty on an original approval, so _missing_:supplement_number matches nothing; select originals with pma_number:P* AND NOT supplement_number:S*',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: 'Supplement number (e.g. "S001"). Empty on an original approval, so _missing_:supplement_number matches nothing; select originals with pma_number:P* AND NOT supplement_number:S*',
         },
         {
           path: 'supplement_type',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Supplement type (e.g. "30-Day Notice", "Normal 180 Day Track", "Real-Time Process"); empty on an original approval, so supplement_type:"Original" matches nothing',
         },
         {
@@ -2129,6 +2592,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Reason for the supplement (e.g. "Change Design/Components/Specifications/Material"), search only',
         },
         {
@@ -2136,6 +2600,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA received the submission — stored YYYY-MM-DD; query as YYYYMMDD (e.g. [20260101 TO 20261231]); its gap to decision_date is the review time',
         },
         {
@@ -2143,13 +2608,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: '"Y" or "N", stored uppercase ("y" matches nothing); the device/510k field of this name holds "Y" or empty instead',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: '"Y" or "N"; the device/510k field of this name holds "Y" or empty instead',
         },
         {
           path: 'docket_number',
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Federal Register docket number (e.g. "97M-0204"); empty on most records',
         },
       ],
@@ -2162,6 +2630,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Device trade name (e.g. "INOUE BALLOON CATHETER")',
         },
         {
@@ -2169,6 +2638,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Generic device name (e.g. "Cardiac ablation percutaneous catheter")',
         },
         {
@@ -2176,13 +2646,15 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
-          note: 'Name of the advisory_committee panel (e.g. "Cardiovascular"). Any case and any word of it match here ("cardiovascular", "Plastic Surgery"), unlike device/510k, which matches only the whole Title Case value',
+          caseSensitive: 'exact',
+          note: 'Name of the advisory_committee panel (e.g. "Cardiovascular"). Any word of it matches here ("Plastic Surgery"), unlike device/510k, which matches only the whole value',
         },
         {
           path: 'openfda.device_name',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'OpenFDA normalized device name (e.g. "Intraocular Lens")',
         },
         {
@@ -2190,6 +2662,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: 'CFR regulation number of the product code (e.g. "886.3600"); empty on most records',
         },
         {
@@ -2197,13 +2670,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Harmonized device class of the product code: "1", "2", "3", "U" (unclassified), or "f" (HDE; indexed lowercase, so "F" matches nothing)',
+          caseSensitive: 'bare',
+          storedValues: ['3', '2', 'U', 'f', '1'],
+          note: 'Harmonized device class of the product code: "1", "2", "3", "U" (unclassified), or "f" (HDE)',
         },
         {
           path: 'openfda.registration_number',
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Registration numbers of every establishment registered under this product code — identical on every PMA of the code, not the applicant; a search matches every PMA under each product code the establishment holds, not its own submissions. Left out of default inline pages (use include to return)',
         },
         {
@@ -2211,6 +2687,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'FEI numbers of every establishment registered under this product code — identical on every PMA of the code, not the applicant; a search matches every PMA under each product code the establishment holds, not its own submissions. Left out of default inline pages (use include to return)',
         },
       ],
@@ -2226,6 +2703,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           uniquePerRecord: true,
           note: 'FDA product recall number (e.g. "Z-0001-04")',
         },
@@ -2234,6 +2712,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'FDA recall event number',
         },
         {
@@ -2241,6 +2720,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Terminated', 'Open, Classified', 'Completed'],
           note: 'Recall status (e.g. "Terminated", "Open, Classified", "Completed")',
         },
         {
@@ -2248,7 +2729,9 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Device class of the recalled product: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE; indexed lowercase, so "F" matches nothing). The recall hazard class is on device/enforcement',
+          caseSensitive: 'bare',
+          storedValues: ['2', '1', '3', 'U', 'N', 'f'],
+          note: 'Device class of the recalled product: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE). The recall hazard class is on device/enforcement',
         },
       ],
     },
@@ -2260,6 +2743,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Firm conducting the recall',
         },
         {
@@ -2267,6 +2751,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Product description',
         },
         {
@@ -2274,13 +2759,23 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Reason for recall',
+        },
+        {
+          path: 'code_info',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          caseSensitive: 'none',
+          note: 'Lot, serial, and expiry values and, on most recalls since 2023, device barcode numbers (UDI-DI), as the firm wrote them (code_info:"00643169782396"). A recall can write a barcode another way, or name only a lot range or "All units", so no match does not clear a device. Left out of default inline pages (use include to return)',
         },
         {
           path: 'root_cause_description',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Root cause category description',
         },
         {
@@ -2288,6 +2783,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Geographic distribution scope',
         },
         {
@@ -2295,6 +2791,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: '3-letter FDA device product code (e.g. "LRO")',
         },
         {
@@ -2302,6 +2799,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: '510(k) premarket notification numbers for the recalled device (e.g. "K020436")',
         },
         {
@@ -2309,6 +2808,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'PMA premarket approval numbers for the recalled device (e.g. "P150001")',
         },
       ],
@@ -2321,6 +2821,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the firm initiated the recall — stored YYYY-MM-DD; query as YYYYMMDD (e.g. [20240101 TO 20241231]); the default newest-first sort',
         },
         {
@@ -2328,6 +2829,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA posted the recall — stored YYYY-MM-DD; query as YYYYMMDD',
         },
         {
@@ -2335,6 +2837,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA terminated the recall — stored YYYY-MM-DD; query as YYYYMMDD',
         },
         {
@@ -2342,6 +2845,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the recall record was created in FDA RES — stored YYYY-MM-DD; query as YYYYMMDD',
         },
       ],
@@ -2357,6 +2861,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           uniquePerRecord: true,
           note: 'FDA recall number',
         },
@@ -2365,6 +2871,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'FDA recall event ID (joins device/recall res_event_number)',
         },
         {
@@ -2372,6 +2879,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Hazard class I, II, or III',
         },
         {
@@ -2379,6 +2887,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Recall status',
         },
         {
@@ -2386,6 +2895,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Voluntary or FDA mandated',
         },
       ],
@@ -2398,6 +2908,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Firm conducting the recall',
         },
         {
@@ -2405,6 +2916,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Product description',
         },
         {
@@ -2412,13 +2924,31 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Reason for recall',
+        },
+        {
+          path: 'code_info',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          caseSensitive: 'none',
+          note: 'Lot, serial, and expiry values and, on most recalls since 2023, device barcode numbers (UDI-DI), as the firm wrote them (code_info:"00643169782396"). A recall can write a barcode another way, or name only a lot range or "All units", so no match does not clear a device. openFDA cuts the list at about 32,600 characters, sometimes mid-number, and continues it in more_code_info. Left out of default inline pages (use include to return)',
+        },
+        {
+          path: 'more_code_info',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          caseSensitive: 'none',
+          note: 'Rest of a code_info list that openFDA cut, on few records. Search both for one number: code_info:"200201" OR more_code_info:"200201". Left out of default inline pages (use include to return)',
         },
         {
           path: 'distribution_pattern',
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Geographic distribution',
         },
       ],
@@ -2431,6 +2961,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Report date (YYYYMMDD)',
         },
         {
@@ -2438,6 +2969,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Recall initiation date',
         },
         {
@@ -2445,6 +2977,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA classified the recall (YYYYMMDD)',
         },
         {
@@ -2452,6 +2985,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the recall was terminated (YYYYMMDD)',
         },
       ],
@@ -2467,6 +3001,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'FDA 3-letter product code (e.g. "LWP")',
         },
         {
@@ -2474,6 +3009,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Classification device name',
         },
         {
@@ -2481,6 +3017,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: `Device class: "1", "2", "3", "U" (${deviceCode(DEVICE_CLASSES, 'U')}), "N" (${deviceCode(DEVICE_CLASSES, 'N')}), or "f" (${deviceCode(DEVICE_CLASSES, 'f')}, stored lowercase; "F" matches too)`,
         },
         {
@@ -2488,6 +3025,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'none',
           note: 'CFR regulation number (e.g. "878.4800")',
         },
         {
@@ -2495,6 +3033,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: `Premarket path the code is limited to: ${[...SUBMISSION_TYPES].map(([code, label]) => `"${code}" = ${label}`).join(', ')}; also stores 6, 7, 8, and empty`,
         },
         {
@@ -2502,6 +3041,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Review panel / medical specialty (e.g. "General, Plastic Surgery")',
         },
         {
@@ -2509,6 +3049,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Two-letter code of the regulation medical specialty (e.g. "OR"), empty where regulation_number is; medical_specialty_description names it',
         },
         {
@@ -2516,6 +3057,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Two-letter 510(k) review panel code (e.g. "CH"), as advisory_committee on 510(k) records; can differ from medical_specialty',
         },
         {
@@ -2523,6 +3065,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Definition of the device type, empty on most codes',
         },
         {
@@ -2530,6 +3073,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Why a "U" (unclassified) or "N" (not classified) code has no class: "1" = pre-amendment, "3" = for export only, "4" = unknown, "6" = enforcement discretion; also stores 9 and 11; empty on classified codes',
         },
       ],
@@ -2542,6 +3086,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: '"Y" if the device is an implant',
         },
         {
@@ -2549,6 +3094,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: '"Y" if life-sustaining or life-supporting',
         },
         {
@@ -2556,6 +3102,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: '"Y" if exempt from Good Manufacturing Practice',
         },
         {
@@ -2563,6 +3110,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: '"Y" if eligible for third-party 510(k) review',
         },
         {
@@ -2570,6 +3118,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Eligible', 'Ineligible'],
           note: 'Voluntary Malfunction Summary Reporting eligibility: "Eligible" or "Ineligible"',
         },
       ],
@@ -2582,6 +3132,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: '510(k) numbers mapped to this product code',
         },
         {
@@ -2589,6 +3141,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Registration numbers for this product code',
         },
         {
@@ -2596,6 +3149,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'FDA Establishment Identifier numbers',
         },
         {
@@ -2603,6 +3157,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'PMA numbers mapped to this product code (e.g. "P950037")',
         },
       ],
@@ -2618,6 +3174,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'FDA establishment registration number',
         },
         {
@@ -2625,6 +3182,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'FDA Establishment Identifier (FEI)',
         },
         {
@@ -2632,6 +3190,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Registered establishment name',
         },
         {
@@ -2639,6 +3198,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'ISO country code of the establishment',
         },
         {
@@ -2646,6 +3207,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Activity performed (e.g. "Manufacture Medical Device")',
         },
       ],
@@ -2658,6 +3220,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Owner/operator firm name',
         },
         {
@@ -2665,6 +3228,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Owner/operator number',
         },
         {
@@ -2672,6 +3236,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Proprietary/brand names listed by the establishment',
         },
       ],
@@ -2684,6 +3249,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'FDA 3-letter product code of a listed device',
         },
         {
@@ -2691,6 +3258,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Normalized device name of the listed product',
         },
         {
@@ -2698,13 +3266,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Device class of the listed product: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE; indexed lowercase, so "F" matches nothing)',
+          caseSensitive: 'bare',
+          storedValues: ['2', '1', 'U', '3', 'N', 'f'],
+          note: 'Device class of the listed product: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE)',
         },
         {
           path: 'k_number',
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: '510(k) number, when the listed device was cleared via 510(k)',
         },
         {
@@ -2712,6 +3283,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'PMA number, when the listed device was approved via PMA',
         },
         {
@@ -2719,6 +3291,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the product listing was created — stored YYYY-MM-DD; query as YYYYMMDD',
         },
       ],
@@ -2734,6 +3307,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Device brand/trade name',
         },
         {
@@ -2741,6 +3315,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Labeler company name',
         },
         {
@@ -2748,6 +3323,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Manufacturer catalog number',
         },
         {
@@ -2755,6 +3331,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Version or model number',
         },
       ],
@@ -2767,6 +3344,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Device Identifier (DI) value',
         },
         {
@@ -2774,6 +3352,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'DI issuing agency (GS1, HIBCC, ICCBBA, NDC/NHRIC)',
         },
         {
@@ -2781,6 +3361,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'both',
           sortable: 'both',
+          caseSensitive: 'both',
+          storedCase: 'upper',
           note: 'FDA 3-letter product code',
         },
         {
@@ -2788,6 +3370,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Product code device name',
         },
         {
@@ -2795,13 +3378,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Device class: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE; indexed lowercase, so "F" matches nothing)',
+          caseSensitive: 'bare',
+          storedValues: ['2', '1', '3', 'U', 'N', 'f'],
+          note: 'Device class: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE)',
         },
         {
           path: 'gmdn_terms.name',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'GMDN term name for the device type',
         },
       ],
@@ -2814,6 +3400,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: '"In Commercial Distribution" or "Not in Commercial Distribution"',
         },
         {
@@ -2821,6 +3408,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Published'],
           note: 'GUDID record status (e.g. "Published")',
         },
         {
@@ -2828,6 +3417,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: '"true" if prescription use',
         },
         {
@@ -2835,6 +3426,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: '"true" if over-the-counter',
         },
         {
@@ -2842,6 +3435,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: '"true" if labeled single-use',
         },
         {
@@ -2849,6 +3444,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: '"true" if the device is sterile',
         },
       ],
@@ -2861,6 +3458,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the GUDID record was first published (YYYY-MM-DD; query as YYYYMMDD)',
         },
         {
@@ -2868,6 +3466,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date of the current public version of the GUDID record (YYYY-MM-DD; query as YYYYMMDD)',
         },
         {
@@ -2875,6 +3474,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date commercial distribution ended, if discontinued (YYYY-MM-DD; query as YYYYMMDD)',
         },
         {
@@ -2882,6 +3482,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date a package identifier was discontinued (YYYY-MM-DD; query as YYYYMMDD)',
         },
       ],
@@ -2897,6 +3498,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Serology test device name',
         },
         {
@@ -2904,6 +3506,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Test manufacturer',
         },
         {
@@ -2911,6 +3514,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Plasma', 'Serum'],
           note: 'Sample type (e.g. "Serum", "Plasma")',
         },
         {
@@ -2918,6 +3523,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Test lot number',
         },
       ],
@@ -2930,6 +3536,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Panel 2', 'Panel 3', 'Panel 1', 'Panel 4'],
           note: 'Evaluation panel (e.g. "Panel 1")',
         },
         {
@@ -2937,6 +3545,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Negative', 'Positive', 'Negatives', 'HIV+', 'Positives'],
           note: 'Sample truth group (e.g. "Positive", "Negative")',
         },
         {
@@ -2944,13 +3554,17 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Control result ("Pass"/"Fail")',
+          caseSensitive: 'bare',
+          storedValues: ['Pass', 'NA'],
+          note: 'Control result: "Pass" or "NA"',
         },
         {
           path: 'sample_id',
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Evaluation sample identifier',
         },
         {
@@ -2958,6 +3572,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Days from symptom onset to sample collection — numeric string, or "NA" when not reported',
         },
         {
@@ -2965,6 +3581,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the evaluation was performed — stored M/D/YYYY; query as YYYYMMDD (e.g. [20200101 TO 20201231])',
         },
       ],
@@ -2977,6 +3594,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Negative', 'Positive', 'NA', 'Borderline'],
           note: 'IgG antibody result',
         },
         {
@@ -2984,6 +3603,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Negative', 'NA', 'Positive', 'Indeterminate', 'Borderline', 'Retest'],
           note: 'IgM antibody result',
         },
         {
@@ -2991,6 +3612,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Whether the IgG result agreed with the truth panel',
         },
         {
@@ -2998,6 +3621,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Negative', 'Positive'],
           note: 'Reference antibody truth for the sample',
         },
       ],
@@ -3013,6 +3638,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           uniquePerRecord: true,
           note: 'Adverse event report ID',
         },
@@ -3021,6 +3648,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date report was received (YYYYMMDD)',
         },
         {
@@ -3028,6 +3656,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'boolean',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: 'Whether the event was serious',
         },
         {
@@ -3035,6 +3665,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Primary reporter type',
         },
         {
@@ -3042,6 +3673,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Type of case information',
         },
         {
@@ -3049,6 +3681,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Domestic'],
           note: 'Foreign or domestic report — "Domestic" on every record, so a "Foreign" filter matches nothing',
         },
         {
@@ -3056,6 +3690,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the adverse event began (YYYYMMDD)',
         },
       ],
@@ -3068,6 +3703,21 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: [
+            'Dog',
+            'Cat',
+            'Cattle',
+            'Horse',
+            'Human',
+            'Pig',
+            'Other',
+            'Chicken',
+            'Sheep',
+            'Goat',
+            'Turkey',
+            'Rabbit',
+          ],
           note: 'Animal species (e.g. "Dog", "Cat", "Horse")',
         },
         {
@@ -3075,6 +3725,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Female', 'Male', 'Unknown', 'Mixed'],
           note: 'Animal gender',
         },
         {
@@ -3082,6 +3734,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Breed name',
         },
         {
@@ -3089,6 +3742,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['Neutered', 'Unknown', 'Intact', 'Mixed'],
           note: 'Reproductive status',
         },
       ],
@@ -3101,6 +3756,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
+          storedCase: 'upper',
           note: 'Veterinary drug brand name — masked: every record carries "MSK", the FDA null flavor for withheld data, as does drug.manufacturer.name, so a brand or manufacturer filter matches nothing. Search drug.active_ingredients.name or drug.manufacturer.registration_number instead',
         },
         {
@@ -3108,6 +3765,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Active ingredient name, often with the product form (e.g. "Fluralaner Chew Tablets", "Pyrantel Pamoate;Sarolaner"). Search it unsuffixed (drug.active_ingredients.name:"Fluralaner"), since .exact matches only the whole value; one ingredient spans every product that contains it, so it cannot isolate a brand',
         },
         {
@@ -3115,6 +3773,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'never-lower',
           note: 'Approval the product is marketed under: country, regulator, and application number (e.g. "USA-USFDACVM-N141426"). Only the full value matches; narrows an ingredient search to one approval',
         },
         {
@@ -3122,6 +3782,21 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: [
+            'Oral',
+            'Subcutaneous',
+            'Topical',
+            'Unknown',
+            'Intramuscular',
+            'Intravenous',
+            'Auricular (Otic)',
+            'Parenteral',
+            'Other',
+            'Respiratory (Inhalation)',
+            'Nasal',
+            'Ophthalmic',
+          ],
           note: 'Route of administration',
         },
         {
@@ -3129,6 +3804,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Who administered the drug',
         },
         {
@@ -3136,6 +3812,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date of first exposure to the drug (YYYYMMDD)',
         },
         {
@@ -3143,6 +3820,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date of last exposure to the drug (YYYYMMDD)',
         },
         {
@@ -3150,6 +3828,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Expiration date of the administered drug lot (YYYYMMDD)',
         },
       ],
@@ -3162,6 +3841,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'VeDDRA term for the adverse reaction',
         },
         {
@@ -3169,6 +3849,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Medical outcome: "Died", "Euthanized", "Recovered/Normal", "Recovered with Sequela", "Ongoing", or "Outcome Unknown"',
         },
       ],
@@ -3184,6 +3865,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'integer',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           uniquePerRecord: true,
           note: 'Report ID',
         },
@@ -3192,6 +3874,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Submission date — stored MM/DD/YYYY; query as YYYYMMDD (e.g. [20230101 TO 20231231])',
         },
         {
@@ -3199,6 +3882,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: ['No', 'No information provided', 'Yes', 'Unknown', 'Neither'],
           note: 'Whether a non-tobacco-user was affected: "Yes", "No", "No information provided", "Unknown", or "Neither"',
         },
       ],
@@ -3211,6 +3896,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Product types (e.g. "Electronic cigarette", "Cigarette")',
         },
         {
@@ -3218,6 +3904,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'integer',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Number of tobacco products',
         },
       ],
@@ -3230,6 +3917,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Reported health effects (e.g. "Seizure", "Chest pain")',
         },
         {
@@ -3237,13 +3925,15 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
-          note: 'Product defects (e.g. "Exploding battery")',
+          caseSensitive: 'exact',
+          note: 'Product defects (e.g. "Exploded", "Overheated")',
         },
         {
           path: 'number_health_problems',
           type: 'integer',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Number of health problems',
         },
         {
@@ -3251,6 +3941,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'integer',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Number of product problems',
         },
       ],
@@ -3266,6 +3957,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           uniquePerRecord: true,
           note: 'FDA Unique Ingredient Identifier (UNII)',
         },
@@ -3274,6 +3967,17 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: [
+            'chemical',
+            'structurallyDiverse',
+            'protein',
+            'concept',
+            'mixture',
+            'polymer',
+            'nucleicAcid',
+            'specifiedSubstanceG1',
+          ],
           note: 'Substance class (e.g. "chemical", "protein", "mixture")',
         },
         {
@@ -3281,6 +3985,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Definition type ("PRIMARY", "ALTERNATIVE")',
         },
         {
@@ -3288,6 +3994,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Definition completeness level (e.g. "COMPLETE")',
         },
       ],
@@ -3300,6 +4008,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Substance name (systematic, brand, or common)',
         },
         {
@@ -3307,6 +4016,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
           note: 'Name type code (e.g. "cn" common, "sys" systematic)',
         },
         {
@@ -3314,6 +4025,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'External registry code value',
         },
         {
@@ -3321,7 +4033,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Code system (e.g. "CAS", "FDA UNII", "EC")',
+          caseSensitive: 'bare',
+          note: 'Code system (e.g. "CAS", "FDA UNII", "ECHA")',
         },
       ],
     },
@@ -3333,6 +4046,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Molecular formula (e.g. "C20H13NO4")',
         },
         {
@@ -3340,6 +4054,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Molecular weight (numeric string)',
         },
       ],
@@ -3355,6 +4070,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           uniquePerRecord: true,
           note: 'NDC11: 11 digits, no hyphens (e.g. "00093171201"); one row per package',
         },
@@ -3363,6 +4079,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
+          caseSensitive: 'none',
           note: 'Hyphenated 10-digit package NDC (e.g. "0093-1712-01"); a two-segment product NDC ("63629-3292") matches every package of the product',
         },
         {
@@ -3370,6 +4087,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Proprietary name, matched as the whole value in stored case ("Warfarin Sodium"; "warfarin sodium" or "Warfarin" match nothing)',
         },
         {
@@ -3377,6 +4095,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Dosage form (e.g. "TABLET", "TABLET, FILM COATED")',
         },
         {
@@ -3384,6 +4104,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Product type (e.g. "HUMAN PRESCRIPTION DRUG", "HUMAN OTC DRUG")',
         },
         {
@@ -3391,6 +4113,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'NCPDP billing unit (e.g. "EA", "ML", "GM"), set on some packages only',
         },
       ],
@@ -3403,13 +4127,15 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Marketing category in stored case (e.g. "ANDA", "OTC Monograph Drug"; "anda" matches nothing)',
+          caseSensitive: 'bare',
+          note: 'Marketing category, matched as the whole value. One category can be stored in up to four letter cases, so match each: marketing_category:("OTC Monograph Drug" OR "OTC MONOGRAPH DRUG" OR "OTC monograph drug")',
         },
         {
           path: 'application_number_or_citation',
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Application number or monograph citation (e.g. "ANDA040616", "M020", "part333A")',
         },
         {
@@ -3417,6 +4143,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date marketing of the package began (YYYYMMDD)',
         },
         {
@@ -3424,6 +4151,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Expiration date of the last lot distributed (YYYYMMDD), absent while the package is marketed and possibly in the future',
         },
         {
@@ -3431,6 +4159,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA inactivated the listing data (YYYYMMDD)',
         },
         {
@@ -3438,6 +4167,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date FDA reactivated listing data it had inactivated (YYYYMMDD)',
         },
       ],
@@ -3453,13 +4183,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Application number with a space (e.g. "NDA 210274", "BLA 761082"), matched only whole and as stored: a wildcard reaches the prefix (NDA*), never the number past the space; a few letters spell it otherwise ("BL 125745", "NDA 217225/S-001"), which text:"217225" reaches',
+          caseSensitive: 'bare',
+          storedCase: 'never-lower',
+          note: 'Application number with a space (e.g. "NDA 210274", "BLA 761082"), matched only as the whole value: a wildcard reaches the prefix (NDA*), never the number past the space; a few letters spell it otherwise ("BL 125745", "NDA 217225/S-001"), which text:"217225" reaches',
         },
         {
           path: 'company_name',
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Applicant company name',
         },
         {
@@ -3467,6 +4200,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'date',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Date the letter was signed — stored MM/DD/YYYY; query as YYYYMMDD (e.g. [20240101 TO 20241231])',
         },
         {
@@ -3474,6 +4208,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
           note: 'Letter type (e.g. "COMPLETE RESPONSE", "TENTATIVE APPROVAL")',
         },
         {
@@ -3481,13 +4217,16 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
-          note: 'Approval status of the application: "Approved" or "Unapproved", in that case ("unapproved" matches nothing)',
+          caseSensitive: 'bare',
+          storedValues: ['Approved', 'Unapproved'],
+          note: 'Approval status of the application: "Approved" or "Unapproved"',
         },
         {
           path: 'letter_year',
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'none',
           note: 'Year of the letter (e.g. "2024")',
         },
         {
@@ -3495,6 +4234,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'bare',
           sortable: 'bare',
+          caseSensitive: 'bare',
           note: 'Source PDF (e.g. "210274_2023_Orig1s000OtherActionLtrs.pdf"); one PDF can hold several letters',
         },
       ],
@@ -3507,6 +4247,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'Signing official as printed; some letters name an FDA center instead, or "(b) (4)" where the name is withheld',
         },
         {
@@ -3514,6 +4255,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'exact',
           sortable: 'exact',
+          caseSensitive: 'exact',
           note: 'FDA center and offices that issued the letter (e.g. "Center for Drug Evaluation and Research", "Office of New Drugs")',
         },
       ],
@@ -3526,7 +4268,8 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           type: 'string',
           countable: 'none',
           sortable: 'none',
-          note: 'Full letter text, phrase-searchable (e.g. text:"bioequivalence")',
+          caseSensitive: 'none',
+          note: 'Full letter text, phrase-searchable (e.g. text:"bioequivalence"). Left out of default inline pages (use include to return)',
         },
       ],
     },
@@ -3676,6 +4419,20 @@ export function isCatalogedDatePath(endpoint: string, path: string): boolean {
   return DATE_PATHS.get(endpoint)?.has(path) === true;
 }
 
+/** How openFDA compares a search value with a stored one: by day, as one whole value, or word by word. */
+export type Comparison = 'day' | 'value' | 'words';
+
+/** Text openFDA splits into words when it indexes it, so a bare search on it matches by word. */
+export const isWordIndexed = (field: FieldEntry): boolean =>
+  field.type === 'string' && (field.countable === 'exact' || field.countable === 'none');
+
+/** The {@link Comparison} on a field's bare path. An uncataloged field counts as `words`, the widest. */
+export function comparisonOf(endpoint: string, path: string): Comparison {
+  const field = findCatalogField(endpoint, path)?.field;
+  if (field?.type === 'date') return 'day';
+  return !field || isWordIndexed(field) ? 'words' : 'value';
+}
+
 /**
  * The `count` expression to pass for a field, or `null` when it has none. A
  * field that counts both ways is given bare.
@@ -3804,6 +4561,71 @@ export function sortExpression(field: FieldEntry): string | null {
     case 'none':
       return null;
   }
+}
+
+/** The forms of the field's path that match a value only as stored. */
+function caseSensitiveForms({ caseSensitive, path }: FieldEntry): string[] {
+  switch (caseSensitive) {
+    case 'bare':
+      return [path];
+    case 'exact':
+      return [`${path}.exact`];
+    case 'both':
+      return [path, `${path}.exact`];
+    case 'none':
+      return [];
+  }
+}
+
+/** Each endpoint's entries, keyed by {@link caseSensitiveForms}. */
+const CASE_SENSITIVE_FIELDS = new Map(
+  Object.entries(FIELD_CATALOG).map(([endpoint, groups]) => [
+    endpoint,
+    new Map(
+      groups.flatMap((group) =>
+        group.fields.flatMap((field) =>
+          caseSensitiveForms(field).map((form) => [form, field] as const),
+        ),
+      ),
+    ),
+  ]),
+);
+
+/**
+ * The entry for `expression` (`<path>` or `<path>.exact`) when that form matches
+ * a value only in the letter case openFDA stores, or `undefined` when it ignores
+ * case or is not cataloged on `endpoint`.
+ */
+export function caseSensitiveField(endpoint: string, expression: string): FieldEntry | undefined {
+  return CASE_SENSITIVE_FIELDS.get(endpoint)?.get(expression);
+}
+
+/**
+ * Whether a lowercase `and`, `or`, or `not` between the words of a
+ * `field:( … )` group on `expression` can be part of the value. A keyword or
+ * `.exact` form is matched by its whole value, so openFDA reads unquoted words
+ * side by side as one: `proprietary_name:(Oxycodone And Acetaminophen)`. False
+ * where the words are read one by one, and where the catalog shows that no
+ * stored value holds such a word. A `never-lower` bare field holds none either.
+ */
+export function storesLowercaseWords(endpoint: string, expression: string): boolean {
+  const isExact = expression.endsWith('.exact');
+  const field = caseSensitiveField(endpoint, expression);
+  if (!field) return isExact;
+  if (field.storedValues) return false;
+  return field.storedCase === undefined || (field.storedCase === 'never-lower' && isExact);
+}
+
+/**
+ * The letter case a search value on the field must be in: `any`, `upper` or
+ * `lower` when every stored value is in that case, or `as stored`. A leading
+ * `.exact:` limits it to that form of the path.
+ */
+export function letterCase(field: FieldEntry): string {
+  if (field.caseSensitive === 'none') return 'any';
+  const stored =
+    field.storedCase === 'upper' || field.storedCase === 'lower' ? field.storedCase : 'as stored';
+  return field.caseSensitive === 'exact' ? `.exact: ${stored}` : stored;
 }
 
 /** What the catalog records about a `sort` key on an endpoint. */

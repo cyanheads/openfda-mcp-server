@@ -313,97 +313,89 @@ describe('openfda_search_drug_shortages', () => {
   });
 
   /*
-   * The rewrite leaves a field:(…) group as written, so its dates match nothing
-   * unless written YYYY-MM-DD; the no-match notice says so for a group on any of
-   * the four date fields, and only there.
+   * The positions and forms are tabled at their seam (`search-dates.test.ts`);
+   * these prove the wiring on this tool.
    */
-  describe('a date-field group on a no-match page', () => {
-    const EMPTY = {
-      meta: { total: 0, skip: 0, limit: 25, lastUpdated: '2026-11-20' },
-      results: [],
-    };
-    const clause = (field: string) =>
-      `Dates inside the ${field}:(...) group keep their original format, so write each one YYYY-MM-DD.`;
-    const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
-      (result.structuredContent as { notice?: string }).notice;
+  describe('dates in field groups, partial dates, and impossible ones (#155)', () => {
     const textOfResult = (result: Awaited<ReturnType<typeof runToolContract>>) =>
       result.content.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n');
+    const sentSearches = () =>
+      mockQuery.mock.calls.map(([, params]) => (params as { search?: string }).search);
 
     afterEach(() => {
       setCanvas(undefined);
     });
 
-    it.each(['initial_posting_date', 'update_date', 'discontinued_date', 'change_date'])(
-      'names the group on %s after the no-match line, on both surfaces',
-      async (field) => {
-        mockQuery.mockResolvedValue(EMPTY);
-        const search = `${field}:(20261120 OR 20261119)`;
-
-        const result = await runToolContract(searchDrugShortagesTool, { search });
-
-        expect(mockQuery.mock.calls[0]![1]).toMatchObject({ search });
-        const notice = noticeOf(result);
-        expect(notice).toContain(
-          `No drug shortage records matched search: \`${search}\`. ${clause(field)} Try broader filters or check field names.`,
-        );
-        expect(textOfResult(result)).toContain(`> ${notice}`);
-      },
-    );
-
-    it('names the group on a staged no-match call', async () => {
-      mockQuery.mockImplementation(pagedShortages(0));
-      setCanvas(stubCanvas() as never);
-
-      const result = await runToolContract(searchDrugShortagesTool, {
-        search: 'update_date:(20261120 OR 20261119)',
-        stage: true,
-      });
-
-      const notice = noticeOf(result);
-      expect(notice).toContain(clause('update_date'));
-      expect(textOfResult(result)).toContain(`> ${notice}`);
-    });
-
-    it.each([
-      ['a term', 'update_date:20261120'],
-      ['a range', 'update_date:[20260101 TO 20260131]'],
-      ['a group on another field', 'generic_name:(carboplatin OR cisplatin)'],
-    ])('says nothing of groups for %s', async (_name, search) => {
-      mockQuery.mockResolvedValue(EMPTY);
-
-      const result = await runToolContract(searchDrugShortagesTool, { search });
-
-      expect(noticeOf(result)).toContain('No drug shortage records matched search:');
-      expect(noticeOf(result)).not.toContain('group keep their original format');
-    });
-
-    it('says nothing of groups on a page that holds records', async () => {
+    it('sends and echoes the dates of a field group on both surfaces, with nothing else to say', async () => {
       mockQuery.mockResolvedValue({
-        meta: { total: 95, skip: 0, limit: 25, lastUpdated: '2026-11-20' },
+        meta: { total: 4, skip: 0, limit: 25, lastUpdated: '2026-11-20' },
         results: [CURRENT_SHORTAGE],
       });
 
       const result = await runToolContract(searchDrugShortagesTool, {
-        search: 'update_date:("2026-11-20" OR "2026-11-19")',
+        search: 'update_date:(20261120 OR 20261119)',
       });
 
-      expect(String(noticeOf(result) ?? '')).not.toContain('group keep their original format');
-      expect(textOfResult(result)).not.toContain('group keep their original format');
+      const sent = 'update_date:("2026-11-20" OR "2026-11-19")';
+      expect(sentSearches()).toEqual([sent]);
+      expect(result.structuredContent).toMatchObject({ effectiveQuery: sent, totalResults: 4 });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(textOfResult(result)).toContain(`Query: \`${sent}\``);
     });
 
-    it('says nothing of groups on an empty page past the end of a matched set', async () => {
+    it('names the search as sent, and only that, when a field group matches nothing', async () => {
       mockQuery.mockResolvedValue({
-        meta: { total: 95, skip: 100, limit: 25, lastUpdated: '2026-11-20' },
+        meta: { total: 0, skip: 0, limit: 25, lastUpdated: '2026-11-20' },
         results: [],
       });
 
       const result = await runToolContract(searchDrugShortagesTool, {
-        search: 'update_date:(20261120 OR 20261119)',
-        skip: 100,
+        search: 'update_date:(20261120 OR 2026-1)',
       });
 
-      expect(noticeOf(result)).toContain('No records at skip=100: 95 matched');
-      expect(noticeOf(result)).not.toContain('group keep their original format');
+      const notice = (result.structuredContent as { notice?: string }).notice;
+      expect(notice).toContain(
+        'No drug shortage records matched search: `update_date:("2026-11-20" OR [2026-01-01 TO 2026-01-31])`. Try broader filters or check field names.',
+      );
+      expect(textOfResult(result)).toContain(`> ${notice}`);
+    });
+
+    it('stages a year with the same search on every request', async () => {
+      mockQuery.mockImplementation(pagedShortages(250));
+      setCanvas(stubCanvas() as never);
+
+      const result = await runToolContract(searchDrugShortagesTool, {
+        search: 'update_date:2026',
+        limit: 10,
+        stage: true,
+      });
+
+      const sent = 'update_date:[2026-01-01 TO 2026-12-31]';
+      expect(sentSearches().length).toBeGreaterThan(1);
+      expect(new Set(sentSearches())).toEqual(new Set([sent]));
+      expect(result.structuredContent).toMatchObject({ effectiveQuery: sent, staged_rows: 250 });
+      expect(textOfResult(result)).toContain(`Query: \`${sent}\``);
+    });
+
+    it('fails on a date that does not exist, on both surfaces, before any request', async () => {
+      const result = await runToolContract(searchDrugShortagesTool, {
+        search: 'status:"Current" AND update_date:(20260231)',
+      });
+
+      const message =
+        'update_date holds "20260231", a date that does not exist: February 2026 ends on 2026-02-28. To fix it, write that day or another date that exists.';
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { message, data: { reason: 'malformed_search' } },
+      });
+      expect(textOfResult(result)).toContain(message);
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    it('says in the search description what a year or month alone means', () => {
+      expect(searchDrugShortagesTool.input.shape.search.description).toContain(
+        'a year or month alone means all of it',
+      );
     });
   });
 

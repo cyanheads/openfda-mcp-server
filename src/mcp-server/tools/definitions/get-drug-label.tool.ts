@@ -52,6 +52,7 @@ import {
   pageMetaOutput,
   pageSizeNotice,
   paginationLimitReachedError,
+  queryTooLongError,
   rateLimitedError,
   resolvePageSize,
   skipInput,
@@ -67,6 +68,7 @@ import {
   SEARCH_SYNTAX_NOTE,
   searchInput,
 } from '@/mcp-server/tools/search-expression.js';
+import { letterCaseHint } from '@/mcp-server/tools/search-letter-case.js';
 import {
   createFootnoteSequence,
   type FootnoteSequence,
@@ -406,6 +408,7 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
   errors: [
     rateLimitedError,
     upstreamError,
+    queryTooLongError,
     malformedSearchError,
     {
       reason: 'query_error',
@@ -422,7 +425,7 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
 
   async handler(input, ctx) {
     assertSkipWithinCeiling(input.skip, ctx);
-    const { search, foldNotice } = prepareSearch(ENDPOINT, input.search, ctx);
+    const { search, searchNotice } = prepareSearch(ENDPOINT, input.search, ctx);
     const size = resolvePageSize(input.limit, ENDPOINT, ctx);
     const query: CursorQuery = { endpoint: ENDPOINT, search, sort: input.sort };
     const searchAfter = resolveCursor(input, query, ctx);
@@ -459,12 +462,13 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
     let pageLead: string | undefined;
     if (response.results.length === 0) {
       const fieldHint = formatFieldHint('drug/label');
+      const caseHint = letterCaseHint(ENDPOINT, search, response.meta.total);
       const plusHint = phrasePlusHint(search, response.meta.total);
       const slashHint = uncatalogedSlashDateHint(ENDPOINT, search, response.meta.total);
       pageLead = emptyResultMessage(
         response.meta.skip,
         response.meta.total,
-        `No labels matched search: ${codeLiteral(search)}. Try broader terms or check field names (e.g. openfda.brand_name, openfda.generic_name, openfda.manufacturer_name). openFDA fills the openfda block only on labels it linked to a product, so when an openfda field finds nothing, search the label's own product text with spl_product_data_elements (e.g. spl_product_data_elements:"lisinopril"). ${fieldHint}${plusHint ? ` ${plusHint}` : ''}${slashHint ? ` ${slashHint}` : ''}`,
+        `No labels matched search: ${codeLiteral(search)}. Try broader terms or check field names (e.g. openfda.brand_name, openfda.generic_name, openfda.manufacturer_name). openFDA fills the openfda block only on labels it linked to a product, so when an openfda field finds nothing, search the label's own product text with spl_product_data_elements (e.g. spl_product_data_elements:"lisinopril"). ${fieldHint}${caseHint ? ` ${caseHint}` : ''}${plusHint ? ` ${plusHint}` : ''}${slashHint ? ` ${slashHint}` : ''}`,
         response.meta.totalUnverified,
         searchAfter !== undefined,
       );
@@ -473,7 +477,7 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
     }
     /** Page guidance, joined with the section or outline guidance below (`notice` is last-wins). */
     const pageNotice = [
-      foldNotice,
+      searchNotice,
       sortRewriteNotice(response.rewrittenSort),
       pageLead,
       pageSizeNotice(size, page) ?? cursorEndNotice(page, searchAfter),

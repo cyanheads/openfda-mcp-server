@@ -8,7 +8,7 @@
  */
 
 import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/services/canvas/canvas-accessor.js', () => {
@@ -36,7 +36,7 @@ vi.mock('@/services/openfda/openfda-service.js', () => {
 });
 
 import { searchRecallsTool } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
-import { textOf } from '../../../helpers/content.js';
+import { textOf, textOfResult } from '../../../helpers/content.js';
 import { setCanvasMock, setSvcMock } from '../../../helpers/mock-setters.js';
 
 function makeSvc(total: number) {
@@ -97,6 +97,27 @@ describe('openfda_search_recalls — canvas disabled', () => {
 });
 
 describe('openfda_search_recalls — canvas enabled', () => {
+  it('explains how openFDA reads the search on a staged call (#153, #154)', async () => {
+    const svc = makeSvc(3);
+    await setSvcMock(svc);
+    await setCanvasMock(makeCanvas().canvas);
+
+    const result = await runToolContract(searchRecallsTool, {
+      category: 'food',
+      search: 'classification:"Class I" and reason_for_recall:listeria monocytogenes',
+      stage: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(svc.query.mock.calls[0]?.[1]).toMatchObject({
+      search: 'classification:"Class I" AND reason_for_recall:listeria monocytogenes',
+    });
+    const notice =
+      '`monocytogenes` has no field, so openFDA looks for it in every field and ignores it here. Write `classification:"Class I" AND reason_for_recall:"listeria monocytogenes"`.';
+    expect((result.structuredContent as { notice?: string }).notice).toContain(notice);
+    expect(textOfResult(result)).toContain(notice);
+  });
+
   it('does not touch the canvas or drain pages unless staging is requested (#30)', async () => {
     const svc = makeSvc(609_468);
     await setSvcMock(svc);

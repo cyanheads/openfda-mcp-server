@@ -910,7 +910,7 @@ describe('openfda_search_animal_events', () => {
         expect(structured.staged_rows).toBe(2);
         const sql = /`(SELECT \* FROM \S+ t WHERE .+)`\.$/.exec(structured.notice)?.[1];
         expect(sql).toBe(
-          `SELECT * FROM ${structured.canvas_table} t WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.drug, '["json"]')) AS d) WHERE d->'manufacturer'->>'registration_number' ILIKE '%${registration}%' AND d->>'lot_number' ILIKE '%L_5%''A%')`,
+          `SELECT * FROM ${structured.canvas_table} t WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.drug, '["json"]')) AS d) WHERE d->'manufacturer'->>'registration_number' ILIKE '%${registration}%' AND d->>'lot_number' ILIKE '%L_5%A%')`,
         );
         expect(surfaces(staged).text[1]).toContain(`> ${surfaces(staged).structured.notice}`);
 
@@ -927,6 +927,132 @@ describe('openfda_search_animal_events', () => {
         await canvas.shutdown(createMockContext({ tenantId }));
       }
     });
+
+    /**
+     * openFDA stores some dates in an array without their day or month and reads
+     * each as the first day it covers, and an entry can lack a field a `NOT`
+     * names. Each case runs the SQL the notice prints over entries on both sides.
+     */
+    it.each([
+      [
+        'a month',
+        'drug.route:"Oral" AND drug.lot_expiration:2022-01',
+        ['20220115', '2022-01', '202201', '2022'].map((lot_expiration) => ({
+          lot_expiration,
+          route: 'Oral',
+        })),
+        [
+          { lot_expiration: '20220201', route: 'Oral' },
+          { lot_expiration: '2021', route: 'Oral' },
+          { lot_expiration: '2022-01', route: 'Topical' },
+          { route: 'Oral' },
+        ],
+      ],
+      [
+        'one day',
+        'drug.route:"Oral" AND drug.lot_expiration:1/15/2022',
+        [{ lot_expiration: '20220115', route: 'Oral' }],
+        [
+          { lot_expiration: '2022-01', route: 'Oral' },
+          { lot_expiration: '20220116', route: 'Oral' },
+        ],
+      ],
+      [
+        'an open range',
+        'drug.route:"Oral" AND drug.lot_expiration:>=2022-02',
+        [
+          { lot_expiration: '2022-02', route: 'Oral' },
+          { lot_expiration: '20230101', route: 'Oral' },
+        ],
+        [
+          { lot_expiration: '2022-01', route: 'Oral' },
+          { lot_expiration: '20220131', route: 'Oral' },
+        ],
+      ],
+      [
+        'two clauses beside a NOT on text the entry only contains',
+        'drug.dosage_form:"Tablet" AND drug.route:"Oral" AND NOT drug.lot_number:"NP"',
+        [{ dosage_form: 'Tablet', route: 'Oral', lot_number: 'NPP' }],
+        [{ dosage_form: 'Tablet', route: 'Topical', lot_number: 'NPP' }],
+      ],
+      [
+        'a NOT group holding a NOT',
+        'drug.dosage_form:"Tablet" AND NOT (drug.lot_number:"A1" AND NOT drug.route:"Oral")',
+        [
+          { dosage_form: 'Tablet' },
+          { dosage_form: 'Tablet', lot_number: 'B2' },
+          { dosage_form: 'Tablet', lot_number: 'A1', route: 'Oral' },
+        ],
+        [
+          { dosage_form: 'Tablet', lot_number: 'A1' },
+          { dosage_form: 'Tablet', lot_number: 'A1', route: 'Topical' },
+          { lot_number: 'B2' },
+        ],
+      ],
+    ] as const)(
+      'runs the staged SQL for %s, keeping each entry that meets the clauses',
+      {
+        timeout: 30_000,
+      },
+      async (_label, search, meeting, failing) => {
+        const tenantId = 'animal-events-tie-dates';
+        const provider = new DuckdbProvider({
+          defaultRowLimit: 1000,
+          exportRootPath: '/tmp/openfda-animal-events-tool-test',
+          memoryLimitMb: 64,
+          schemaSniffRows: 100,
+        });
+        const canvas = new DataCanvas(
+          provider,
+          new CanvasRegistry(provider, {
+            ...DEFAULT_CANVAS_REGISTRY_OPTIONS,
+            sweeperIntervalMs: 0,
+          }),
+        );
+        vi.mocked(getCanvas).mockReturnValue(canvas as never);
+        const records = [
+          ...meeting.map((entry, i) => ({ unique_aer_id_number: `MEETS-${i}`, drug: [entry] })),
+          ...failing.map((entry, i) => ({ unique_aer_id_number: `FAILS-${i}`, drug: [entry] })),
+        ];
+        mockQuery.mockImplementation(
+          async (_endpoint: string, params: { limit: number; skip: number }) => ({
+            meta: {
+              total: records.length,
+              skip: params.skip,
+              limit: params.limit,
+              lastUpdated: '2026-11-20',
+            },
+            results: structuredClone(records.slice(params.skip, params.skip + params.limit)),
+          }),
+        );
+
+        try {
+          const staged = await runToolContract(
+            searchAnimalEventsTool,
+            { search, stage: true },
+            { context: { tenantId } },
+          );
+          const { canvas_id, notice } = staged.structuredContent as {
+            canvas_id: string;
+            notice: string;
+          };
+          const queried = await runToolContract(
+            dataframeQueryTool,
+            { canvas_id, query: /`(SELECT \* FROM \S+ t WHERE .+)`\.$/.exec(notice)?.[1] ?? '' },
+            { context: { tenantId } },
+          );
+          expect(queried.isError).toBeFalsy();
+          const { rows } = queried.structuredContent as {
+            rows: { unique_aer_id_number: string }[];
+          };
+          expect(rows.map((row) => row.unique_aer_id_number).sort()).toEqual(
+            meeting.map((_entry, i) => `MEETS-${i}`),
+          );
+        } finally {
+          await canvas.shutdown(createMockContext({ tenantId }));
+        }
+      },
+    );
 
     it('names the staged table on a staged call, joined after the staging notice', async () => {
       stageOnto();

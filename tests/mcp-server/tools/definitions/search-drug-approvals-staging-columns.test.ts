@@ -241,9 +241,50 @@ describe('drugsfda staging without dataset (#93 characterization)', DUCKDB_SUITE
   });
 });
 
+describe('review documents on a staged call (#163)', DUCKDB_SUITE, () => {
+  const DOCS = [
+    { id: '1', url: 'https://example.gov/lbl.pdf', date: '20230301', type: 'Label' },
+    { id: '2', url: 'https://example.gov/ltr.pdf', date: '20230302', type: 'Letter' },
+  ];
+
+  it.each([
+    ['by default', {}, undefined],
+    ['as include asks for them', { include: ['submissions'] }, DOCS],
+  ])(
+    'leaves them out of the inline page %s, and stages them whole',
+    async (_how, extra, inline) => {
+      DATASETS['drug/drugsfda'] = [
+        {
+          application_number: 'NDA1',
+          submissions: [{ submission_type: 'ORIG', application_docs: DOCS }],
+        },
+      ];
+      const staged = await stage(extra);
+
+      expect(staged.results).toEqual([
+        {
+          application_number: 'NDA1',
+          submissions: [
+            { submission_type: 'ORIG', ...(inline ? { application_docs: inline } : {}) },
+          ],
+        },
+      ]);
+      expect(staged.omitted_fields?.map((f) => f.path)).toEqual(
+        inline ? undefined : ['submissions.application_docs'],
+      );
+      const rows = await query(
+        staged.canvas_id ?? '',
+        `SELECT json_extract_string(submissions, '$[0].application_docs[1].url') AS url FROM ${staged.canvas_table}`,
+      );
+      expect(rows.rows).toEqual([{ url: 'https://example.gov/ltr.pdf' }]);
+    },
+  );
+});
+
 /**
- * Per dataset: its endpoint, bare-browse sort, staged columns, records, a
- * `fields` list, and each record as that list projects it — identity keys kept.
+ * Per dataset: its endpoint, bare-browse sort, staged columns, each record as a
+ * default page lists it, a `fields` list, and each record as that list projects
+ * it — identity keys kept.
  */
 const NEW_DATASETS = [
   {
@@ -251,7 +292,7 @@ const NEW_DATASETS = [
     endpoint: 'drug/orangebook',
     sort: 'approval_date:desc',
     columns: ORANGE_BOOK_COLUMNS,
-    records: ORANGE_BOOK,
+    listed: ORANGE_BOOK,
     fields: ['patents.patent_number'],
     projected: [
       {
@@ -274,7 +315,7 @@ const NEW_DATASETS = [
     endpoint: 'transparency/crl',
     sort: 'letter_date:desc',
     columns: LETTER_COLUMNS,
-    records: LETTERS,
+    listed: LETTERS.map(({ text: _text, ...rest }) => rest),
     fields: ['company_name'],
     projected: [
       {
@@ -343,7 +384,7 @@ describe('new datasets across the staged-path matrix (#93)', DUCKDB_SUITE, () =>
 
     // The inline window, projected only when fields was passed.
     expect(result.meta).toMatchObject({ total: 3, skip, limit: 1 });
-    expect(result.results).toEqual([projected ? spec.projected[skip] : spec.records[skip]]);
+    expect(result.results).toEqual([projected ? spec.projected[skip] : spec.listed[skip]]);
     if (projected) expect(result.projected_fields).toEqual(spec.fields);
     else expect(result).not.toHaveProperty('projected_fields');
 
@@ -409,46 +450,52 @@ describe('Orange Book staged columns (#93)', DUCKDB_SUITE, () => {
 });
 
 describe('letter staged columns (#93)', DUCKDB_SUITE, () => {
-  it('stages each letter whole — its text and address exactly, its lists as JSON — whatever fields projected inline', async () => {
-    const staged = await stage({ dataset: 'crl', fields: ['company_name'] });
-    expect(staged.results[0]).not.toHaveProperty('text');
+  it.each([
+    ['fields projected', { fields: ['company_name'] }],
+    ['a default page left out', {}],
+  ])(
+    'stages each letter whole — its text and address exactly, its lists as JSON — whatever %s inline',
+    async (_how, extra) => {
+      const staged = await stage({ dataset: 'crl', ...extra });
+      expect(staged.results[0]).not.toHaveProperty('text');
 
-    const rows = await query(
-      staged.canvas_id ?? '',
-      `SELECT file_name, letter_date, json_extract_string(application_number, '$[1]') AS second, json_array_length(approver_center) AS offices, approver_title, company_address, text FROM ${staged.canvas_table} ORDER BY file_name`,
-    );
+      const rows = await query(
+        staged.canvas_id ?? '',
+        `SELECT file_name, letter_date, json_extract_string(application_number, '$[1]') AS second, json_array_length(approver_center) AS offices, approver_title, company_address, text FROM ${staged.canvas_table} ORDER BY file_name`,
+      );
 
-    expect(rows.rows).toEqual([
-      {
-        file_name: '210274_2023_Orig1s000OtherActionLtrs.pdf',
-        letter_date: '08/25/2021',
-        second: null,
-        offices: expect.anything(),
-        approver_title: null,
-        company_address: null,
-        text: 'Item 2 cites ``` and `x`.\n    An indented line.',
-      },
-      {
-        file_name: 'CRL_BLA761458_20251216.pdf',
-        letter_date: '12/16/2025',
-        second: 'BLA 761458',
-        offices: expect.anything(),
-        approver_title: null,
-        company_address: '200 Cambridge Park Drive\nCambridge, Massachusetts 02140',
-        text: 'BLA 761458/Original 2\nCOMPLETE RESPONSE\n\nDear David Colton:',
-      },
-      {
-        file_name: 'Under Review for Release',
-        letter_date: '02/27/2026',
-        second: null,
-        offices: null,
-        approver_title: null,
-        company_address: null,
-        text: null,
-      },
-    ]);
-    expect(rows.rows.slice(0, 2).map((r) => Number(r.offices))).toEqual([2, 0]);
-  });
+      expect(rows.rows).toEqual([
+        {
+          file_name: '210274_2023_Orig1s000OtherActionLtrs.pdf',
+          letter_date: '08/25/2021',
+          second: null,
+          offices: expect.anything(),
+          approver_title: null,
+          company_address: null,
+          text: 'Item 2 cites ``` and `x`.\n    An indented line.',
+        },
+        {
+          file_name: 'CRL_BLA761458_20251216.pdf',
+          letter_date: '12/16/2025',
+          second: 'BLA 761458',
+          offices: expect.anything(),
+          approver_title: null,
+          company_address: '200 Cambridge Park Drive\nCambridge, Massachusetts 02140',
+          text: 'BLA 761458/Original 2\nCOMPLETE RESPONSE\n\nDear David Colton:',
+        },
+        {
+          file_name: 'Under Review for Release',
+          letter_date: '02/27/2026',
+          second: null,
+          offices: null,
+          approver_title: null,
+          company_address: null,
+          text: null,
+        },
+      ]);
+      expect(rows.rows.slice(0, 2).map((r) => Number(r.offices))).toEqual([2, 0]);
+    },
+  );
 });
 
 /*

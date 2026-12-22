@@ -263,6 +263,30 @@ describe('openfda_get_drug_label', () => {
     });
   });
 
+  describe('letter case hint (#156)', () => {
+    const search = 'set_id:"ABCDEF00-0000-4000-8000-000000000000"';
+
+    it('names a value on a field that matches only as stored when nothing matched', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { total: 0, skip: 0, limit: 5, lastUpdated: '' },
+        results: [],
+      });
+      const result = await runToolContract(getDrugLabelTool, { search });
+      const hint = `\`${search}\` matches only in the letter case openFDA stores, which openfda_count_values shows.`;
+      expect(noticeOf(result)).toContain(` ${hint}`);
+      expect(codeLiteralsIn(noticeQuote(result))).toEqual([search, search]);
+    });
+
+    it('leaves it off a page past the end of a matched set', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { total: 3, skip: 5, limit: 5, lastUpdated: '' },
+        results: [],
+      });
+      const result = await runToolContract(getDrugLabelTool, { search, skip: 5 });
+      expect(noticeOf(result)).not.toContain('letter case');
+    });
+  });
+
   it('raises the declared pagination contract above the openFDA ceiling (#27)', async () => {
     await expect(
       getDrugLabelTool.handler(

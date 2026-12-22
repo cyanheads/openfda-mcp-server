@@ -23,7 +23,12 @@ import {
   fanOutKeyFor,
   searchableName,
 } from '@/mcp-server/tools/definitions/drug-profile.tool.js';
-import { originalApproval, pickApplication } from '@/mcp-server/tools/drug-profile-sections.js';
+import {
+  isIngredientAlone,
+  originalApproval,
+  pickApplication,
+  supplementAfterLabel,
+} from '@/mcp-server/tools/drug-profile-sections.js';
 import { findSearchDelimiterFault } from '@/mcp-server/tools/search-expression.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 import { codeLiteralsIn, renderCommonMark } from '../../../helpers/commonmark.js';
@@ -154,8 +159,11 @@ const labelRecord = (o: {
   ndc: string;
   application: string;
   original: boolean;
+  /** `effective_time`, `YYYYMMDD`. */
+  effective?: string;
 }) => ({
   set_id: o.set,
+  ...(o.effective && { effective_time: o.effective }),
   openfda: {
     generic_name: [o.generic],
     brand_name: [o.brand],
@@ -542,18 +550,32 @@ const SUBMISSION_ROWS = {
   abanta: [['ORIG', '1', 'TA', '20260629', 'STANDARD', 'TYPE 3', 'Type 3 - New Dosage Form']],
   /** NDA020559 TRITEC: the record starts at a supplement. */
   tritec: [['SUPPL', '2', 'AP', '19980323', 'STANDARD', 'EFFICACY', 'Efficacy']],
+  /** NDA215256 WEGOVY on 2026-12-21, trimmed: the latest labeling supplement sits mid-array. */
+  wegovy: [
+    ['SUPPL', '26', 'AP', '20251014', 'STANDARD', 'LABELING', 'Labeling'],
+    ['SUPPL', '24', 'AP', '20250815', 'PRIORITY', 'EFFICACY', 'Efficacy'],
+    ['SUPPL', '51', 'AP', '20261218', 'STANDARD', 'LABELING', 'Labeling'],
+    ['SUPPL', '29', 'AP', '20260319', 'STANDARD', 'EFFICACY', 'Efficacy'],
+    ['SUPPL', '31', 'AP', '20260505', 'STANDARD', 'MANUF (CMC)', 'Manufacturing (CMC)'],
+    ['SUPPL', '15', 'AP', '20241127', 'STANDARD', 'EFFICACY', 'Efficacy'],
+  ],
 } satisfies Record<string, SubmissionRow[]>;
 
 /** A drug/shortages record, one presentation. */
 const shortageRecord = (o: {
   generic: string;
+  form: string;
   status: string;
   company: string;
   presentation: string;
   brand: string;
   updated: string;
+  /** `initial_posting_date`, `MM/DD/YYYY`. */
+  posted?: string;
 }) => ({
+  ...(o.posted && { initial_posting_date: o.posted }),
   generic_name: o.generic,
+  dosage_form: o.form,
   status: o.status,
   company_name: o.company,
   presentation: o.presentation,
@@ -564,6 +586,7 @@ const shortageRecord = (o: {
 const hyrimoz = (presentation: string) =>
   shortageRecord({
     generic: 'Adalimumab-adaz Injection',
+    form: 'Injection',
     status: 'To Be Discontinued',
     company: 'Sandoz Inc.',
     presentation,
@@ -578,6 +601,7 @@ const ADALIMUMAB_SHORTAGES = [
   hyrimoz('Hyrimoz, Injection, Kit (NDC 61314-517-36)'),
   shortageRecord({
     generic: 'Adalimumab-ryvk Kit',
+    form: 'Kit',
     status: 'To Be Discontinued',
     company: 'Teva Pharmaceuticals USA, Inc.',
     presentation: 'Simlandi, Kit, Kit (NDC 51759-523-21)',
@@ -588,6 +612,8 @@ const ADALIMUMAB_SHORTAGES = [
 const mylanMetformin = (strength: string, ndc: string) =>
   shortageRecord({
     generic: 'Metformin Hydrochloride Tablet, Extended Release',
+    // The feed's own value: the form's first word only, on this product.
+    form: 'Tablet',
     status: 'To Be Discontinued',
     company: 'Mylan Pharmaceuticals Inc., a Viatris Company',
     presentation: `Metformin Hydrochloride, Tablet, Extended Release, ${strength} (NDC ${ndc})`,
@@ -1989,8 +2015,12 @@ describe('openfda_drug_profile', () => {
         status: 'Current',
         availability: 'Available',
         product: 'ADDERALL',
+        generic_name: MIXED_SALTS_TABLET,
         company: 'Teva Pharmaceuticals USA, Inc.',
         presentation: 'Adderall, Tablet, 2.5 mg; 2.5 mg; 2.5 mg; 2.5 mg (NDC 57844-110-01)',
+        initial_posting_date: null,
+        // The shown record's own date, not the newest match's.
+        update_date: '12/01/2026',
         namesInput: true,
         total: 2,
         statusCounts: [{ status: 'Current', count: 2 }],
@@ -2018,8 +2048,11 @@ describe('openfda_drug_profile', () => {
         status: 'Current',
         availability: 'Available',
         product: 'DEXMEDETOMIDINE HYDROCHLORIDE',
+        generic_name: 'Dexmedetomidine Hydrochloride Injection',
         company: 'Eugia US LLC',
         presentation: 'Dexmedetomidine Hydrochloride, Injection, 4 ug/1 mL (NDC 55150-296-10)',
+        initial_posting_date: null,
+        update_date: '12/03/2026',
         namesInput: true,
         total: 2,
         statusCounts: [
@@ -2457,6 +2490,314 @@ describe('openfda_drug_profile', () => {
     });
   });
 
+  /*
+   * #157 — with no brand match, the newest record the feed lists for the ingredient alone
+   * is shown ahead of a combination or premix, and a notice says how the feed lists the
+   * records when none is. Records as api.fda.gov returned them on 2026-12-21. What counts
+   * as alone is tabled at `isIngredientAlone`; these prove the selection and the wiring.
+   */
+  describe("an ingredient's own shortage record (#157)", () => {
+    const record = (
+      generic: string,
+      form: string,
+      brand: string,
+      presentation: string,
+      status = 'Current',
+    ) =>
+      shortageRecord({
+        generic,
+        form,
+        status,
+        company: `Company of ${brand}`,
+        presentation,
+        brand,
+        updated: '12/15/2026',
+      });
+    /** Lists under clindamycin alone: only its linked label's name holds the diluent. */
+    const CLINDAMYCIN_PREMIX = record(
+      'Clindamycin Phosphate Injection',
+      'Injection',
+      'CLINDAMYCIN IN 5 PERCENT DEXTROSE',
+      'Clindamycin Phosphate In 5% Dextrose In Plastic Container, Injection, 18 mg/1 mL (NDC 72572-076-24)',
+    );
+    const DEXTROSE_50 = record(
+      'Dextrose Monohydrate 50% Injection',
+      'Injection',
+      'DEXTROSE MONOHYDRATE',
+      'Dextrose Monohydrate 50%, Injection, 25 g/50 mL (NDC 76329-3302-1)',
+    );
+    const DEXTROSE_10 = record(
+      'Dextrose Monohydrate 10% Injection',
+      'Injection',
+      'DEXTROSE',
+      'Dextrose Monohydrate 10%, Injection, 10 g/100 mL (NDC 0264-7520-20)',
+      'To Be Discontinued',
+    );
+    const XYLOCAINE_EPINEPHRINE = record(
+      'Epinephrine Bitartrate, Lidocaine Hydrochloride Injection',
+      'Injection',
+      'XYLOCAINE',
+      'Xylocaine, Injection, .01 mg/1 mL; 20 mg/1 mL (NDC 63323-483-27)',
+    );
+    const SENSORCAINE = record(
+      'Bupivacaine Hydrochloride, Epinephrine Bitartrate Injection',
+      'Injection',
+      'SENSORCAINE',
+      'Sensorcaine, Injection, 2.5 mg/1 mL; .0091 mg/1 mL (NDC 63323-461-57)',
+    );
+    const LIDOCAINE = record(
+      'Lidocaine Hydrochloride Injection',
+      'Injection',
+      'LIDOCAINE HYDROCHLORIDE',
+      'Lidocaine Hydrochloride, Injection, 20 mg/1 mL (NDC 76329-3390-1)',
+    );
+    const QUINAPRIL_HCTZ = record(
+      'Quinapril/Hydrochlorothiazide Tablet',
+      'Tablet',
+      'QUINAPRIL AND HYDROCHLOROTHIAZIDE',
+      'Quinapril/Hydrochlorothiazide, Tablet, 25 mg; 20 mg (NDC 62135-669-90)',
+    );
+    const DONEPEZIL_MEMANTINE = record(
+      'Donepezil Hydrochloride; Memantine Hydrochloride Capsule, Extended Release',
+      'Capsule, Extended Release',
+      'MEMANTINE AND DONEPEZIL HYDROCHLORIDES EXTENDED-RELEASE',
+      'Donepezil Hydrochloride; Memantine Hydrochloride, Capsule, Extended Release, 10 mg; 28 mg (NDC 69238-1247-3)',
+      'To Be Discontinued',
+    );
+
+    type Structured = {
+      meta: { fanOutKey: string };
+      shortage: Record<string, unknown>;
+      notice?: string;
+    };
+    /** A profile of `drug`, resolved on a label naming `generic`, whose shortage search answers `records`. */
+    const profile = async (
+      drug: string,
+      records: unknown[],
+      { generic = drug, total }: { generic?: string; total?: number } = {},
+    ) => {
+      const serve = serveProfile({
+        flagged: [{ openfda: { generic_name: [generic], brand_name: [drug] } }],
+        shortage: { results: records, ...(total !== undefined && { total }) },
+      });
+      // No recalls, so the notices under test stand alone.
+      mockQuery.mockImplementation(async (endpoint: string, params: { search?: string }) =>
+        endpoint === 'drug/enforcement' ? { meta: meta(), results: [] } : serve(endpoint, params),
+      );
+      const result = await runToolContract(drugProfileTool, { drug });
+      return { structured: result.structuredContent as Structured, text: textOfResult(result) };
+    };
+    const NOT_ALONE = /None of the .*matching shortage records/;
+
+    it('dextrose: shows its own newest record over a newer premix, counts unchanged', async () => {
+      const { structured, text } = await profile('dextrose', [
+        CLINDAMYCIN_PREMIX,
+        DEXTROSE_50,
+        DEXTROSE_10,
+      ]);
+
+      expect(structured.shortage).toEqual({
+        status: 'Current',
+        availability: null,
+        product: 'DEXTROSE MONOHYDRATE',
+        generic_name: 'Dextrose Monohydrate 50% Injection',
+        company: 'Company of DEXTROSE MONOHYDRATE',
+        presentation: 'Dextrose Monohydrate 50%, Injection, 25 g/50 mL (NDC 76329-3302-1)',
+        initial_posting_date: null,
+        update_date: '12/15/2026',
+        namesInput: true,
+        total: 3,
+        statusCounts: [
+          { status: 'Current', count: 2 },
+          { status: 'To Be Discontinued', count: 1 },
+        ],
+      });
+      expect(structured.notice).toBeUndefined();
+      expect(text).toContain('**Product:** DEXTROSE MONOHYDRATE | **Company:**');
+      expect(text).toContain('**Generic name:** Dextrose Monohydrate 50% Injection');
+      expect(text).toContain('**Records:** 3 — by status: Current 2, To Be Discontinued 1');
+      expect(text).not.toMatch(NOT_ALONE);
+    });
+
+    it('hydrochlorothiazide: names the one combination the feed lists, on both surfaces', async () => {
+      const { structured, text } = await profile('hydrochlorothiazide', [
+        QUINAPRIL_HCTZ,
+        QUINAPRIL_HCTZ,
+      ]);
+
+      const notice =
+        'None of the matching shortage records is listed under `hydrochlorothiazide` alone; they are listed as `Quinapril/Hydrochlorothiazide Tablet`.';
+      expect(structured.notice).toBe(notice);
+      expect(text).toContain(notice);
+      expect(structured.shortage).toMatchObject({
+        product: 'QUINAPRIL AND HYDROCHLOROTHIAZIDE',
+        generic_name: 'Quinapril/Hydrochlorothiazide Tablet',
+        namesInput: true,
+        total: 2,
+      });
+      expect(text).toContain('**Generic name:** Quinapril/Hydrochlorothiazide Tablet');
+    });
+
+    it('epinephrine: shows the newest record and lists each distinct name once, in record order', async () => {
+      const { structured } = await profile('epinephrine', [
+        XYLOCAINE_EPINEPHRINE,
+        SENSORCAINE,
+        XYLOCAINE_EPINEPHRINE,
+      ]);
+
+      expect(structured.shortage).toMatchObject({ product: 'XYLOCAINE', total: 3 });
+      expect(structured.notice).toBe(
+        'None of the matching shortage records is listed under `epinephrine` alone; they are listed as `Epinephrine Bitartrate, Lidocaine Hydrochloride Injection`, `Bupivacaine Hydrochloride, Epinephrine Bitartrate Injection`.',
+      );
+    });
+
+    it('lists every distinct name read, with no cap', async () => {
+      const names = Array.from({ length: 100 }, (_, i) => `Drug${i} and Epinephrine Injection`);
+      const { structured } = await profile(
+        'epinephrine',
+        names.map((name) => record(name, 'Injection', 'BRAND', 'Brand, Injection')),
+      );
+
+      expect(structured.notice).toBe(
+        `None of the matching shortage records is listed under \`epinephrine\` alone; they are listed as ${names.map((name) => `\`${name}\``).join(', ')}.`,
+      );
+    });
+
+    it.each([
+      [100, 'None of the matching shortage records is listed under'],
+      [101, 'None of the newest 100 matching shortage records is listed under'],
+    ])('with %d matches, opens "%s"', async (total, opening) => {
+      const { structured } = await profile('epinephrine', Array(100).fill(XYLOCAINE_EPINEPHRINE), {
+        total,
+      });
+
+      expect(structured.notice?.startsWith(opening)).toBe(true);
+      // The count notice stands after it, and only above 100.
+      expect(structured.notice?.endsWith('newest 100 of 101 matching records.')).toBe(total > 100);
+    });
+
+    it('shows an older record for the ingredient alone, wherever it sits among those read', async () => {
+      const { structured } = await profile('epinephrine', [
+        ...Array(98).fill(XYLOCAINE_EPINEPHRINE),
+        record('Epinephrine Injection', 'Injection', 'EPINEPHRINE', 'Epinephrine, newer'),
+        record('Epinephrine Injection', 'Injection', 'EPINEPHRINE', 'Epinephrine, older'),
+      ]);
+
+      expect(structured.shortage).toMatchObject({ presentation: 'Epinephrine, newer', total: 100 });
+      expect(structured.notice).toBeUndefined();
+    });
+
+    it('Adrenalin: a brand with no brand match carries the notice under its generic key', async () => {
+      const { structured, text } = await profile(
+        'Adrenalin',
+        [XYLOCAINE_EPINEPHRINE, SENSORCAINE],
+        {
+          generic: 'EPINEPHRINE',
+        },
+      );
+
+      expect(structured.meta.fanOutKey).toBe('EPINEPHRINE');
+      expect(structured.shortage).toMatchObject({ product: 'XYLOCAINE', namesInput: false });
+      expect(structured.notice).toBe(
+        'None of the matching shortage records is listed under `EPINEPHRINE` alone; they are listed as `Epinephrine Bitartrate, Lidocaine Hydrochloride Injection`, `Bupivacaine Hydrochloride, Epinephrine Bitartrate Injection`.',
+      );
+      expect(text).toContain(
+        'No shortage record names `Adrenalin` itself; the record above matched the fan-out key.',
+      );
+    });
+
+    it("prefers the generic key's own record for a brand with no brand match", async () => {
+      const { structured, text } = await profile('Ztlido', [XYLOCAINE_EPINEPHRINE, LIDOCAINE], {
+        generic: 'LIDOCAINE HYDROCHLORIDE',
+      });
+
+      expect(structured.shortage).toMatchObject({
+        generic_name: 'Lidocaine Hydrochloride Injection',
+        namesInput: false,
+      });
+      expect(structured.notice).toBeUndefined();
+      // The record shown is the older of the two.
+      expect(text).toContain('the record above matched the fan-out key.');
+      expect(text).not.toContain('newest for the fan-out key');
+    });
+
+    it('Xylocaine: a brand match outranks a newer record for the ingredient alone, with no notice', async () => {
+      const { structured } = await profile('Xylocaine', [LIDOCAINE, XYLOCAINE_EPINEPHRINE], {
+        generic: 'LIDOCAINE HYDROCHLORIDE',
+      });
+
+      expect(structured.shortage).toMatchObject({ product: 'XYLOCAINE', namesInput: true });
+      expect(structured.notice).toBeUndefined();
+    });
+
+    it.each([
+      ['a slash', 'quinapril/hydrochlorothiazide', undefined, [QUINAPRIL_HCTZ]],
+      [
+        'a diluent after "in"',
+        'clindamycin in 5 percent dextrose',
+        undefined,
+        [CLINDAMYCIN_PREMIX],
+      ],
+      [
+        'a typed semicolon, a space by the time it keys the search',
+        'Donepezil Hydrochloride; Memantine Hydrochloride',
+        undefined,
+        [DONEPEZIL_MEMANTINE],
+      ],
+      [
+        "a resolved generic's semicolon",
+        'Namzaric',
+        'DONEPEZIL HYDROCHLORIDE; MEMANTINE HYDROCHLORIDE',
+        [DONEPEZIL_MEMANTINE],
+      ],
+    ])(
+      'takes the newest record, with no notice, for a key naming a combination: %s',
+      async (_why, drug, generic, records) => {
+        const single = record(
+          'Memantine Hydrochloride Capsule',
+          'Capsule',
+          'MEMANTINE',
+          'Memantine',
+        );
+        const { structured } = await profile(drug, [...records, single], {
+          ...(generic && { generic }),
+        });
+
+        expect(structured.meta.fanOutKey).not.toContain(';');
+        expect(structured.shortage.generic_name).toBe(records[0]!.generic_name);
+        expect(structured.notice).toBeUndefined();
+      },
+    );
+
+    it.each([
+      ['a typed name', 'epinephrine;', undefined],
+      ['a typed name, a comma the key keeps', 'epinephrine,', undefined],
+      ['a resolved generic', 'Adrenalin', 'EPINEPHRINE;'],
+    ])('reads a trailing separator on %s as joining nothing', async (_why, drug, generic) => {
+      const { structured } = await profile(drug, [XYLOCAINE_EPINEPHRINE], {
+        ...(generic && { generic }),
+      });
+
+      expect(structured.notice).toMatch(NOT_ALONE);
+    });
+
+    it('says nothing of how records are listed when none carries a name', async () => {
+      const { structured, text } = await profile('epinephrine', [{ status: 'Current' }]);
+
+      expect(structured.shortage).toMatchObject({ status: 'Current', generic_name: null });
+      expect(structured.notice).toBeUndefined();
+      expect(text).toContain('## Shortage\n**Status:** Current');
+      expect(text.slice(text.indexOf('## Shortage'))).toContain('**Generic name:** n/a');
+    });
+
+    it('describes the selection, the shown name, and the notice', () => {
+      const { shortage } = drugProfileTool.output.shape;
+      expect(shortage.description).toContain('ingredient alone');
+      expect(shortage.unwrap().shape.generic_name.description).toContain('generic_name');
+      expect(drugProfileTool.enrichment!.notice.description).toContain('ingredient alone');
+    });
+  });
+
   // Issue #26 — every section failure used to be swallowed into an empty best-effort
   // result, so an invalid API key was reported as a drug that could not be resolved.
   describe('section failure classification (#26)', () => {
@@ -2760,9 +3101,12 @@ describe('openfda_drug_profile', () => {
         status: 'To Be Discontinued',
         availability: null,
         product: 'METFORMIN HYDROCHLORIDE',
+        generic_name: 'Metformin Hydrochloride Tablet, Extended Release',
         company: 'Mylan Pharmaceuticals Inc., a Viatris Company',
         presentation:
           'Metformin Hydrochloride, Tablet, Extended Release, 1000 mg (NDC 0378-6001-91)',
+        initial_posting_date: null,
+        update_date: '10/22/2026',
         namesInput: true,
         total: 2,
         statusCounts: [{ status: 'To Be Discontinued', count: 2 }],
@@ -2786,6 +3130,7 @@ describe('openfda_drug_profile', () => {
       const record = (status: string, ndc: string) =>
         shortageRecord({
           generic: 'Metformin Hydrochloride Tablet',
+          form: 'Tablet',
           status,
           company: 'Mylan Pharmaceuticals Inc., a Viatris Company',
           presentation: `Metformin Hydrochloride, Tablet, 500 mg (NDC ${ndc})`,
@@ -2873,8 +3218,11 @@ describe('openfda_drug_profile', () => {
         status: 'To Be Discontinued',
         availability: null,
         product: 'HYRIMOZ',
+        generic_name: 'Adalimumab-adaz Injection',
         company: 'Sandoz Inc.',
         presentation: 'Hyrimoz, Injection, 80 mg/.8 mL (NDC 61314-454-36)',
+        initial_posting_date: null,
+        update_date: '01/13/2026',
         namesInput: false,
         total: 6,
         statusCounts: [{ status: 'To Be Discontinued', count: 6 }],
@@ -2885,7 +3233,7 @@ describe('openfda_drug_profile', () => {
       expect(text).toContain('**Records:** 6 — by status: To Be Discontinued 6');
       const html = renderCommonMark(text);
       expect(html).toContain(
-        'No shortage record names <code>Humira</code> itself; the record above is the newest for the fan-out key.',
+        'No shortage record names <code>Humira</code> itself; the record above matched the fan-out key.',
       );
       // The heading's name, the fan-out key, and the shortage line's name.
       expect(codeLiteralsIn(html)).toEqual(['Humira', 'ADALIMUMAB', 'Humira']);
@@ -3403,6 +3751,683 @@ describe('openfda_drug_profile', () => {
       expect(structured.notice).toContain('shortage (timeout)');
     });
   });
+
+  /*
+   * #165 — among labels whose names match equally well the latest `effective_time` wins,
+   * and the by-application lookup asks for the newest first. Labels as api.fda.gov
+   * returned them on 2026-12-21, in its response order.
+   */
+  describe('newest of equally ranked labels (#165)', () => {
+    /** An original packager's label whose generic name is `generic`, with its own indications. */
+    const dated = (
+      set: string,
+      generic: string,
+      effective: string | undefined,
+      application: string,
+      manufacturer: string,
+      original = true,
+    ) => ({
+      ...labelRecord({
+        set,
+        generic,
+        brand: generic,
+        manufacturer,
+        ndc: '00000-000',
+        application,
+        original,
+        ...(effective && { effective }),
+      }),
+      indications_and_usage: [`Indications of ${set}.`],
+    });
+    const splSetId = (result: { structuredContent?: unknown }) =>
+      (result.structuredContent as { identity: { spl_set_id: string | null } }).identity.spl_set_id;
+
+    const WG_SOLUTION = dated(
+      '2bf8d2fb',
+      'CISPLATIN',
+      '20210916',
+      'NDA018057',
+      'WG Critical Care, LLC',
+    );
+    const WG_POWDER = dated(
+      '508496cb',
+      'CISPLATIN',
+      '20260624',
+      'NDA018057',
+      'WG Critical Care, LLC',
+    );
+
+    it("cisplatin: shows the newer of the application's two labels, its text included", async () => {
+      mockQuery.mockImplementation(
+        serveProfile({
+          flagged: [
+            dated('00396546', 'CISPLATIN', '20261130', 'ANDA207323', 'Sagent Pharmaceuticals'),
+            dated('0219eae9', 'CISPLATIN', '20240516', 'ANDA207323', 'FOSUN PHARMA USA INC'),
+            dated('0372598e', 'CISPLATIN', '20231218', 'ANDA207323', 'BluePoint Laboratories'),
+            WG_SOLUTION,
+            WG_POWDER,
+          ],
+          ownLabel: [WG_SOLUTION, WG_POWDER],
+          selection: {
+            results: applications([
+              [
+                'NDA018057',
+                'HQ SPCLT PHARMA',
+                [['CISPLATIN', 'Prescription', 'Yes', ['CISPLATIN']]],
+              ],
+            ]),
+          },
+        }),
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'cisplatin' });
+
+      expect(result.structuredContent).toMatchObject({
+        identity: { spl_set_id: '508496cb', application_number: 'NDA018057' },
+        label: { indications: 'Indications of 508496cb.' },
+        approval: { applicationNumber: 'NDA018057' },
+      });
+      const text = textOf(result.content);
+      expect(text).toContain('**SPL set ID:** 508496cb');
+      expect(text).toContain('**Indications:** Indications of 508496cb.');
+      expect(mockQuery).toHaveBeenCalledTimes(8);
+    });
+
+    it('heparin: reads the newest label of an application with more labels than one page', async () => {
+      const heparin = (set: string, effective: string, manufacturer = 'Fresenius Kabi USA, LLC') =>
+        dated(set, 'HEPARIN SODIUM', effective, 'NDA017029', manufacturer);
+      // The five an unsorted page holds, then those past it.
+      const labels = [
+        heparin('2a173253', '20260430'),
+        heparin('3facd525', '20210901'),
+        heparin('9207cef5', '20250815'),
+        heparin('a120bdfd', '20240105'),
+        heparin('cb1c1e7a', '20240430'),
+        heparin('ed937dd2', '20251127'),
+        heparin('cece935c', '20261203', 'Phlow Corporation'),
+      ];
+      const serve = serveProfile({
+        flagged: [dated('other', 'HEPARIN SODIUM', '20230101', 'ANDA000001', 'Another Labeler')],
+        selection: {
+          results: applications([
+            [
+              'NDA017029',
+              'FRESENIUS KABI USA',
+              [['HEPARIN SODIUM', 'Prescription', 'Yes', ['HEPARIN SODIUM']]],
+            ],
+          ]),
+        },
+      });
+      mockQuery.mockImplementation(
+        async (endpoint: string, params: { search?: string; sort?: string; limit?: number }) => {
+          if (!params.search?.startsWith('openfda.application_number:')) {
+            return serve(endpoint, params);
+          }
+          const matched =
+            params.sort === 'effective_time:desc'
+              ? labels.toSorted((a, b) => b.effective_time!.localeCompare(a.effective_time!))
+              : labels;
+          return {
+            meta: meta({ total: labels.length }),
+            results: matched.slice(0, params.limit),
+          };
+        },
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'heparin' });
+
+      expect(result.structuredContent).toMatchObject({
+        identity: { spl_set_id: 'cece935c', manufacturer: 'Phlow Corporation' },
+      });
+      // By date, newer combinations would crowd a plain drug out of the name search's page.
+      expect(
+        mockQuery.mock.calls.filter(([e]) => e === 'drug/label').map(([, params]) => params),
+      ).toEqual([
+        { search: flaggedLabelSearch('heparin'), limit: 5 },
+        { search: ownLabelSearch('NDA017029'), sort: 'effective_time:desc', limit: 5 },
+      ]);
+    });
+
+    const plain = (set: string, effective?: string) =>
+      dated(set, 'METFORMIN HYDROCHLORIDE', effective, 'ANDA000001', 'A Labeler');
+    const combination = (set: string, effective?: string) =>
+      dated(set, 'ALOGLIPTIN AND METFORMIN HYDROCHLORIDE', effective, 'ANDA000002', 'B Labeler');
+    it.each([
+      ['a later date second', [plain('older', '20240101'), plain('newer', '20260101')], 'newer'],
+      ['a later date first', [plain('newer', '20260101'), plain('older', '20240101')], 'newer'],
+      [
+        'the latest of three, in the middle',
+        [plain('a', '20240101'), plain('newest', '20260101'), plain('c', '20250101')],
+        'newest',
+      ],
+      ['the same date', [plain('first', '20260101'), plain('second', '20260101')], 'first'],
+      ['no dates', [plain('first'), plain('second')], 'first'],
+      ['a dated one after an undated', [plain('undated'), plain('dated', '20200101')], 'dated'],
+      ['an undated one after a dated', [plain('dated', '20200101'), plain('undated')], 'dated'],
+      [
+        'a better match over a newer, worse one',
+        [combination('combination', '20261201'), plain('plain', '20200101')],
+        'plain',
+      ],
+      [
+        'a better match first over a newer, worse one',
+        [plain('plain', '20200101'), combination('combination', '20261201')],
+        'plain',
+      ],
+    ] as const)('ranks labels by match, then date: %s', async (_why, flagged, expected) => {
+      mockQuery.mockImplementation(serveProfile({ flagged: [...flagged] }));
+
+      expect(splSetId(await runToolContract(drugProfileTool, { drug: 'metformin' }))).toBe(
+        expected,
+      );
+    });
+
+    it("takes the newest repackager's label when no original packager's matches", async () => {
+      mockQuery.mockImplementation(
+        serveProfile({
+          flagged: [],
+          unrestricted: [
+            dated('older', 'APIXABAN', '20240101', 'NDA202155', 'A Repackager', false),
+            dated('newer', 'APIXABAN', '20260101', 'NDA202155', 'B Repackager', false),
+          ],
+        }),
+      );
+
+      expect(splSetId(await runToolContract(drugProfileTool, { drug: 'apixaban' }))).toBe('newer');
+    });
+
+    it('keeps response order between drug/ndc records, which carry no date', async () => {
+      const listing = (product_ndc: string) => ({
+        generic_name: 'apixaban',
+        brand_name: 'apixaban',
+        product_ndc,
+      });
+      mockQuery.mockImplementation(
+        serveProfile({ flagged: [], unrestricted: [], ndc: [listing('1-1'), listing('2-2')] }),
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'apixaban' });
+
+      expect(result.structuredContent).toMatchObject({
+        meta: { resolvedVia: 'ndc' },
+        identity: { product_ndc: '1-1' },
+      });
+    });
+
+    /** The lookup runs only when the label that wins the tie is not the picked application's own. */
+    it.each([
+      ["the application's own label is newest", '20260817', 7, 'e9481622'],
+      ['another label is newest', '20200101', 8, 'e9481622'],
+    ] as const)('apixaban: when %s (%s), %d requests', async (_why, effective, requests, set) => {
+      const own = dated(set, 'APIXABAN', effective, 'NDA202155', 'E.R. Squibb & Sons, L.L.C.');
+      mockQuery.mockImplementation(
+        serveProfile({
+          flagged: [
+            dated('095a08ac', 'APIXABAN', '20210615', 'ANDA209898', 'Indoco Remedies Limited'),
+            dated('19a60552', 'APIXABAN', '20240523', 'ANDA209810', 'Amneal Pharmaceuticals'),
+            own,
+          ],
+          ownLabel: [own],
+          selection: { results: applications(APPLICATION_ROWS.apixaban) },
+        }),
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'apixaban' });
+
+      expect(splSetId(result)).toBe(set);
+      expect(mockQuery).toHaveBeenCalledTimes(requests);
+    });
+  });
+
+  describe('dated label, shortage, and adverse-event data (#161)', () => {
+    type Structured = {
+      identity: { application_number: string | null };
+      label: Record<string, unknown> | null;
+      adverse_events: Record<string, unknown> | null;
+      approval: { applicationNumber: string | null } | null;
+      shortage: Record<string, unknown> | null;
+      degraded: unknown[];
+      notice?: string;
+    };
+    const NEWER_SUPPLEMENT = /latest efficacy or labeling supplement/;
+    /** A profile over `upstream` with no recalls, so only the notices under test are raised. */
+    const profile = async (drug: string, upstream: ProfileUpstream) => {
+      const serve = serveProfile(upstream);
+      mockQuery.mockImplementation(async (endpoint: string, params: { search?: string }) =>
+        endpoint === 'drug/enforcement' ? { meta: meta(), results: [] } : serve(endpoint, params),
+      );
+      const result = await runToolContract(drugProfileTool, { drug });
+      expect(result.isError).toBeFalsy();
+      return { structured: result.structuredContent as Structured, text: textOfResult(result) };
+    };
+    /** One Drugs@FDA application for a single-ingredient `brand`, carrying `rows`. */
+    const application = (
+      number: string,
+      brand: string,
+      ingredient: string,
+      rows: SubmissionRow[],
+    ) => ({
+      ...applications([[number, 'SPONSOR', [[brand, 'Prescription', 'Yes', [ingredient]]]]])[0],
+      submissions: submissions(rows),
+    });
+    const labeling = (date: string): SubmissionRow => [
+      'SUPPL',
+      '9',
+      'AP',
+      date,
+      'STANDARD',
+      'LABELING',
+      'Labeling',
+    ];
+    const wegovyLabel = labelRecord({
+      set: 'f5e548d0',
+      generic: 'SEMAGLUTIDE',
+      brand: 'WEGOVY',
+      manufacturer: 'A-S Medication Solutions',
+      ndc: '50090-5824',
+      application: 'NDA215256',
+      original: false,
+      effective: '20240423',
+    });
+    const WEGOVY_NOTICE =
+      'The label shown is dated 20240423, and the latest efficacy or labeling supplement Drugs@FDA lists on NDA215256 was approved 20261218, so the label may not carry recent changes.';
+
+    it('Wegovy: dates all three sections and says the label predates a supplement, with no extra request', async () => {
+      const { structured, text } = await profile('Wegovy', {
+        flagged: [],
+        unrestricted: [wegovyLabel],
+        ndc: [],
+        ownLabel: [],
+        selection: {
+          results: [application('NDA215256', 'WEGOVY', 'SEMAGLUTIDE', SUBMISSION_ROWS.wegovy)],
+        },
+        shortage: {
+          results: [
+            shortageRecord({
+              generic: 'Semaglutide Tablet',
+              form: 'Tablet',
+              status: 'To Be Discontinued',
+              company: 'Novo Nordisk, Inc.',
+              presentation: 'Rybelsus, Tablet, 3 mg (NDC 0169-4303-30)',
+              brand: 'RYBELSUS',
+              posted: '06/03/2026',
+              updated: '06/04/2026',
+            }),
+          ],
+        },
+      });
+
+      expect(structured.label).toMatchObject({ effective_time: '20240423' });
+      expect(structured.adverse_events).toMatchObject({ total: 2007, last_updated: '2026-01-01' });
+      expect(structured.shortage).toMatchObject({
+        product: 'RYBELSUS',
+        initial_posting_date: '06/03/2026',
+        update_date: '06/04/2026',
+      });
+      expect(structured.notice).toBe(WEGOVY_NOTICE);
+      expect(text).toContain('**Effective date:** 20240423');
+      expect(text).toContain(
+        '**Total reports:** 2007 | **Serious count:** 500 | **Data updated:** 2026-01-01',
+      );
+      expect(text).toContain('**Initial posting date:** 06/03/2026 | **Update date:** 06/04/2026');
+      expect(text).toContain(WEGOVY_NOTICE);
+      // The same ten a repackager-only brand always took.
+      expect(mockQuery).toHaveBeenCalledTimes(10);
+    });
+
+    it('stands ahead of the recall notice, as on the live Wegovy profile', async () => {
+      mockQuery.mockImplementation(
+        serveProfile({
+          unrestricted: [wegovyLabel],
+          selection: {
+            results: [application('NDA215256', 'WEGOVY', 'SEMAGLUTIDE', SUBMISSION_ROWS.wegovy)],
+          },
+        }),
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'Wegovy' });
+
+      expect(
+        (result.structuredContent as Structured).notice?.startsWith(
+          `${WEGOVY_NOTICE} Recalls were searched under fan-out key`,
+        ),
+      ).toBe(true);
+    });
+
+    const own = (effective: string | undefined, app = 'NDA000001') =>
+      labelRecord({
+        set: 'own',
+        generic: 'EXAMPLIDE',
+        brand: 'Examplin',
+        manufacturer: 'Maker',
+        ndc: '00000-001',
+        application: app,
+        original: true,
+        ...(effective && { effective }),
+      });
+    /** NDA000001 is the reference product, so it is the approval; NDA000002 ranks below it. */
+    const pick = (rows: SubmissionRow[]) => application('NDA000001', 'EXAMPLIN', 'EXAMPLIDE', rows);
+    const other = (number: string, rows: SubmissionRow[]) =>
+      application(number, 'OTHERIN', 'EXAMPLIDE', rows);
+
+    it.each([
+      ['exactly 30 days later', '20261114', undefined],
+      ['31 days later', '20261115', '20261115'],
+    ])('a labeling supplement %s', async (_why, approved, named) => {
+      const { structured } = await profile('Examplin', {
+        flagged: [own('20261015')],
+        selection: { results: [pick([labeling(approved)])] },
+      });
+
+      expect(structured.notice).toBe(
+        named &&
+          `The label shown is dated 20261015, and the latest efficacy or labeling supplement Drugs@FDA lists on NDA000001 was approved ${named}, so the label may not carry recent changes.`,
+      );
+    });
+
+    it("reads the shown label's own application, not the approval's", async () => {
+      // The approval's own label is missing, so the label in hand is another application's.
+      const { structured } = await profile('examplide', {
+        flagged: [own('20240101', 'NDA000002')],
+        ownLabel: [],
+        selection: {
+          results: [pick([labeling('20260101')]), other('NDA000002', [labeling('20250505')])],
+        },
+      });
+
+      expect(structured.approval).toMatchObject({ applicationNumber: 'NDA000001' });
+      expect(structured.identity).toMatchObject({ application_number: 'NDA000002' });
+      expect(structured.notice).toContain('lists on NDA000002 was approved 20250505,');
+    });
+
+    it.each([
+      ['was not fetched', 'ANDA000003', [pick([labeling('20260101')])]],
+      [
+        'has no such supplement',
+        'NDA000002',
+        [pick([labeling('20260101')]), other('NDA000002', [])],
+      ],
+    ])(
+      "says nothing when the label's application %s, whatever the approval carries",
+      async (_why, labelApplication, results) => {
+        const { structured } = await profile('examplide', {
+          flagged: [own('20240101', labelApplication)],
+          ownLabel: [],
+          selection: { results },
+        });
+
+        expect(structured.approval).toMatchObject({ applicationNumber: 'NDA000001' });
+        expect(structured.identity).toMatchObject({ application_number: labelApplication });
+        expect(structured.notice).toBeUndefined();
+      },
+    );
+
+    it('says nothing when neither the label nor a fetched application carries a number', async () => {
+      const { application_number: _number, ...unnumbered } = pick([labeling('20260101')]);
+      const { structured } = await profile('Examplin', {
+        flagged: [
+          {
+            effective_time: '20240101',
+            openfda: { generic_name: ['EXAMPLIDE'], brand_name: ['Examplin'] },
+          },
+        ],
+        selection: { results: [unnumbered] },
+      });
+
+      expect(structured.identity).toMatchObject({ application_number: null });
+      expect(structured.notice).toBeUndefined();
+    });
+
+    it("reads a generic's application among the fan-out key's matches", async () => {
+      const { structured } = await profile('examplide', {
+        flagged: [own('20240101', 'ANDA000003')],
+        selection: { results: [] },
+        fallback: { results: [other('ANDA000003', [labeling('20250505')])] },
+      });
+
+      expect(structured.notice).toContain('lists on ANDA000003 was approved 20250505,');
+    });
+
+    it('stands after a partly failed label lookup', async () => {
+      const { structured } = await profile('examplide', {
+        flagged: [own('20240101', 'NDA000002')],
+        ownLabel: serviceUnavailable('openFDA upstream error', { reason: 'upstream_error' }),
+        selection: { results: [pick([]), other('NDA000002', [labeling('20250505')])] },
+      });
+
+      expect(structured.notice).toBe(
+        "Label lookup partly failed — the original-packager label search for NDA000001 (upstream_error); the label shown is Maker's, filed under NDA000002. Retry for the drug's own label. The label shown is dated 20240101, and the latest efficacy or labeling supplement Drugs@FDA lists on NDA000002 was approved 20250505, so the label may not carry recent changes.",
+      );
+    });
+
+    it('answers null for each date a record lacks, and says nothing of its age', async () => {
+      const { structured, text } = await profile('Examplin', {
+        flagged: [own(undefined)],
+        selection: { results: [pick([labeling('20260101')])] },
+        shortage: { results: [{ generic_name: 'Examplide Tablet', status: 'Current' }] },
+      });
+
+      expect(structured.label).toMatchObject({ effective_time: null });
+      expect(structured.shortage).toMatchObject({ initial_posting_date: null, update_date: null });
+      expect(structured.notice).toBeUndefined();
+      expect(text).toContain('**Effective date:** n/a');
+      expect(text).toContain('**Initial posting date:** n/a | **Update date:** n/a');
+    });
+
+    it('raises no label notice for a drug/ndc identity, which shows no label', async () => {
+      const { structured, text } = await profile('Examplin', {
+        flagged: [],
+        unrestricted: [],
+        ndc: [
+          { generic_name: 'EXAMPLIDE', brand_name: 'Examplin', application_number: 'NDA000001' },
+        ],
+        ownLabel: [],
+        selection: { results: [pick([labeling('20260101')])] },
+      });
+
+      expect(structured.identity).toMatchObject({ application_number: 'NDA000001' });
+      expect(structured.label).toBeNull();
+      expect(structured.notice).toBeUndefined();
+      expect(text).not.toMatch(NEWER_SUPPLEMENT);
+      expect(text).not.toContain('**Effective date:**');
+    });
+
+    it('describes each date and the notice', () => {
+      const { label, adverse_events, shortage } = drugProfileTool.output.shape;
+      expect(label.unwrap().shape.effective_time.description).toContain('repackager');
+      expect(adverse_events.unwrap().shape.last_updated.description).toContain('weeks behind');
+      expect(shortage.unwrap().shape.initial_posting_date.description).toContain('MM/DD/YYYY');
+      expect(shortage.unwrap().shape.update_date.description).toContain('MM/DD/YYYY');
+      expect(drugProfileTool.enrichment!.notice.description).toContain('supplement');
+    });
+  });
+
+  describe('a name that matched no label or application (#160)', () => {
+    /** A profile over `upstream`; `events` and `recalls` say whether those searches match, `failing` which endpoint fails. */
+    const profile = async (
+      drug: string,
+      {
+        events = true,
+        recalls = false,
+        failing,
+        ...upstream
+      }: ProfileUpstream & { events?: boolean; recalls?: boolean; failing?: string },
+    ) => {
+      const serve = serveProfile(upstream);
+      mockQuery.mockImplementation(async (endpoint: string, params: { search?: string }) => {
+        if (endpoint === failing) {
+          throw serviceUnavailable('openFDA upstream error', { reason: 'upstream_error' });
+        }
+        const missed =
+          (endpoint === 'drug/event' && !events) || (endpoint === 'drug/enforcement' && !recalls);
+        return missed ? { meta: meta(), results: [] } : serve(endpoint, params);
+      });
+      const result = await runToolContract(drugProfileTool, { drug });
+      expect(result.isError).toBeFalsy();
+      return {
+        structured: result.structuredContent as {
+          meta: { resolvedVia: string; fanOutKey: string };
+          adverse_events: unknown;
+          approval: unknown;
+          shortage: unknown;
+          notice?: string;
+        },
+        text: textOfResult(result),
+      };
+    };
+    const NOT_THE_DRUG = 'so an empty section describes that name, not the drug.';
+    const EVENTS = ' Adverse events are reports that used the name as typed.';
+    const ADVICE = ' If US labels use another name for this drug, profile its US generic name.';
+    const none = (name: string) =>
+      `No drug label, NDC Directory listing, or Drugs@FDA application matched ${name}, ${NOT_THE_DRUG}`;
+    const ndcOnly = (name: string) =>
+      `No drug label or Drugs@FDA application matched ${name}, only an NDC Directory listing, ${NOT_THE_DRUG}`;
+    /** The bulk-ingredient listing `salbutamol` resolves through. */
+    const SALBUTAMOL = {
+      product_ndc: '48292-0904',
+      generic_name: 'Albuterol Salbutamol base',
+      brand_name: null,
+      finished: false,
+      openfda: {},
+    };
+
+    it.each([
+      ['frusemide', {}, 'none', `${none('`frusemide`')}${EVENTS}${ADVICE}`],
+      ['salbutamol', { ndc: [SALBUTAMOL] }, 'ndc', `${ndcOnly('`salbutamol`')}${EVENTS}${ADVICE}`],
+      [
+        'semaglutide cyanocobalamin',
+        { events: false, recalls: true },
+        'none',
+        `${none('`semaglutide cyanocobalamin`')}${ADVICE}`,
+      ],
+      // A listing alone: every section is empty, yet the name did resolve.
+      [
+        'salbutamol',
+        { ndc: [SALBUTAMOL], events: false },
+        'ndc',
+        `${ndcOnly('`salbutamol`')}${ADVICE}`,
+      ],
+      // A listing with no generic name keys on its brand: the typed name, in the record's case.
+      [
+        'mg dermasan',
+        { ndc: [{ product_ndc: '50241-259', brand_name: 'MG DermaSan' }], events: false },
+        'ndc',
+        `${ndcOnly('`mg dermasan`')}${ADVICE}`,
+      ],
+    ])(
+      '%s (%j) resolves via %s and says what was searched',
+      async (drug, upstream, via, notice) => {
+        const { structured, text } = await profile(drug, upstream);
+
+        expect(structured.meta.resolvedVia).toBe(via);
+        expect(structured.notice).toBe(notice);
+        expect(text).toContain(notice);
+        // Each search the notice names ran, and the notice cost no request.
+        expect(mockQuery.mock.calls.map(([endpoint]) => endpoint).toSorted()).toEqual([
+          'drug/drugsfda',
+          'drug/drugsfda',
+          'drug/enforcement',
+          'drug/event',
+          'drug/event',
+          'drug/event',
+          'drug/label',
+          'drug/label',
+          'drug/ndc',
+          'drug/shortages',
+        ]);
+      },
+    );
+
+    it('names the words searched as one code literal, whatever the caller typed', async () => {
+      const { structured, text } = await profile('*frusemide*;\n_x_', {});
+
+      // The searches read the `;` and the line break as one space, so the notice does too.
+      expect(structured.notice).toBe(`${none('`*frusemide* _x_`')}${EVENTS}${ADVICE}`);
+      expect(codeLiteralsIn(renderCommonMark(text)).at(-1)).toBe('*frusemide* _x_');
+    });
+
+    it('stands ahead of a shortage notice, both true', async () => {
+      const { structured } = await profile('rifampicin', {
+        shortage: {
+          results: [
+            {
+              generic_name: 'Rifampin Injection',
+              dosage_form: 'Injection',
+              openfda: { generic_name: ['RIFAMPICIN'] },
+            },
+          ],
+        },
+      });
+
+      expect(structured.notice).toBe(
+        `${none('`rifampicin`')}${EVENTS}${ADVICE} None of the matching shortage records is listed under \`rifampicin\` alone; they are listed as \`Rifampin Injection\`.`,
+      );
+    });
+
+    it.each([
+      [
+        'an application by name, its labels gone',
+        'troglitazone',
+        { selection: { results: applications(APPLICATION_ROWS.troglitazone) } },
+        'none',
+      ],
+      [
+        "an application among the fan-out key's matches",
+        'jantoven sodium',
+        { fallback: { results: applications(APPLICATION_ROWS.jantoven) } },
+        'none',
+      ],
+      [
+        'an application beside a drug/ndc listing',
+        'troglitazone',
+        {
+          ndc: [{ generic_name: 'troglitazone' }],
+          selection: { results: applications(APPLICATION_ROWS.troglitazone) },
+        },
+        'ndc',
+      ],
+      // The sections are searched under the generic, so they do not describe the typed name.
+      [
+        "a brand listing, keyed on the listing's generic",
+        'Tylenol',
+        { ndc: [{ brand_name: 'Tylenol', generic_name: 'acetaminophen' }] },
+        'ndc',
+      ],
+      ['a label', 'metformin', { flagged: [LABELS.westminsterMetformin] }, 'label'],
+    ])('says nothing when the name matched %s', async (_why, drug, upstream, via) => {
+      const { structured, text } = await profile(drug, upstream);
+
+      expect(structured.meta.resolvedVia).toBe(via);
+      expect(structured.notice).toBeUndefined();
+      expect(text).not.toContain(NOT_THE_DRUG);
+    });
+
+    it.each([
+      ['frusemide', 'drug/enforcement', 'recalls', {}],
+      ['frusemide', 'drug/drugsfda', 'approval', {}],
+      ['frusemide', 'drug/label', 'label', {}],
+      ['frusemide', 'drug/ndc', 'identity', {}],
+      ['frusemide', 'drug/event', 'adverse_events', {}],
+      ['salbutamol', 'drug/shortages', 'shortage', { ndc: [SALBUTAMOL] }],
+      ['salbutamol', 'drug/label', 'label', { ndc: [SALBUTAMOL] }],
+    ])(
+      '%s with %s failing gets only the partial-profile notice',
+      async (drug, failing, section, upstream) => {
+        const { structured } = await profile(drug, { ...upstream, failing });
+
+        const unresolved = drug === 'frusemide';
+        expect(structured.notice).toBe(
+          `Partial profile — these sections failed upstream and are unknown, not empty: ${section} (upstream_error). Retry for a complete profile.${unresolved ? ' Identity was not resolved either, which may be a consequence of the same failures.' : ''}`,
+        );
+      },
+    );
+
+    it('describes the notice', () => {
+      expect(drugProfileTool.enrichment!.notice.description).toContain(
+        'no label or Drugs@FDA application',
+      );
+    });
+  });
 });
 
 /**
@@ -3740,6 +4765,39 @@ describe('openfda_drug_profile adverse-event total at the HTTP boundary', () => 
       .join('\n');
     expect(text).toContain('**Total reports:** 432898 | **Serious count:** 293498');
   });
+
+  it.each([
+    ['2026-10-28', '2026-10-28', '2026-10-28'],
+    [undefined, null, 'n/a'],
+  ])(
+    "dates the section by the match total's own last_updated (%s), on both surfaces",
+    async (last_updated, expected, rendered) => {
+      http.route(
+        {
+          match: (req) => isEvent(req) && !paramsOf(req).has('count'),
+          respond: () =>
+            Response.json({
+              meta: {
+                results: { skip: 0, limit: 0, total: 9 },
+                ...(last_updated && { last_updated }),
+              },
+              results: [],
+            }),
+        },
+        // A tally dated differently: the section's date is the total's.
+        { match: isEvent, respond: () => page([{ term: 'NAUSEA', count: 9 }], 0) },
+        { match: () => true, respond: NO_MATCHES },
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'frusemide' });
+
+      expect(result.structuredContent).toMatchObject({
+        adverse_events: { total: 9, last_updated: expected },
+      });
+      expect(textOfResult(result)).toContain(`**Data updated:** ${rendered}`);
+      expect(http.calls).toHaveLength(10);
+    },
+  );
 
   it('leaves adverse_events null and nothing degraded when drug/event matches nothing', async () => {
     http.route({ match: () => true, respond: NO_MATCHES });
@@ -4425,6 +5483,243 @@ describe('originalApproval', () => {
 
   it('answers null for every field when the application has no submissions', () => {
     expect(originalApproval({ application_number: 'NDA013448' })).toEqual(none);
+  });
+});
+
+/**
+ * When an application's latest approved efficacy or labeling supplement counts as newer
+ * than its label, at its own seam (#161). Array order is not chronology, so every case is
+ * also checked reversed. The handler tests above prove the wiring; this table is the rule.
+ */
+describe('supplementAfterLabel', () => {
+  const suppl = (
+    date: string | undefined,
+    classCode = 'LABELING',
+    status = 'AP',
+  ): SubmissionRow => ['SUPPL', '1', status, date, 'STANDARD', classCode];
+
+  it.each([
+    // [why, label date, submission rows, expected]
+    ['Wegovy: the latest of five', '20240423', SUBMISSION_ROWS.wegovy, '20261218'],
+    ['an efficacy supplement', '20240101', [suppl('20250101', 'EFFICACY')], '20250101'],
+    ['a label newer than the supplement', '20260101', [suppl('20250101')], null],
+    ['the same day', '20250101', [suppl('20250101')], null],
+    // Autumn clock changes fall inside this window: 30 local days hold an extra hour.
+    ['30 days', '20261015', [suppl('20261114')], null],
+    ['31 days', '20261015', [suppl('20261115')], '20261115'],
+    ['30 days over a leap day', '20240201', [suppl('20240302')], null],
+    ['31 days over a leap day', '20240201', [suppl('20240303')], '20240303'],
+    ['31 days over a year end', '20251215', [suppl('20260115')], '20260115'],
+    ['the latest of two', '20261015', [suppl('20261116'), suppl('20261115')], '20261116'],
+    // Newer supplements that say nothing of the label text.
+    [
+      'later manufacturing, REMS, unclassified, and tentative supplements',
+      '20240101',
+      [
+        suppl('20250101'),
+        suppl('20260101', 'MANUF (CMC)'),
+        suppl('20260201', 'REMS'),
+        suppl('20260301', 'S'),
+        suppl('20260401', 'LABELING', 'TA'),
+        suppl('20260501', 'EFFICACY', 'TA'),
+      ],
+      '20250101',
+    ],
+    ['a manufacturing supplement alone', '20240101', [suppl('20260101', 'MANUF (CMC)')], null],
+    ['a REMS supplement alone', '20240101', [suppl('20260101', 'REMS')], null],
+    ['a tentative approval alone', '20240101', [suppl('20260101', 'LABELING', 'TA')], null],
+    [
+      'an original classed EFFICACY',
+      '20240101',
+      [['ORIG', '2', 'AP', '20260101', 'STANDARD', 'EFFICACY', 'Efficacy']],
+      null,
+    ],
+    ['an undated supplement', '20240101', [suppl(undefined)], null],
+    ['a supplement date that is not eight digits', '20240101', [suppl('2026-01-01')], null],
+    [
+      'a date that is not eight digits beside one that is',
+      '20240101',
+      [suppl('2026-01-01'), suppl('20250101')],
+      '20250101',
+    ],
+    ['a label date that is not eight digits', '2024', [suppl('20260101')], null],
+    ['an undated label', null, [suppl('20260101')], null],
+    ['no submissions', '20240101', [], null],
+  ] as Array<[string, string | null, SubmissionRow[], string | null]>)(
+    '%s',
+    (_why, effectiveTime, rows, expected) => {
+      const app = (ordered: SubmissionRow[]) => ({ submissions: submissions(ordered) });
+      expect(supplementAfterLabel(app(rows), effectiveTime)).toBe(expected);
+      expect(supplementAfterLabel(app([...rows].reverse()), effectiveTime)).toBe(expected);
+    },
+  );
+
+  it('answers null when the application carries no submissions field', () => {
+    expect(supplementAfterLabel({ application_number: 'NDA013448' }, '20240101')).toBeNull();
+  });
+});
+
+/**
+ * Whether the feed lists a shortage record for an ingredient alone, at its own seam (#157),
+ * over names and dosage forms from drug/shortages on 2026-12-21. A separator before the
+ * dosage form joins ingredients; one after it does not. The handler tests above prove the
+ * wiring; this table is the rule.
+ */
+describe('isIngredientAlone', () => {
+  it.each([
+    // [key, generic_name, dosage_form, alone, why]
+    // A comma only inside the dosage form.
+    [
+      'metformin',
+      'Metformin Hydrochloride Tablet, Extended Release',
+      'Tablet',
+      true,
+      'a form comma',
+    ],
+    [
+      'carbamazepine',
+      'Carbamazepine Capsule, Extended Release',
+      'Capsule, Extended Release',
+      true,
+      'a dosage_form that holds the comma too',
+    ],
+    [
+      'felodipine',
+      'Felodipine Tablet, Film Coated, Extended Release',
+      'Tablet',
+      true,
+      'two commas',
+    ],
+    [
+      'oseltamivir',
+      'Oseltamivir Phosphate Powder, for Suspension',
+      'Powder, For Suspension',
+      true,
+      'a form cased another way',
+    ],
+    [
+      'METHYLPHENIDATE',
+      'Methylphenidate Film, Extended Release',
+      'Film, Extended Release',
+      true,
+      '',
+    ],
+    [
+      'alcohol',
+      'Dehydrated Alcohol Injection, Solution',
+      'Injection',
+      true,
+      'a key inside the name',
+    ],
+    ['bendamustine', 'Bendamustine Hydrochloride Injection, Solution', 'Injection', true, ''],
+    // Combinations and premixes.
+    ['hydrochlorothiazide', 'Quinapril/Hydrochlorothiazide Tablet', 'Tablet', false, 'a slash'],
+    [
+      'epinephrine',
+      'Epinephrine Bitartrate, Lidocaine Hydrochloride Injection',
+      'Injection',
+      false,
+      'a comma, the key opening the name',
+    ],
+    [
+      'memantine',
+      'Donepezil Hydrochloride; Memantine Hydrochloride Capsule, Extended Release',
+      'Capsule, Extended Release',
+      false,
+      'a semicolon',
+    ],
+    ['belladonna', 'Belladonna and Opium Suppository', 'Suppository', false, 'and'],
+    ['dextrose', 'Cefazolin in Dextrose Injection', 'Injection', false, 'a diluent'],
+    ['cefazolin', 'Cefazolin in Dextrose Injection', 'Injection', false, 'the drug in a diluent'],
+    ['iron', 'Iron with Vitamin C Tablet', 'Tablet', false, 'with'],
+    ['vitamin c', 'Iron+Vitamin C Tablet', 'Tablet', false, 'a plus sign'],
+    [
+      'sodium chloride',
+      'Calcium Chloride; Dextrose; Magnesium Chloride; Sodium Chloride; Sodium Lactate Intraperitoneal Injection, Solution',
+      'Solution',
+      false,
+      'a form word that is not the first of the form',
+    ],
+    [
+      'insulin lispro',
+      'Insulin Lispro Protamine and Insulin Lispro Injection',
+      'Injection',
+      false,
+      '',
+    ],
+    // `and`, `with`, `in` are words, never letters inside one.
+    ['pindolol', 'Pindolol Tablet', 'Tablet', true, 'in inside a word'],
+    ['candesartan', 'Candesartan Tablet', 'Tablet', true, 'and inside a word'],
+    // No usable dosage form: the whole name is read.
+    [
+      'hydrocortisone',
+      'Ciprofloxacin Hydrochloride and Hydrocortisone Otic Suspension/Drops',
+      undefined,
+      false,
+      'no dosage_form, a combination',
+    ],
+    [
+      'rivaroxaban',
+      'Rivaroxaban For Suspension',
+      undefined,
+      true,
+      'no dosage_form, one ingredient',
+    ],
+    [
+      'metformin',
+      'Metformin Tablet, Extended Release',
+      undefined,
+      false,
+      'no dosage_form, a comma',
+    ],
+    ['metformin', 'Metformin Tablet, Extended Release', '', false, 'an empty dosage_form'],
+    ['metformin', 'Metformin Tablet, Extended Release', 'Capsule', false, 'a form not in the name'],
+    ['a', 'Tablet A, B', 'Tablet', false, 'a form that opens the name'],
+    ['tab', 'Tab, Chew Tablet', 'Tab', false, 'a form opening the name, again as a longer word'],
+    ['x', 'X Tablets, Y Tablet', 'Tablet', false, 'the form as a whole word only'],
+    ['x', 'X (Tablet), Coated', '(Tablet)', true, 'pattern characters in the form are literal'],
+    // The key and the name need not open alike, and either may be the longer.
+    ['water', 'Sterile Water Injection', 'Injection', true, 'a name longer than the key'],
+    ['glargine', 'Insulin Glargine-aglr Injection', 'Injection', true, 'a hyphen ends a word'],
+    ['semaglutide', 'Semaglutide Tablet', 'Tablet', true, 'the name itself'],
+    ['AZITHROMYCIN DIHYDRATE', 'Azithromycin Tablet', 'Tablet', true, 'a key longer than the name'],
+    [
+      'LIDOCAINE HYDROCHLORIDE ANHYDROUS',
+      'Lidocaine Hydrochloride Injection',
+      'Injection',
+      true,
+      '',
+    ],
+    [
+      'STERILE WATER FOR INJECTION',
+      'Sterile Water Injection',
+      'Injection',
+      true,
+      'a form in the key',
+    ],
+    ['ORAL SEMAGLUTIDE', 'Semaglutide Tablet', 'Tablet', true, 'the name closing the key'],
+    [
+      'SODIUM HYDROCHLORIDE LIDOCAINE',
+      'Lidocaine Hydrochloride Injection',
+      'Injection',
+      false,
+      'order',
+    ],
+    ['dextrose', 'Dextrose, Injection', 'Injection', true, 'a comma that leads into the form'],
+    // Another ingredient, matched through the linked label's name.
+    ['dextrose', 'Clindamycin Phosphate Injection', 'Injection', false, 'another drug'],
+    [
+      'amphetamine',
+      'Dextroamphetamine Transdermal System',
+      'Transdermal System',
+      false,
+      'a part word',
+    ],
+    ['rifampicin', 'Rifampin Injection', 'Injection', false, 'another spelling'],
+    ['epinephrine', undefined, 'Injection', false, 'no generic_name'],
+    ['---', 'Epinephrine Injection', 'Injection', false, 'a key with no words'],
+  ] as const)('%j in %j (form %j): %s %s', (key, generic_name, dosage_form, alone, _why) => {
+    expect(isIngredientAlone({ generic_name, dosage_form }, key)).toBe(alone);
   });
 });
 

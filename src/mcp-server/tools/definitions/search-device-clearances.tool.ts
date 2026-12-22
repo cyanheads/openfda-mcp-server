@@ -43,6 +43,7 @@ import {
   pageLimitBy,
   pageMetaOutput,
   paginationLimitReachedError,
+  queryTooLongError,
   rateLimitedError,
   resolvePageSize,
   searchNoticeField,
@@ -172,12 +173,12 @@ const CLASSIFICATION_CANVAS_SCHEMA = stagedColumns([
 ]);
 
 /**
- * The 510(k) and PMA no-match hint, one sentence true on both: `device/510k`
- * matches `advisory_committee_description` only as its whole Title Case value,
- * while `device/pma` matches any case or word of it.
+ * The 510(k) and PMA no-match hint: `device/510k` matches
+ * `advisory_committee_description` only as its whole value, while `device/pma`
+ * matches any word of it.
  */
 const CLEARANCES_EMPTY_HINT =
-  'No matching device clearances found. Try broadening the search — use applicant, product_code, advisory_committee_description, or openfda.device_name fields. advisory_committee_description is stored Title Case (advisory_committee_description:"Cardiovascular"); 510(k) matches only the whole value in that case.';
+  'No matching device clearances found. Try broadening the search — use applicant, product_code, advisory_committee_description, or openfda.device_name fields. On 510(k), advisory_committee_description matches only the whole value, e.g. advisory_committee_description:"Cardiovascular".';
 
 /**
  * What each `pathway` reads: the endpoint; the keys that tell its records apart,
@@ -308,6 +309,7 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
     canvasCapacityExhaustedError,
     rateLimitedError,
     upstreamError,
+    queryTooLongError,
     malformedSearchError,
     {
       reason: 'query_error',
@@ -326,7 +328,7 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
     assertSkipWithinCeiling(input.skip, ctx);
 
     const pathway = PATHWAYS[input.pathway];
-    const { search, foldNotice } = prepareSearch(pathway.endpoint, input.search, ctx);
+    const { search, searchNotice } = prepareSearch(pathway.endpoint, input.search, ctx);
     const size = resolvePageSize(input.limit, pathway.endpoint, ctx);
     const query: CursorQuery = {
       endpoint: pathway.endpoint,
@@ -364,7 +366,8 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
       const staged = canvasResult(spill);
       enrichSearchPage(ctx, {
         blankSearch: hasBlankSearch(input),
-        foldNotice,
+        include: input.include,
+        searchNotice,
         query,
         page: staged,
         size,
@@ -400,7 +403,8 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
 
     enrichSearchPage(ctx, {
       blankSearch: hasBlankSearch(input),
-      foldNotice,
+      include: input.include,
+      searchNotice,
       query,
       page,
       size,

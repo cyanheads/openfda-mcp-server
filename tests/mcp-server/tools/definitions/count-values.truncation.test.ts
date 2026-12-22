@@ -786,9 +786,9 @@ describe('openfda_count_values — interval rollups (#122)', () => {
     expect(structured.interval).toBe('month');
     expect(structured.truncated).toBeUndefined();
     expect(structured.truncationCeiling).toBeUndefined();
-    // Fixture ends on 2026-10 with last_updated 2026-10-24, so only the #150 partial-period note applies.
+    // One bucket on the 15th of each month, 2026-10 included, with last_updated 2026-10-24: only the partial-period note applies.
     expect(structured.notice).toBe(
-      '2026-10 holds records only through the 2026-10-24 update, so its count is partial.',
+      'The newest 2026-10 record counted is dated 2026-10-15 (dataset updated 2026-10-24), so its count is partial.',
     );
     expect(textOfResult(result)).not.toMatch(/1000-term maximum|cannot show|truncat/i);
   });
@@ -952,6 +952,7 @@ describe('openfda_count_values — empty periods in an interval rollup (#133)', 
       ],
       interval: 'quarter',
       termCount: 5,
+      effectiveQuery: SEMAGLUTIDE_SEARCH,
     });
     expect(textOf(result.content, 0)).toBe(
       body('**5 terms** (total occurrences: 14) | Interval: quarter | Data updated: 2026-10-28', [
@@ -981,6 +982,7 @@ describe('openfda_count_values — empty periods in an interval rollup (#133)', 
       ],
       interval: 'quarter',
       termCount: 4,
+      effectiveQuery: SEMAGLUTIDE_SEARCH,
       truncated: true,
       shown: 4,
       cap: 4,
@@ -1143,13 +1145,15 @@ describe('openfda_count_values — empty periods in an interval rollup (#133)', 
       ]),
     });
 
-    const result = await run({ search: 'receivedate:[20180101 TO 20221231]', interval: 'year' });
+    const search = 'receivedate:[20180101 TO 20221231]';
+    const result = await run({ search, interval: 'year' });
 
     expect(result.structuredContent).toEqual({
       meta: { lastUpdated: '2026-10-28' },
       results: [{ term: '2020', count: 5 }],
       interval: 'year',
       termCount: 1,
+      effectiveQuery: search,
     });
   });
 
@@ -1424,7 +1428,7 @@ describe('openfda_count_values — window notices past the real series', () => {
     const result = await run({ interval: 'month', limit: 6 });
 
     expect((result.structuredContent as unknown as CountStructured).notice).toBe(
-      'Showing the most recent 6 months of the 24 months counted. Raise limit (max 1000) or narrow search to at most 6 months to list every one. 2026-12 holds records only through the 2026-12-05 update, so its count is partial.',
+      'Showing the most recent 6 months of the 24 months counted. Raise limit (max 1000) or narrow search to at most 6 months to list every one. The newest 2026-12 record counted is dated 2026-12-05 (dataset updated 2026-12-05), so its count is partial.',
     );
   });
 
@@ -1463,7 +1467,7 @@ describe('openfda_count_values — window notices past the real series', () => {
     const result = await run({ interval: 'year', limit: 100 });
 
     expect((result.structuredContent as unknown as CountStructured).notice).toBe(
-      'Showing the most recent 100 years of the 1017 years counted. Narrow search to at most 100 years to list every one. 2026 holds records only through the 2026-12-05 update, so its count is partial.',
+      'Showing the most recent 100 years of the 1017 years counted. Narrow search to at most 100 years to list every one. The newest 2026 record counted is dated 2026-01-01 (dataset updated 2026-12-05), so its count is partial.',
     );
   });
 

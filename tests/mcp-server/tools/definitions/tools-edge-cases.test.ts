@@ -1263,6 +1263,62 @@ describe('search delimiter precheck (#38)', () => {
     );
   });
 
+  // #153, #154: one query, rewritten and explained the same on every tool that takes a search.
+  describe('how openFDA reads the search', () => {
+    const search = 'a:"x" or b:"y" and c:"z"';
+    const sent = 'a:"x" OR b:"y" AND c:"z"';
+    const notice =
+      'openFDA gives AND and OR no precedence: here `b:"y"` and `c:"z"` are required, and `a:"x"` is ignored. Write `(a:"x" OR b:"y") AND c:"z"` or `a:"x" OR (b:"y" AND c:"z")`.';
+
+    it.each([
+      ['openfda_search_recalls', searchRecallsTool, { category: 'food' }, 1],
+      ['openfda_search_recalls, no match', searchRecallsTool, { category: 'food' }, 0],
+      ['openfda_get_drug_label', getDrugLabelTool, {}, 1],
+      ['openfda_get_drug_label, no match', getDrugLabelTool, {}, 0],
+      ['openfda_count_values', countValuesTool, { endpoint: 'drug/event', count: 'serious' }, 1],
+      [
+        'openfda_count_values, no match',
+        countValuesTool,
+        { endpoint: 'drug/event', count: 'serious' },
+        0,
+      ],
+    ])('reaches both surfaces on %s', async (label, tool, input, total) => {
+      const record = label.startsWith('openfda_count') ? { term: '1', count: 1 } : { id: '1' };
+      mockQuery.mockResolvedValue({
+        meta: { total, skip: 0, limit: 5, lastUpdated: '2026-12-17' },
+        results: total === 0 ? [] : [record],
+      });
+      const result = await runToolContract(
+        tool as typeof searchRecallsTool,
+        {
+          ...input,
+          search,
+        } as never,
+      );
+
+      expect(result.isError).toBeFalsy();
+      expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({ search: sent });
+      expect((result.structuredContent as { notice?: string }).notice).toContain(notice);
+      expect(textOfResult(result)).toContain(notice);
+    });
+
+    it('fails a value with no letter or digit before the request, on both surfaces', async () => {
+      const result = await runToolContract(searchRecallsTool, {
+        category: 'food',
+        search: 'recalling_firm:"..."',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'malformed_search' } },
+      });
+      const { error } = result.structuredContent as { error: { message: string } };
+      expect(error.message).toContain('match punctuation as stored on recalling_firm.exact');
+      expect(textOfResult(result)).toContain('a value with no letter or digit');
+      expect(mockQuery).not.toHaveBeenCalled();
+    });
+  });
+
   it('adds uncataloged slash-date hint on empty drug/label and count-values results (#145)', async () => {
     mockQuery.mockResolvedValue({
       meta: { total: 0, skip: 0, limit: 5, lastUpdated: '2026-12-17' },
@@ -1299,13 +1355,13 @@ describe('search delimiter precheck (#38)', () => {
       reason: 'malformed_search',
       recovery: {
         hint: expect.stringContaining(
-          'replace the character the message names as the message says',
+          'replace the character or value the message names as the message says',
         ),
       },
     });
     const text = textOf(result.content as never);
     expect(text).toContain('holds ";" at position 20');
-    expect(text).toContain('replace the character the message names as the message says');
+    expect(text).toContain('replace the character or value the message names as the message says');
     expect(mockQuery).not.toHaveBeenCalled();
   });
 
@@ -1561,6 +1617,7 @@ describe('record headings and list items stay on one line (#67)', () => {
               total: 1,
               seriousCount: 0,
               topReactions: [{ term: 'NAUSEA\n- x', count: 1 }],
+              last_updated: null,
             },
             recalls: [
               {
@@ -1603,6 +1660,7 @@ describe('record headings and list items stay on one line (#67)', () => {
               spl_set_id: 'set\r> x',
             },
             label: {
+              effective_time: '20240423\n# x',
               indications: 'For pain.\n\n### Warnings forged',
               warnings: 'Reye syndrome.\n- x',
               dosage: '1 tablet\n1. x',
@@ -1614,6 +1672,7 @@ describe('record headings and list items stay on one line (#67)', () => {
                 { term: '# NAUSEA', count: 2 },
                 { term: '1. VOMITING', count: 1 },
               ],
+              last_updated: '2026-10-28\n- x',
             },
             recalls: [],
             recalls_total: 0,
@@ -1631,8 +1690,11 @@ describe('record headings and list items stay on one line (#67)', () => {
               status: 'Current\n- x',
               availability: 'Limited\n> x',
               product: 'BAYER\n# x',
+              generic_name: 'Aspirin Tablet\n# x',
               company: 'Bayer AG\r\n- x',
               presentation: 'Bayer, Tablet\n1. x',
+              initial_posting_date: '06/03/2026\n> x',
+              update_date: '06/04/2026\r\n# x',
               namesInput: true,
               total: 2,
               statusCounts: [{ status: 'Current\n# x', count: 2 }],
@@ -1645,9 +1707,11 @@ describe('record headings and list items stay on one line (#67)', () => {
         '**Generic name:** ASPIRIN - x',
         '**Manufacturer:** Bayer # x | **Application number:** NDA2 - x | **Original packager:** yes',
         '**SPL set ID:** set > x',
+        '**Effective date:** 20240423 # x',
         '**Indications:** For pain.  ### Warnings forged',
         '**Warnings:** Reye syndrome. - x',
         '**Dosage:** 1 tablet 1. x',
+        '**Total reports:** 2 | **Serious count:** 1 | **Data updated:** 2026-10-28 - x',
         '- \\# NAUSEA: 2',
         '- 1\\. VOMITING: 1',
         '**Application number:** NDA1 | **Sponsor:** BAYER # x | **Marketing status:** OTC',
@@ -1657,7 +1721,9 @@ describe('record headings and list items stay on one line (#67)', () => {
         '**Status:** Current - x',
         '**Availability:** Limited > x',
         '**Product:** BAYER # x | **Company:** Bayer AG - x',
+        '**Generic name:** Aspirin Tablet # x',
         '**Presentation:** Bayer, Tablet 1. x',
+        '**Initial posting date:** 06/03/2026 > x | **Update date:** 06/04/2026 # x',
         '**Records:** 2 — by status: Current # x 2',
       ],
     ],

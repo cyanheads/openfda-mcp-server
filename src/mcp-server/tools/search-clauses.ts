@@ -9,6 +9,7 @@
  * @module mcp-server/tools/search-clauses
  */
 
+import type { Comparison } from '@/mcp-server/tools/field-catalog.js';
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
 
 /* --- public shapes --- */
@@ -28,7 +29,8 @@ interface RangeBound {
 /**
  * A field clause's value as written. For a quoted phrase the span covers the
  * characters between the quotes (to the end of the string when the phrase is
- * never closed). A range lists its bounds in order, `TO` left out. A
+ * never closed). A range lists its bounds in order, `TO` left out; a comparator
+ * (`>=5`) is a range with one bound, `open` naming the side without one. A
  * `field:( … )` group spans the text inside its parentheses.
  */
 type ClauseValue =
@@ -37,6 +39,7 @@ type ClauseValue =
       readonly bounds: readonly RangeBound[];
       readonly kind: 'range';
       readonly lowerInclusive: boolean;
+      readonly open?: 'lower' | 'upper';
       readonly upperInclusive: boolean;
     }
   | { readonly kind: 'regexp'; readonly span: SourceSpan }
@@ -56,10 +59,12 @@ type Modifier = 'required' | 'prohibited' | undefined;
 /** The conjunction written before an operand (`AND`/`&&` or `OR`/`||`), if any. */
 type Connector = 'and' | 'or' | undefined;
 
-interface Operand {
+export interface Operand {
   readonly connector: Connector;
   readonly modifier: Modifier;
   readonly node: QueryNode;
+  /** The operand as written, its `field:` and delimiters included and its connector and modifier left out. */
+  readonly span: SourceSpan;
 }
 
 /**
@@ -67,6 +72,8 @@ interface Operand {
  * `field:( … )` group, which Lucene reads against that group's field.
  */
 interface ClauseNode {
+  /** True for an explicit `field:value`, false for a value read against its group's field. */
+  readonly explicit: boolean;
   /** The field path as written, `.exact` kept. */
   readonly field: string;
   readonly kind: 'clause';
@@ -76,25 +83,30 @@ interface ClauseNode {
 }
 
 /** A parenthesized group. `field` is set on a `field:( … )` group and inherited by groups inside it. */
-interface GroupNode {
+export interface GroupNode {
+  /** The characters between its parentheses, or the whole string for the root. */
+  readonly content: SourceSpan;
   readonly depth: number;
   readonly field: string | undefined;
   readonly kind: 'group';
   readonly operands: Operand[];
 }
 
-/** A value on the default field (no `field:` prefix): it names no field. */
+/** A value on the default field (no `field:` prefix): it names no field, and openFDA looks for it in every one. */
 interface BareNode {
   readonly kind: 'bare';
+  readonly value: ClauseValue;
 }
 
 type QueryNode = ClauseNode | GroupNode | BareNode;
 
-interface ParsedSearch {
+export interface ParsedSearch {
   /** Every clause node in source order, bare values inside `field:( … )` groups included. */
   readonly clauseNodes: readonly ClauseNode[];
   /** The explicit `field:` clauses in source order — what {@link scanFieldClauses} returns. */
   readonly fieldClauses: readonly FieldClause[];
+  /** Every group in source order, a group before the ones inside it, the root first. */
+  readonly groups: readonly GroupNode[];
   readonly root: GroupNode;
 }
 
@@ -167,6 +179,9 @@ function termEnd(search: string, from: number): number {
   }
   return Math.min(i, search.length);
 }
+
+/** Words Lucene reads as operators when bare and uppercase. */
+export const UPPERCASE_OPERATORS: ReadonlySet<string> = new Set(['AND', 'OR', 'NOT', 'TO']);
 
 /** Lucene lexes these as operators wherever they stand alone, even right after a `field:`. */
 const OPERATOR_WORDS = new Set(['AND', '&&', 'OR', '||', 'NOT']);
@@ -243,6 +258,31 @@ function readRange(search: string, at: number): Delimited {
   };
 }
 
+/**
+ * An unquoted value on a field. openFDA reads `>5`, `>=5`, `<5`, and `<=5` as a
+ * range with one bound. A comparator stays a term with nothing to compare after
+ * it, or with a wildcard, which openFDA matches as a prefix.
+ */
+function readFieldTerm(search: string, span: SourceSpan): ClauseValue {
+  const { start, end } = span;
+  const isLower = search[start] === '>';
+  if (
+    !(isLower || search[start] === '<') ||
+    !/[A-Za-z0-9]/.test(search.slice(start, end)) ||
+    delimiterAt(search, start, end, '*?') < end
+  ) {
+    return { kind: 'term', quoted: false, span };
+  }
+  const inclusive = search[start + 1] === '=';
+  return {
+    kind: 'range',
+    bounds: [{ quoted: false, span: { start: start + (inclusive ? 2 : 1), end } }],
+    lowerInclusive: !isLower || inclusive,
+    open: isLower ? 'upper' : 'lower',
+    upperInclusive: isLower || inclusive,
+  };
+}
+
 /** The phrase, range, or regular expression opened at `at`, if one opens there. */
 function readDelimited(search: string, at: number): Delimited | undefined {
   const char = search[at];
@@ -266,10 +306,11 @@ function leafOf(search: string, field: string, value: ClauseValue): string {
 /** An open group during the scan, with the conjunction and modifier pending for its next operand. */
 interface Frame {
   connector: Connector;
-  /** The content span of a `field:( … )` group, closed when its `)` is reached. */
-  readonly fieldSpan?: { end: number; start: number };
+  /** The group's content and operand spans, closed when its `)` is reached. */
+  readonly content: { end: number; start: number };
   readonly group: GroupNode;
   modifier: Modifier;
+  readonly span: { end: number; start: number };
 }
 
 /**
@@ -281,35 +322,65 @@ interface Frame {
  * Unbalanced input still yields a tree: a stray `)`, `]`, `}`, or `:` is
  * skipped, and an unclosed phrase, range, or group runs to the end.
  */
-function parseSearch(search: string): ParsedSearch {
-  const root: GroupNode = { kind: 'group', depth: 0, field: undefined, operands: [] };
-  const stack: Frame[] = [{ group: root, connector: undefined, modifier: undefined }];
+export function parseSearch(search: string): ParsedSearch {
+  const whole = { start: 0, end: search.length };
+  const root: GroupNode = {
+    kind: 'group',
+    content: whole,
+    depth: 0,
+    field: undefined,
+    operands: [],
+  };
+  const stack: Frame[] = [
+    { group: root, connector: undefined, content: whole, modifier: undefined, span: whole },
+  ];
+  const groups: GroupNode[] = [root];
   const fieldClauses: FieldClause[] = [];
   const clauseNodes: ClauseNode[] = [];
 
-  const push = (frame: Frame, node: QueryNode) => {
-    frame.group.operands.push({ connector: frame.connector, modifier: frame.modifier, node });
+  const push = (frame: Frame, node: QueryNode, span: SourceSpan) => {
+    const { connector, modifier } = frame;
+    frame.group.operands.push({ connector, modifier, node, span });
     frame.connector = undefined;
     frame.modifier = undefined;
   };
-  const pushValue = (frame: Frame, field: string | undefined, value: ClauseValue) => {
-    if (field === undefined) {
-      push(frame, { kind: 'bare' });
-      return;
-    }
-    const node: ClauseNode = { kind: 'clause', field, leaf: leafOf(search, field, value), value };
+  const pushClause = (
+    frame: Frame,
+    field: string,
+    explicit: boolean,
+    value: ClauseValue,
+    span: SourceSpan,
+  ) => {
+    const node: ClauseNode = {
+      kind: 'clause',
+      explicit,
+      field,
+      leaf: leafOf(search, field, value),
+      value,
+    };
     clauseNodes.push(node);
-    push(frame, node);
+    push(frame, node, span);
   };
-  const openGroup = (frame: Frame, field: string | undefined, fieldSpan?: Frame['fieldSpan']) => {
-    const group: GroupNode = { kind: 'group', depth: stack.length, field, operands: [] };
-    push(frame, group);
-    stack.push({
-      group,
-      connector: undefined,
-      modifier: undefined,
-      ...(fieldSpan ? { fieldSpan } : {}),
-    });
+  /** A value with no `field:` of its own, read against its group's field where it has one. */
+  const pushValue = (frame: Frame, value: ClauseValue, span: SourceSpan) => {
+    const { field } = frame.group;
+    if (field === undefined) push(frame, { kind: 'bare', value }, span);
+    else pushClause(frame, field, false, value, span);
+  };
+  /** Open the group whose operand starts at `start` and whose content starts at `contentStart`. */
+  const openGroup = (
+    frame: Frame,
+    field: string | undefined,
+    start: number,
+    contentStart: number,
+  ) => {
+    const content = { start: contentStart, end: search.length };
+    const span = { start, end: search.length };
+    const group: GroupNode = { kind: 'group', content, depth: stack.length, field, operands: [] };
+    groups.push(group);
+    push(frame, group, span);
+    stack.push({ group, connector: undefined, content, modifier: undefined, span });
+    return content;
   };
 
   let i = 0;
@@ -323,20 +394,21 @@ function parseSearch(search: string): ParsedSearch {
 
     const delimited = readDelimited(search, i);
     if (delimited) {
-      pushValue(frame, frame.group.field, delimited.value);
+      pushValue(frame, delimited.value, { start: i, end: delimited.next });
       i = delimited.next;
       continue;
     }
 
     switch (char) {
       case '(':
-        openGroup(frame, frame.group.field);
+        openGroup(frame, frame.group.field, i, i + 1);
         i += 1;
         continue;
       case ')': {
         if (stack.length > 1) {
           const closed = stack.pop() as Frame;
-          if (closed.fieldSpan) closed.fieldSpan.end = i;
+          closed.content.end = i;
+          closed.span.end = i + 1;
         }
         i += 1;
         continue;
@@ -372,11 +444,12 @@ function parseSearch(search: string): ParsedSearch {
       let colon = end;
       while (isSpace(search[colon])) colon += 1;
       if (search[colon] !== ':') {
-        pushValue(frame, frame.group.field, {
-          kind: 'term',
-          quoted: false,
-          span: { start: i, end },
-        });
+        const span = { start: i, end };
+        const value: ClauseValue =
+          frame.group.field === undefined
+            ? { kind: 'term', quoted: false, span }
+            : readFieldTerm(search, span);
+        pushValue(frame, value, span);
         i = end;
         continue;
       }
@@ -385,12 +458,11 @@ function parseSearch(search: string): ParsedSearch {
       const value = readDelimited(search, at);
       if (value) {
         fieldClauses.push({ field: text, value: value.value });
-        pushValue(frame, text, value.value);
+        pushClause(frame, text, true, value.value, { start: i, end: value.next });
         i = value.next;
       } else if (search[at] === '(') {
-        const span = { start: at + 1, end: search.length };
+        const span = openGroup(frame, text, i, at + 1);
         fieldClauses.push({ field: text, value: { kind: 'group', span } });
-        openGroup(frame, text, span);
         i = at + 1;
       } else {
         // `field:` with no value after it — or an operator word, which Lucene lexes as one — names nothing.
@@ -399,20 +471,16 @@ function parseSearch(search: string): ParsedSearch {
           i = at;
           continue;
         }
-        const term: ClauseValue = {
-          kind: 'term',
-          quoted: false,
-          span: { start: at, end: valueEnd },
-        };
+        const term = readFieldTerm(search, { start: at, end: valueEnd });
         fieldClauses.push({ field: text, value: term });
-        pushValue(frame, text, term);
+        pushClause(frame, text, true, term, { start: i, end: valueEnd });
         i = valueEnd;
       }
       continue;
     }
     i = end;
   }
-  return { root, fieldClauses, clauseNodes };
+  return { root, groups, fieldClauses, clauseNodes };
 }
 
 /* --- exports --- */
@@ -449,7 +517,7 @@ export function scanFieldClauses(search: string): FieldClause[] {
  * reads a clause or bare operand in its group's context; `exit` combines a
  * group's operand results, which arrive aligned with `group.operands`.
  */
-function foldGroups<C, R>(
+export function foldGroups<C, R>(
   root: GroupNode,
   rootContext: C,
   visit: {
@@ -483,7 +551,7 @@ function foldGroups<C, R>(
 }
 
 /** How Lucene's boolean query holds an operand: required, prohibited, or optional. */
-type Occur = 'must' | 'must_not' | 'should';
+export type Occur = 'must' | 'must_not' | 'should';
 
 /**
  * Each operand's occur, as Lucene's classic parser assigns it with OR as the
@@ -491,7 +559,7 @@ type Occur = 'must' | 'must_not' | 'should';
  * operands on both sides of it, unless one is prohibited; anything else is
  * optional.
  */
-function occursOf(operands: readonly Operand[]): Occur[] {
+export function occursOf(operands: readonly Pick<Operand, 'connector' | 'modifier'>[]): Occur[] {
   const occurs: Occur[] = [];
   for (const { connector, modifier } of operands) {
     if (connector === 'and' && occurs[occurs.length - 1] === 'should') {
@@ -540,15 +608,18 @@ function deepestArray(leaf: string, arrayPaths: readonly string[]): string | und
   return deepest;
 }
 
+/** Whether an even (0) or odd (1) number of negations stands over a clause or a group. */
+type Parity = 0 | 1;
+
 /**
- * For each array path, up to two distinct fields under it for each negation
- * parity (index 0 even, 1 odd). Two per side is enough to find a pair on
+ * For each array path, up to two distinct fields under it for each parity of
+ * the negations over their clauses. Two per side is enough to find a pair on
  * different fields whenever one exists, so a group's summary stays bounded by
  * the number of array paths, whatever the size of its subtree.
  */
 type Summary = Map<string, [string[], string[]]>;
 
-function addLeaf(summary: Summary, array: string, parity: 0 | 1, leaf: string): void {
+function addLeaf(summary: Summary, array: string, parity: Parity, leaf: string): void {
   let sides = summary.get(array);
   if (!sides) {
     sides = [[], []];
@@ -566,23 +637,15 @@ function mergeSummary(target: Summary, source: Summary): void {
   }
 }
 
-/**
- * A field from `earlier` and a different one from `later`, at least one of
- * them positive — its parity equal to `parity`, the group's own.
- */
+/** A field from `earlier` and a different one from `later`, both at `parity`. */
 function differentFields(
   earlier: [string[], string[]],
   later: [string[], string[]],
-  parity: 0 | 1,
+  parity: Parity,
 ): [string, string] | undefined {
-  for (const a of [0, 1] as const) {
-    for (const b of [0, 1] as const) {
-      if (a !== parity && b !== parity) continue;
-      for (const first of earlier[a]) {
-        const second = later[b].find((leaf) => leaf !== first);
-        if (second !== undefined) return [first, second];
-      }
-    }
+  for (const first of earlier[parity]) {
+    const second = later[parity].find((leaf) => leaf !== first);
+    if (second !== undefined) return [first, second];
   }
   return;
 }
@@ -590,6 +653,8 @@ function differentFields(
 /** A pair of fields under one array conjoined at `group`, their lowest common group. */
 interface Tie {
   readonly array: string;
+  /** Whether the negations over `group` exclude the records that meet it. */
+  readonly excluded: boolean;
   readonly fields: readonly [string, string];
   readonly group: GroupNode;
 }
@@ -598,25 +663,30 @@ interface Tie {
  * Every conjoined pair of clauses on different fields under one listed array,
  * at most one per array per group. A pair counts at its lowest common group
  * when both sides are operands that group holds on every match
- * ({@link heldOnEveryMatch}); at least one side must be a positive clause
- * relative to that group. The cross-operand check at each group
- * compares bounded summaries ({@link Summary}), so the walk is linear in the
- * number of clauses times the number of array paths.
+ * ({@link heldOnEveryMatch}) and both clauses are positive within it, so as
+ * many negations stand over them as over the group. openFDA reads a prohibited
+ * clause, and `_missing_`, against every entry of the record at once, so the
+ * entry meeting a positive clause meets those too and nothing can split. An
+ * excluded group's pair splits as well: different entries that meet it drop the
+ * record. The cross-operand check at each group compares bounded summaries
+ * ({@link Summary}), so the walk is linear in the number of clauses times the
+ * number of array paths.
  */
 function findTies(root: GroupNode, arrayPaths: readonly string[]): Tie[] {
   const ties: Tie[] = [];
+
   const negated = (operand: Operand) => (operand.modifier === 'prohibited' ? 1 : 0);
 
-  // A group's context is its negation parity from the root, its own modifier included.
-  foldGroups<0 | 1, Summary>(root, 0, {
-    enter: (operand, _group, parent) => (parent ^ negated(operand)) as 0 | 1,
+  // A group's context is the parity of the negations over it, its own modifier included.
+  foldGroups<Parity, Summary>(root, 0, {
+    enter: (operand, _group, parent) => (parent ^ negated(operand)) as Parity,
     leaf: (operand, parity) => {
       const summary: Summary = new Map();
-      if (operand.node.kind !== 'clause') return summary;
-      const own = (parity ^ negated(operand)) as 0 | 1;
+      const { node } = operand;
+      if (node.kind !== 'clause') return summary;
+      const own = (parity ^ negated(operand) ^ (node.field === '_missing_' ? 1 : 0)) as Parity;
       for (const array of arrayPaths) {
-        if (operand.node.leaf.startsWith(`${array}.`))
-          addLeaf(summary, array, own, operand.node.leaf);
+        if (node.leaf.startsWith(`${array}.`)) addLeaf(summary, array, own, node.leaf);
       }
       return summary;
     },
@@ -627,13 +697,13 @@ function findTies(root: GroupNode, arrayPaths: readonly string[]): Tie[] {
       const fired = new Set<string>();
       results.forEach((summary, index) => {
         if (held[index]) {
-          for (const [array, sides] of summary) {
+          for (const [array, later] of summary) {
             const earlier = seen.get(array);
             if (!earlier || fired.has(array)) continue;
-            const fields = differentFields(earlier, sides, parity);
+            const fields = differentFields(earlier, later, parity);
             if (fields) {
               fired.add(array);
-              ties.push({ array, fields, group });
+              ties.push({ array, excluded: parity === 1, fields, group });
             }
           }
           mergeSummary(seen, summary);
@@ -644,6 +714,45 @@ function findTies(root: GroupNode, arrayPaths: readonly string[]): Tie[] {
     },
   });
   return ties;
+}
+
+/** The clauses under `node` when each asks for a value to be present: none prohibited, none `_missing_`. */
+function positiveClauses(node: QueryNode): ClauseNode[] {
+  const clauses: ClauseNode[] = [];
+  const pending: QueryNode[] = [node];
+  while (pending.length > 0) {
+    const next = pending.pop() as QueryNode;
+    if (next.kind === 'clause') {
+      if (next.field === '_missing_') return [];
+      clauses.push(next);
+    } else if (next.kind === 'group') {
+      for (const operand of next.operands) {
+        if (operand.modifier === 'prohibited') return [];
+        pending.push(operand.node);
+      }
+    }
+  }
+  return clauses;
+}
+
+/**
+ * The clauses that no entry of a matched record meets, for a `tied` group every
+ * match satisfies: those of each prohibited operand on the way from the root,
+ * which openFDA tests against the whole record. The filter leaves them out,
+ * since its wider comparison could only drop an entry openFDA let through. An
+ * operand holding a negation of its own stays in, because an entry can fail it.
+ */
+function unmetClauses(root: GroupNode, tied: GroupNode): ReadonlySet<ClauseNode> {
+  const unmet = new Set<ClauseNode>();
+  const held = [root];
+  for (const group of held) {
+    const holds = heldOnEveryMatch(occursOf(group.operands));
+    group.operands.forEach(({ modifier, node }, index) => {
+      if (modifier === 'prohibited') for (const clause of positiveClauses(node)) unmet.add(clause);
+      else if (holds[index] && node.kind === 'group') held.push(node);
+    });
+  }
+  return held.includes(tied) ? unmet : new Set();
 }
 
 /* --- the per-element SQL filter --- */
@@ -658,16 +767,16 @@ interface ArrayLevel {
 }
 
 /**
- * SQL text as nested fragments, joined once by {@link renderSql}: each group
+ * Text as nested fragments, joined once by {@link joinFragments}: each group
  * wraps its operands' text without copying it, so a deeply nested query costs
  * no more to render than a flat one.
  */
-type Sql = string | readonly Sql[];
+export type Fragments = string | readonly Fragments[];
 
 /** A SQL condition. `enclosed` when it can be negated without parentheses (an EXISTS, or a parenthesized list). */
 interface Condition {
   readonly enclosed: boolean;
-  readonly sql: Sql;
+  readonly sql: Fragments;
 }
 
 /**
@@ -681,18 +790,18 @@ interface Translation {
   readonly parts: readonly Condition[];
 }
 
-function renderSql(sql: Sql): string {
+export function joinFragments(text: Fragments): string {
   const out: string[] = [];
-  const pending: Sql[] = [sql];
+  const pending: Fragments[] = [text];
   while (pending.length > 0) {
-    const next = pending.pop() as Sql;
+    const next = pending.pop() as Fragments;
     if (typeof next === 'string') out.push(next);
-    else for (let i = next.length - 1; i >= 0; i -= 1) pending.push(next[i] as Sql);
+    else for (let i = next.length - 1; i >= 0; i -= 1) pending.push(next[i] as Fragments);
   }
   return out.join('');
 }
 
-const joined = (conditions: readonly Condition[], operator: string): Sql[] =>
+const joined = (conditions: readonly Condition[], operator: string): Fragments[] =>
   conditions.flatMap((condition, index) =>
     index === 0 ? [condition.sql] : [operator, condition.sql],
   );
@@ -705,9 +814,10 @@ const any = (conditions: readonly Condition[]): Condition =>
   conditions.length === 1
     ? (conditions[0] as Condition)
     : { enclosed: true, sql: ['(', joined(conditions, ' OR '), ')'] };
+/** Keeps an element that lacks the field: SQL's `NOT` of the null its comparison gives would drop it. */
 const not = (condition: Condition): Condition => ({
   enclosed: false,
-  sql: condition.enclosed ? ['NOT ', condition.sql] : ['NOT (', condition.sql, ')'],
+  sql: condition.enclosed ? [condition.sql, ' IS NOT TRUE'] : ['(', condition.sql, ') IS NOT TRUE'],
 });
 const plain = (sql: string): Condition => ({ enclosed: false, sql });
 
@@ -729,28 +839,51 @@ function likePattern(term: string): string {
   return pattern;
 }
 
+/**
+ * A LIKE pattern holding `pattern`'s words in order, whatever stands around and
+ * between them: openFDA compares words, so `"stretcher wheeled"` matches a stored
+ * `STRETCHER, WHEELED`.
+ */
+const wordsPattern = (pattern: string) =>
+  `%${pattern}%`.replace(/[^A-Za-z0-9%_]+/g, '%').replace(/%{2,}/g, '%');
+
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
+
+/** openFDA reads this as the same day as `YYYYMMDD`, the form nearly every date inside an array is stored in. */
+const DASHED_DAY = /^\d{4}-\d{2}-\d{2}$/;
+const DAY = /^\d{8}$/;
+
+/**
+ * A stored date as `YYYYMMDD` text, which sorts by day. Animal reports store
+ * some without the day or month (`2022-01`, `2022`), and openFDA reads each as
+ * the first day it covers.
+ */
+const storedDay = (value: string) => `rpad(replace(${value}, '-', ''), 8, '01')`;
 
 /**
  * The condition one clause puts on an element at `level`, or undefined when it
  * cannot be stated per element — a regular expression, a range with a bound
- * that is not a number (date math included), or a wildcard field name.
+ * that is neither a number nor a day, a value on a date field that is no day
+ * (date math, an epoch time, a date-time), or a wildcard field name.
  *
- * Every condition is a relaxation of openFDA's own match, never a tightening,
- * so the filter can only keep a record that openFDA's per-record answer also
- * kept: every term or phrase — `.exact` included — is a case-insensitive
- * substring match (`ILIKE`), because openFDA matches `.exact` fields such as
- * `patient.reaction.reactionmeddrapt.exact` case-insensitively while storing
- * Title Case, and a stored value can hold more words than the query or be a
- * list of strings; a numeric range compares numerically; `_exists_`/`_missing_`
- * test for a value. A `%` or `_` in a value stays as written, so it matches as
- * a SQL wildcard, wider than the literal character and in keeping with that
- * relaxation.
+ * Each condition is at least as wide as openFDA's own match, so a required
+ * clause never drops an element openFDA would match, and a prohibited one drops
+ * whatever the wider condition matches. Every term or phrase is a
+ * case-insensitive substring match (`ILIKE`) on its words ({@link wordsPattern}),
+ * because a stored value can hold more words than the query, punctuate them
+ * another way, or be a list of strings. A value on an `.exact` form or a field
+ * openFDA matches whole (`comparison`) compares as written,
+ * in any case, since openFDA ignores case on some `.exact` fields
+ * (`patient.reaction.reactionmeddrapt.exact`). A day or a range of days on a
+ * date field compares by day, any other range numerically, and
+ * `_exists_`/`_missing_` test for a value. A `%` or `_` in a value stays as
+ * written, so it matches as a SQL wildcard, wider than the literal character.
  */
 function clauseCondition(
   search: string,
   node: ClauseNode,
   level: ArrayLevel,
+  comparison: (path: string) => Comparison,
 ): Condition | undefined {
   const path = node.leaf.slice(level.path.length + 1).split('.');
   if (path.some((key) => key.includes('*') || key.includes('?'))) return;
@@ -760,21 +893,37 @@ function clauseCondition(
   if (node.field === '_exists_') return plain(`${value} IS NOT NULL`);
   if (node.field === '_missing_') return plain(`${value} IS NULL`);
   const clause = node.value;
+  const undashed = (text: string) => (DASHED_DAY.test(text) ? text.replaceAll('-', '') : text);
+  const compared = comparison(node.leaf);
+  const date = compared === 'day';
   if (clause.kind === 'term') {
     const text = search.slice(clause.span.start, clause.span.end);
+    const day = undashed(text);
+    if (date && DAY.test(day)) return plain(`${storedDay(value)} = '${day}'`);
+    if (date && text !== '*') return;
     const pattern = clause.quoted ? unescaped(text) : likePattern(text);
-    return plain(`${value} ILIKE ${sqlString(`%${pattern}%`)}`);
+    const byWord = compared === 'words' && !node.field.endsWith('.exact');
+    return plain(`${value} ILIKE ${sqlString(byWord ? wordsPattern(pattern) : `%${pattern}%`)}`);
   }
-  if (clause.kind !== 'range' || clause.bounds.length !== 2) return;
-  const [lower, upper] = clause.bounds.map(({ quoted, span }) => {
+  if (clause.kind !== 'range' || clause.bounds.length !== (clause.open ? 1 : 2)) return;
+  const bounds = clause.bounds.map(({ quoted, span }) => {
     const text = search.slice(span.start, span.end);
-    return !quoted && text === '*' ? undefined : unescaped(text);
+    return !quoted && text === '*' ? undefined : unescaped(undashed(text));
   });
-  if ([lower, upper].some((bound) => bound !== undefined && !NUMBER.test(bound))) return;
-  const number = `TRY_CAST(${value} AS DOUBLE)`;
+  const [lower, upper] = clause.open === 'lower' ? [undefined, ...bounds] : bounds;
+  const every = (form: RegExp) =>
+    [lower, upper].every((bound) => bound === undefined || form.test(bound));
+  const byDay = date && every(DAY);
+  if (date ? !byDay : !every(NUMBER)) return;
+  const stored = byDay ? storedDay(value) : `TRY_CAST(${value} AS DOUBLE)`;
+  const literal = (bound: string) => (byDay ? `'${bound}'` : bound);
   const sides = [
-    lower === undefined ? undefined : `${number} ${clause.lowerInclusive ? '>=' : '>'} ${lower}`,
-    upper === undefined ? undefined : `${number} ${clause.upperInclusive ? '<=' : '<'} ${upper}`,
+    lower === undefined
+      ? undefined
+      : `${stored} ${clause.lowerInclusive ? '>=' : '>'} ${literal(lower)}`,
+    upper === undefined
+      ? undefined
+      : `${stored} ${clause.upperInclusive ? '<=' : '<'} ${literal(upper)}`,
   ].flatMap((side) => (side === undefined ? [] : [plain(side)]));
   return sides.length > 0 ? all(sides) : plain(`${value} IS NOT NULL`);
 }
@@ -819,7 +968,7 @@ function arrayLevels(top: string, arrayPaths: readonly string[]): Map<string, Ar
   return levels;
 }
 
-function existsOver(level: ArrayLevel, condition: Sql): Condition {
+function existsOver(level: ArrayLevel, condition: Fragments): Condition {
   return {
     enclosed: true,
     sql: [
@@ -835,10 +984,11 @@ function existsOver(level: ArrayLevel, condition: Sql): Condition {
  * `top`, keeping Lucene's boolean semantics ({@link occursOf}): required and
  * prohibited operands all hold, and optional ones count only in a group with
  * no required operand, where at least one must hold. A clause outside `top`
- * states nothing per element (the staged rows already met it), and an optional
- * operand that states nothing leaves its whole disjunction unstated — each step
- * a relaxation, so the filter never drops a record openFDA's answer would keep
- * and that has one element meeting every tied clause.
+ * states nothing per element (the staged rows already met it). Leaving it out
+ * relaxes a conjunction and tightens a disjunction, which then goes unstated
+ * whole. Under a negation it is the other way round. So each step relaxes the
+ * filter, and what it leaves out never costs a record that has one element
+ * meeting every tied clause.
  *
  * Required and prohibited operands under a nested array go into one EXISTS
  * over it when that ties anything — two or more of them, one required, not all
@@ -848,15 +998,18 @@ function existsOver(level: ArrayLevel, condition: Sql): Condition {
  *
  * `fields` lists the clauses' fields under `named`, the array the notice
  * names: `top` itself, or an array under it when `top` holds one entry per
- * record.
+ * record. A clause in `unmet` ({@link unmetClauses}) states nothing and names no field.
+ * `filter` is absent when no clause states anything about one element.
  */
 function tieFilter(
   search: string,
   group: GroupNode,
+  unmet: ReadonlySet<ClauseNode>,
   top: string,
   named: string,
   arrayPaths: readonly string[],
-): { fields: string[]; filter: string } {
+  comparison: (path: string) => Comparison,
+): { fields: string[]; filter?: string } {
   const levels = arrayLevels(top, arrayPaths);
   const inTop = [...levels.keys()];
   const levelOf = (path: string) => levels.get(path) as ArrayLevel;
@@ -937,31 +1090,48 @@ function tieFilter(
   });
 
   const fields = new Set<string>();
-  const result = foldGroups<ArrayLevel, Translation>(group, levelOf(top), {
+  /** The array level a group is read at, and whether the negations down to it exclude it. */
+  interface Reading {
+    readonly excluded: boolean;
+    readonly level: ArrayLevel;
+  }
+  const outer: Reading = { excluded: false, level: levelOf(top) };
+  const result = foldGroups<Reading, Translation>(group, outer, {
     // A subgroup whose clauses all sit under one deeper array is read at that array's level.
-    enter: (_operand, node, parent) => {
+    enter: (operand, node, { excluded, level }) => {
       const common = commonArray.get(node);
-      return levelOf(common !== undefined && within(common, parent.path) ? common : parent.path);
+      return {
+        excluded: excluded !== (operand.modifier === 'prohibited'),
+        level: common !== undefined && within(common, level.path) ? levelOf(common) : level,
+      };
     },
-    leaf: (operand, level) => {
+    leaf: (operand, { level }) => {
       const node = operand.node;
-      if (node.kind !== 'clause' || !node.leaf.startsWith(`${level.path}.`)) {
+      if (node.kind !== 'clause' || unmet.has(node) || !node.leaf.startsWith(`${level.path}.`)) {
         return { level: level.path, parts: [] };
       }
       if (within(node.leaf, named)) fields.add(node.leaf);
       const own = levelOf(deepestArray(node.leaf, inTop) as string);
-      const condition = clauseCondition(search, node, own);
+      if (node.field === '_missing_' && own.path !== level.path) {
+        // An element misses a field of its nested array when no nested entry holds it, one without the array included.
+        const held = clauseCondition(search, { ...node, field: '_exists_' }, own, comparison);
+        const parts = held
+          ? [not(lift({ condition: held, level: own.path, occur: 'must' }, level.path))]
+          : [];
+        return { level: level.path, leaf: node.leaf, parts };
+      }
+      const condition = clauseCondition(search, node, own, comparison);
       return { level: own.path, leaf: node.leaf, parts: condition ? [condition] : [] };
     },
-    exit: (node, level, results) => {
+    exit: (node, { excluded, level }, results) => {
       const occurs = occursOf(node.operands);
       const held: Item[] = [];
       const optional: Condition[] = [];
-      let optionalUnstated = false;
+      const unstated = new Set<Occur>();
       results.forEach((translation, index) => {
         const occur = occurs[index] as Occur;
         if (translation.parts.length === 0) {
-          if (occur === 'should') optionalUnstated = true;
+          unstated.add(occur);
           return;
         }
         const item: Item = {
@@ -973,16 +1143,22 @@ function tieFilter(
         if (occur === 'should') optional.push(lift(item, level.path));
         else held.push(item);
       });
+      const hasOptional = !occurs.includes('must') && occurs.includes('should');
+      const dropsAlternatives = hasOptional && optional.length === 0;
+      if (excluded && (unstated.has('must') || unstated.has('must_not') || dropsAlternatives)) {
+        return { level: level.path, parts: [] };
+      }
       const parts = combine(level.path, held);
-      if (!occurs.includes('must') && optional.length > 0 && !optionalUnstated) {
+      if (hasOptional && optional.length > 0 && (excluded || !unstated.has('should'))) {
         parts.push(any(optional));
       }
       return { level: level.path, parts };
     },
   });
 
-  const condition = result.parts.length > 0 ? joined(result.parts, ' AND ') : '…';
-  return { fields: [...fields], filter: renderSql(existsOver(levelOf(top), condition).sql) };
+  if (result.parts.length === 0) return { fields: [...fields] };
+  const condition = joined(result.parts, ' AND ');
+  return { fields: [...fields], filter: joinFragments(existsOver(levelOf(top), condition).sql) };
 }
 
 /** A search's clauses that one array's elements can split, and the filter that ties them. */
@@ -993,14 +1169,18 @@ interface ConjoinedArrayClauses {
    * entry per record, the shallowest array under it holding a pair.
    */
   readonly array: string;
+  /** Present when the tied group is excluded, which drops records whose different entries meet it. */
+  readonly excluded?: true;
   /** The fields under that array the tied group names, in source order. */
   readonly fields: readonly string[];
   /**
    * A SQL condition over a staged table aliased `t` — an EXISTS over the top
    * array's elements, one nested EXISTS per nested array level — that holds
-   * when one element meets the tied clauses together.
+   * when one element meets the tied clauses together. Absent when none of them
+   * can be stated per element (two regular expressions), and for an excluded
+   * group, whose negated condition, wider than openFDA's, would drop records that belong.
    */
-  readonly filter: string;
+  readonly filter?: string;
 }
 
 /**
@@ -1010,46 +1190,58 @@ interface ConjoinedArrayClauses {
  * (`drug`, `drug.active_ingredients`); a path whose parent is not listed sits
  * under a plain object (`patient.drug`). `singleEntryArrays` names those that
  * hold one entry on every record: clauses on such an array's own fields cannot
- * split, while an array listed under it still can.
+ * split, while an array listed under it still can. `comparison` tells how
+ * openFDA compares a field's values, which the filter follows.
  *
- * A pair is two clauses on different fields (`.exact` dropped;
- * `_exists_:`/`_missing_:` count on the field they name) under one listed array,
+ * A pair is two clauses on different fields (`.exact` dropped; `_exists_:`
+ * counts on the field it names) under one listed array,
  * conjoined at their lowest common group: both are operands that group holds on
  * every match, as Lucene's OR-default parser reads it — required by `AND`, `&&`,
- * or `+` (so `a AND b OR c`, read `+a +b c`, ties `a` and `b`), prohibited, or the
- * lone optional operand of a group with no required one; a `NOT`/`-` clause
- * beside a positive one counts, two negated ones do not. One entry per top array — or,
- * under a single-entry top array, per shallowest array below it holding a pair —
- * built from its outermost group holding a pair, in `arrayPaths` order. The
- * filter always unnests from the top array's column.
+ * or `+` (so `a AND b OR c`, read `+a +b c`, ties `a` and `b`), or the lone
+ * optional operand of a group with no required one. Both are positive in that
+ * group: a clause under `NOT`/`-`, and `_missing_`, ties nothing. A pair in an
+ * excluded group is reported as `excluded`, and only when the array has no other.
+ * One entry per top array — or, under a single-entry top array, per shallowest
+ * array below it holding a pair — built from its outermost group holding a
+ * pair, in `arrayPaths` order. The filter always unnests from the top array's
+ * column.
  */
 export function findConjoinedArrayClauses(
   search: string,
   arrayPaths: readonly string[],
   singleEntryArrays: readonly string[] = [],
+  comparison: (path: string) => Comparison = () => 'words',
 ): ConjoinedArrayClauses[] {
   const splittable = arrayPaths.filter((path) => !singleEntryArrays.includes(path));
-  const ties = findTies(parseSearch(search).root, splittable);
+  const { root } = parseSearch(search);
+  const ties = findTies(root, splittable);
   const shallowest = (paths: readonly string[], array: string) =>
     paths.filter((path) => within(array, path)).sort((a, b) => a.length - b.length)[0] as string;
-  const outermost = new Map<string, GroupNode>();
+  const outermost = new Map<string, Tie>();
   for (const tie of ties) {
     const named = shallowest(splittable, tie.array);
     const held = outermost.get(named);
-    if (!held || tie.group.depth < held.depth) outermost.set(named, tie.group);
+    const outer =
+      !held ||
+      (tie.excluded === held.excluded ? tie.group.depth < held.group.depth : held.excluded);
+    if (outer) outermost.set(named, tie);
   }
   return splittable
     .filter((path) => outermost.has(path))
-    .map((named) => ({
-      array: named,
-      ...tieFilter(
+    .map((named) => {
+      const { excluded, group } = outermost.get(named) as Tie;
+      const { fields, filter } = tieFilter(
         search,
-        outermost.get(named) as GroupNode,
+        group,
+        unmetClauses(excluded ? group : root, group),
         shallowest(arrayPaths, named),
         named,
         arrayPaths,
-      ),
-    }));
+        comparison,
+      );
+      if (excluded) return { array: named, excluded, fields };
+      return { array: named, fields, ...(filter === undefined ? {} : { filter }) };
+    });
 }
 
 /**
@@ -1080,7 +1272,8 @@ function stagingCall(route: Exclude<ArrayTieRoute, { kind: 'staged' }>): string 
     : 'call again with stage: true';
 }
 
-const listed = (items: readonly string[]) =>
+/** `a`, `a and b`, or `a, b, and c`. */
+export const listed = (items: readonly string[]) =>
   items.length <= 2
     ? items.join(' and ')
     : `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
@@ -1091,11 +1284,12 @@ const listed = (items: readonly string[]) =>
  * nothing to say: no search, a total of 0 (every per-element match is also a
  * per-record one, so an empty result cannot be this mistake), or no such pair.
  * Names each array and its fields, and the staged route to a per-element
- * answer with its SQL condition. Caller text rides as code literals.
+ * answer with its SQL condition. For an excluded group it says the group drops
+ * more than one entry's matches. Caller text rides as code literals.
  *
  * Wiring: pass the parsed `input.search`, the result's total, the endpoint's
- * array paths, the route, and the endpoint's single-entry arrays where the
- * catalog lists any; append the returned text to the tool's notices.
+ * array paths, the route, the endpoint's single-entry arrays where the catalog
+ * lists any, and how its fields compare; append the returned text to the tool's notices.
  */
 export function arrayTieNotice(
   search: string | undefined,
@@ -1103,18 +1297,33 @@ export function arrayTieNotice(
   arrayPaths: readonly string[],
   route: ArrayTieRoute,
   singleEntryArrays: readonly string[] = [],
+  comparison: (path: string) => Comparison = () => 'words',
 ): string | undefined {
   if (search === undefined || total === 0) return;
-  const tied = findConjoinedArrayClauses(search, arrayPaths, singleEntryArrays);
+  const tied = findConjoinedArrayClauses(search, arrayPaths, singleEntryArrays, comparison);
   if (tied.length === 0) return;
   return tied
-    .map(({ array, fields, filter }) => {
+    .map(({ array, excluded, fields, filter }) => {
       const where = `WHERE ${filter}`;
-      const next =
-        route.kind === 'staged'
-          ? `query the staged table in openfda_dataframe_query: ${codeLiteral(`SELECT * FROM ${route.table} t ${where}`)}`
-          : `${stagingCall(route)} and query the staged table, aliased t, in openfda_dataframe_query: ${codeLiteral(where)}`;
-      return `openFDA matches each clause against the whole record, so the clauses on ${listed(fields.map((field) => codeLiteral(field)))} can be met by different ${codeLiteral(array)} entries. For one entry meeting them together, ${next}.`;
+      const names = listed(fields.map((field) => codeLiteral(field)));
+      const entries = `the ${codeLiteral(array)} entries`;
+      if (excluded) {
+        const stage = route.kind === 'staged' ? 'stage again' : stagingCall(route);
+        return `openFDA matches each clause against the whole record, so the excluded group on ${names} can also drop records where different ${codeLiteral(array)} entries meet them. To drop only records where one entry meets them together, leave that group out of search, ${stage} and compare ${entries} in openfda_dataframe_query.`;
+      }
+      let next: string;
+      if (filter === undefined) {
+        const compare =
+          route.kind === 'staged'
+            ? `compare ${entries} of ${codeLiteral(route.table)}`
+            : `${stagingCall(route)} and compare ${entries}`;
+        next = `${compare} in openfda_dataframe_query; this search gives no ready SQL condition`;
+      } else if (route.kind === 'staged') {
+        next = `query the staged table in openfda_dataframe_query: ${codeLiteral(`SELECT * FROM ${route.table} t ${where}`)}`;
+      } else {
+        next = `${stagingCall(route)} and query the staged table, aliased t, in openfda_dataframe_query: ${codeLiteral(where)}`;
+      }
+      return `openFDA matches each clause against the whole record, so the clauses on ${names} can be met by different ${codeLiteral(array)} entries. For one entry meeting them together, ${next}.`;
     })
     .join(' ');
 }
