@@ -408,6 +408,37 @@ describe('a + beside and, or, not, or to on a field matched only as stored (#168
     expect(prepared.searchNotice).toBeUndefined();
   });
 
+  /*
+   * openFDA gives `AND` and `OR` no precedence, so `(LZG OR DXN AND MNH)` requires DXN and
+   * MNH and ignores LZG: 0 records, where the 85 of LZG are the answer.
+   */
+  it.each([
+    ['device/510k', 'product_code:(lzg or dxn+and+mnh)', 'product_code:(LZG OR (DXN AND MNH))'],
+    ['device/510k', 'product_code:(lzg+OR+dxn+and+mnh)', 'product_code:(LZG OR (DXN AND MNH))'],
+    ['device/510k', 'product_code:(dxn+and+mnh lzg)', 'product_code:((DXN AND MNH) LZG)'],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(pfizer or merck+and+not+novartis)',
+      'sponsor_name:(PFIZER OR (MERCK AND NOT NOVARTIS))',
+    ],
+  ])(
+    'keeps values joined by and as one operand beside another: %s %s',
+    (endpoint, search, expected) => {
+      const prepared = prepareSearch(endpoint, search, ctx);
+      expect(prepared.search).toBe(expected);
+      expect(prepared.searchNotice).toBeUndefined();
+      expect(sent(expected, endpoint)).toBe(expected);
+    },
+  );
+
+  // Each has a second reading, so it goes as openFDA reads the form typed with spaces.
+  it.each([
+    ['product_code:(lzg AND dxn+or+mnh)', 'product_code:(LZG AND DXN OR MNH)'],
+    ['product_code:(lzg AND NOT dxn+and+mnh)', 'product_code:(LZG AND NOT DXN AND MNH)'],
+  ])('adds no group where the operators can be read two ways: %s', (search, expected) => {
+    expect(sent(search, 'device/510k')).toBe(expected);
+  });
+
   it('reads an operator word at the end of a term as the form typed with spaces', () => {
     for (const [plus, spaced] of [
       ['product_code:dxn+or mnh', 'product_code:dxn or mnh'],

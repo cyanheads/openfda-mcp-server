@@ -366,14 +366,15 @@ function asOneValue(words: readonly string[]): string {
 /**
  * One unquoted term with the `+` around its operator words read as spaces and the
  * words of each value kept together, or `undefined` when it holds no such word or
- * a value whose letter case is open. `isClause` marks a term right after its
- * `field:`, whose values need a group to stay with the field.
+ * a value whose letter case is open. Several values need a group of their own in a
+ * `clause`, right after its `field:`, to stay with the field, and `beside` another
+ * operand when `AND` joins them, or openFDA would ignore that operand.
  */
 function readPlusTerm(
   term: string,
   field: FieldEntry,
   afterOperator: boolean,
-  isClause: boolean,
+  place: 'alone' | 'beside' | 'clause',
 ): string | undefined {
   const words = (term.match(PLUS_WORD) ?? [])
     .map((word) => word.replace(RESERVED_WORD, '$1'))
@@ -402,7 +403,8 @@ function readPlusTerm(
   if (term.startsWith('+')) before = isReserved[0] ? ' ' : '+';
   const after = term.endsWith('+') && isReserved.at(-1) ? ' ' : '';
   const text = pieces.join(' ');
-  const isGroup = isClause && pieces.length > 1 && !roles.includes('loose');
+  const needsGroup = place === 'clause' || (place === 'beside' && pieces.includes('AND'));
+  const isGroup = needsGroup && pieces.length > 1 && !roles.includes('loose');
   return `${before}${isGroup ? `(${text})` : text}${after}`;
 }
 
@@ -418,9 +420,18 @@ export function readOperatorPluses(endpoint: string, search: string): string {
   if (!/\+(?:and|or|not|to)\b|\b(?:and|or|not|to)\+/i.test(search)) return search;
   const edits: { span: SourceSpan; text: string }[] = [];
   // The parse sees `-` for a slash inside a word, so its spans are `search`'s own.
-  const { clauseNodes } = parseSearch(search.replace(SLASH_IN_WORD, '-'));
+  const { clauseNodes, groups } = parseSearch(search.replace(SLASH_IN_WORD, '-'));
+  // A negated term is left out: `NOT a+and+b` can exclude `a` alone or the two together.
+  const beside = new Set(
+    groups.flatMap(({ operands }) =>
+      operands.length > 1
+        ? operands.filter(({ modifier }) => modifier === undefined).map(({ node }) => node)
+        : [],
+    ),
+  );
   let from = 0;
-  for (const { explicit, field: path, value } of clauseNodes) {
+  for (const node of clauseNodes) {
+    const { explicit, field: path, value } = node;
     if (value.kind !== 'term' || value.quoted) continue;
     const { end } = value.span;
     // Lucene reads a `+` right before a word in a group as its required operator, outside the term.
@@ -429,7 +440,8 @@ export function readOperatorPluses(endpoint: string, search: string): string {
     const field = caseSensitiveField(endpoint, path);
     if (field) {
       const afterOperator = !explicit && OPERATOR_BEFORE.test(search.slice(from, start));
-      const text = readPlusTerm(search.slice(start, end), field, afterOperator, explicit);
+      const place = explicit ? 'clause' : beside.has(node) ? 'beside' : 'alone';
+      const text = readPlusTerm(search.slice(start, end), field, afterOperator, place);
       if (text !== undefined) edits.push({ span: { start, end }, text });
     }
     from = value.span.start;
