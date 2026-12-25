@@ -1691,6 +1691,14 @@ describe('openfda_search_drug_approvals', () => {
         INGREDIENT_PAIR,
         restage(INGREDIENT_LEAD, INGREDIENT_FILTER),
       ],
+      // The condition states no regular expression, so the notice names the clause it leaves out (#169).
+      [
+        'drugsfda',
+        APPLICATION,
+        APPLICATION_LINES,
+        `${TIED_SUBMISSIONS} AND submissions.submission_status:/A.*/`,
+        `openFDA matches each clause against the whole record, so the clauses on \`submissions.submission_type\`, \`submissions.review_priority\`, and \`submissions.submission_status\` can be met by different \`submissions\` entries. For one entry meeting them together, call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${SUBMISSIONS_FILTER}\`. That condition leaves out \`submissions.submission_status:/A.*/\`, which it cannot state, so compare it separately.`,
+      ],
     ] as const)(
       '%s sends an inline page to stage the search, on both surfaces',
       async (dataset, record, lines, search, notice) => {

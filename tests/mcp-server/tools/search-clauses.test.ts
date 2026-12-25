@@ -1205,6 +1205,167 @@ describe('arrayTieNotice', () => {
     );
   });
 
+  describe('names what its condition cannot state (#169)', () => {
+    const leftOut = (search: string, arrays: readonly string[] = ANIMAL) =>
+      findConjoinedArrayClauses(search, arrays, [], (path) =>
+        comparisonOf('animalandveterinary/event', path),
+      ).map(({ unstated }) => unstated);
+
+    it('on every route, after the condition', () => {
+      const search = 'submissions.submission_type:ORIG AND submissions.submission_status:/A.*/';
+      const filter = `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%')`;
+      const lead =
+        'openFDA matches each clause against the whole record, so the clauses on `submissions.submission_type` and `submissions.submission_status` can be met by different `submissions` entries. For one entry meeting them together,';
+      const rest =
+        ' That condition leaves out `submissions.submission_status:/A.*/`, which it cannot state, so compare it separately.';
+      const on = (route: Parameters<typeof arrayTieNotice>[3]) =>
+        arrayTieNotice(search, 3, ['submissions'], route);
+      expect(on({ kind: 'restage' })).toBe(
+        `${lead} call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${filter}\`.${rest}`,
+      );
+      expect(on({ kind: 'restage', byCursor: true })).toBe(
+        `${lead} call again without cursor and with stage: true, and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${filter}\`.${rest}`,
+      );
+      expect(on({ kind: 'staged', table: 'spilled_ab12' })).toBe(
+        `${lead} query the staged table in openfda_dataframe_query: \`SELECT * FROM spilled_ab12 t WHERE ${filter}\`.${rest}`,
+      );
+      expect(on({ kind: 'search_tool', tool: 'openfda_search_drug_approvals' })).toBe(
+        `${lead} stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${filter}\`.${rest}`,
+      );
+    });
+
+    it('lists several, in the order written', () => {
+      expect(
+        arrayTieNotice(
+          'drug.route:/Or.l/ AND drug.dosage_form:"Tablet" AND drug.first_exposure_date:[now-30d TO now]',
+          3,
+          ANIMAL,
+          { kind: 'restage' },
+        ),
+      ).toMatch(
+        / That condition leaves out `drug\.route:\/Or\.l\/` and `drug\.first_exposure_date:\[now-30d TO now\]`, which it cannot state, so compare them separately\.$/,
+      );
+    });
+
+    it.each([
+      [
+        'alternatives dropped whole, once as their group',
+        'drug.route:"Oral" AND (drug.dosage_form:Tablet OR drug.dosage_form:/Ch.*/)',
+        ['(drug.dosage_form:Tablet OR drug.dosage_form:/Ch.*/)'],
+      ],
+      [
+        'alternatives dropped for one outside the array',
+        'drug.route:"Oral" AND (drug.dosage_form:"Tablet" OR serious_ae:"true")',
+        ['(drug.dosage_form:"Tablet" OR serious_ae:"true")'],
+      ],
+      [
+        'the outermost group dropped, not those inside it',
+        'drug.route:"Oral" AND (drug.lot_number:"A1" OR (drug.dosage_form:/T.*/ AND drug.brand_name:/B.*/))',
+        ['(drug.lot_number:"A1" OR (drug.dosage_form:/T.*/ AND drug.brand_name:/B.*/))'],
+      ],
+      [
+        'one clause of a group it states the rest of',
+        'drug.route:"Oral" AND (drug.lot_number:"A1" OR (drug.dosage_form:/T.*/ AND drug.brand_name:"B"))',
+        ['drug.dosage_form:/T.*/'],
+      ],
+      [
+        'a negated group an entry can fail, with its NOT',
+        'drug.route:"Oral" AND NOT (serious_ae:"true" AND NOT drug.dosage_form:"Tablet")',
+        ['NOT (serious_ae:"true" AND NOT drug.dosage_form:"Tablet")'],
+      ],
+      [
+        'a negated clause in alternatives, with its NOT',
+        'drug.route:"Oral" AND (drug.lot_number:"A1" OR (drug.brand_name:"B" AND -drug.dosage_form:/T.*/))',
+        ['NOT drug.dosage_form:/T.*/'],
+      ],
+      [
+        'an excluded alternative it leaves out',
+        'drug.route:"Oral" AND NOT (drug.lot_number:/A.*/ OR _missing_:drug.dosage_form)',
+        ['drug.lot_number:/A.*/'],
+      ],
+      [
+        'a value in a field group, with its field',
+        'drug.route:"Oral" AND drug.dosage_form:("Tablet" AND /Ch.*/)',
+        ['drug.dosage_form:/Ch.*/'],
+      ],
+      [
+        'a group inside a field group, with its field',
+        'drug.route:"Oral" AND drug.dosage_form:("Tablet" AND (Chewable OR /Ch.*/))',
+        ['drug.dosage_form:(Chewable OR /Ch.*/)'],
+      ],
+      [
+        'a clause two arrays down',
+        'drug.route:"Oral" AND drug.active_ingredients.name:"X" AND drug.active_ingredients.dose.numerator:/1.*/',
+        ['drug.active_ingredients.dose.numerator:/1.*/'],
+      ],
+      [
+        'a wildcard field name',
+        'drug.route:"Oral" AND drug.dosage_*:"Tablet"',
+        ['drug.dosage_*:"Tablet"'],
+      ],
+    ])('names %s', (_label, search, expected) => {
+      expect(leftOut(search)).toEqual([expected]);
+    });
+
+    it('shortens a long group', () => {
+      const forms = Array.from({ length: 12 }, (_, i) => `drug.dosage_form:/f${i}.*/`).join(' OR ');
+      expect(leftOut(`drug.route:"Oral" AND (${forms})`)).toEqual([
+        [`${`(${forms}`.slice(0, 40)}${String.fromCodePoint(0x2026)})`],
+      ]);
+    });
+
+    it.each([
+      ['every clause stated', 'drug.route:"Oral" AND drug.dosage_form:"Tablet"'],
+      [
+        'a clause outside the array, which the staged rows already meet',
+        'drug.route:"Oral" AND drug.dosage_form:"Tablet" AND serious_ae:"true" AND animal.species:/D.*/',
+      ],
+      [
+        'a prohibited clause no matched entry meets',
+        'drug.route:"Oral" AND drug.dosage_form:"Tablet" AND NOT drug.lot_number:/A.*/',
+      ],
+      ['the array itself', 'drug.route:"Oral" AND drug.dosage_form:"Tablet" AND _exists_:drug'],
+      ['no condition at all', 'drug.route:/or.*/ AND drug.dosage_form:/tab.*/'],
+      [
+        'an excluded group, which gets no condition',
+        'NOT (drug.route:"Oral" AND drug.dosage_form:/T.*/)',
+      ],
+      [
+        'alternatives openFDA ignores',
+        'drug.route:"Oral" AND drug.dosage_form:"Tablet" OR drug.lot_number:/A.*/',
+      ],
+    ])('names nothing for %s', (_label, search) => {
+      expect(leftOut(search)).toEqual([undefined]);
+    });
+
+    it.each([
+      [
+        'after it',
+        'drug.route:"Oral" AND drug.dosage_form:"Tablet" OR drug.lot_number:"A1"',
+        `d->>'route' ILIKE '%Oral%' AND d->>'dosage_form' ILIKE '%Tablet%'`,
+      ],
+      [
+        'in a group, a negation and all',
+        'drug.route:"Oral" AND (drug.dosage_form:"Tablet" AND serious_ae:"true" (drug.lot_number:"A1" NOT drug.brand_name:"B"))',
+        `d->>'route' ILIKE '%Oral%' AND d->>'dosage_form' ILIKE '%Tablet%'`,
+      ],
+    ])('leaves an alternative openFDA ignores out of the fields too: %s', (_label, search, sql) => {
+      // openFDA answers `a AND b OR c` with the total of `a AND b`.
+      const [tie] = findConjoinedArrayClauses(search, ANIMAL);
+      expect(tie?.fields).toEqual(['drug.route', 'drug.dosage_form']);
+      expect(tie?.filter).toContain(`WHERE ${sql})`);
+    });
+
+    it('leaves an ignored alternative out of an excluded group’s fields', () => {
+      expect(
+        findConjoinedArrayClauses(
+          'NOT (drug.route:"Oral" AND drug.dosage_form:"Tablet" OR drug.lot_number:"A1")',
+          ANIMAL,
+        ),
+      ).toEqual([{ array: 'drug', excluded: true, fields: ['drug.route', 'drug.dosage_form'] }]);
+    });
+  });
+
   it('says an excluded group is wider than one entry, and prints no SQL for it', () => {
     const search = 'serious_ae:"true" AND NOT (drug.route:"Oral" AND drug.dosage_form:"Tablet")';
     const lead =

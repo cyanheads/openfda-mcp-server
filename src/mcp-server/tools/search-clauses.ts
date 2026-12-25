@@ -755,6 +755,52 @@ function unmetClauses(root: GroupNode, tied: GroupNode): ReadonlySet<ClauseNode>
   return held.includes(tied) ? unmet : new Set();
 }
 
+/**
+ * The clauses in the groups under `group` that openFDA ignores: those of an
+ * optional operand beside a required one, `c` in `a AND b OR c`. They decide no
+ * match, so the filter and the notice leave them out.
+ */
+function ignoredClauses(group: GroupNode): ReadonlySet<ClauseNode> {
+  const ignored = new Set<ClauseNode>();
+  const pending: { inert: boolean; node: QueryNode }[] = [{ inert: false, node: group }];
+  while (pending.length > 0) {
+    const { inert, node } = pending.pop() as { inert: boolean; node: QueryNode };
+    if (node.kind === 'clause' && inert) ignored.add(node);
+    if (node.kind !== 'group') continue;
+    const occurs = occursOf(node.operands);
+    const required = occurs.includes('must');
+    node.operands.forEach((operand, index) => {
+      pending.push({
+        inert: inert || (required && occurs[index] === 'should'),
+        node: operand.node,
+      });
+    });
+  }
+  return ignored;
+}
+
+/* --- operands named in a notice --- */
+
+/** The longest group a notice repeats in full. */
+const LONGEST_NAMED_GROUP = 80;
+
+/** An operand's own text, a long group cut short. */
+export function shortText(search: string, { node, span }: Operand): string {
+  const text = search.slice(span.start, span.end);
+  return node.kind === 'group' && text.length > LONGEST_NAMED_GROUP
+    ? `${text.slice(0, LONGEST_NAMED_GROUP / 2)}…)`
+    : text;
+}
+
+/** An operand as a clause that stands alone: its `NOT`, and the field it takes from a `field:( … )` group. */
+function standaloneText(search: string, operand: Operand): string {
+  const { modifier, node, span } = operand;
+  const inherits =
+    node.kind === 'clause' ? !node.explicit : node.kind === 'group' && search[span.start] === '(';
+  const field = inherits && node.kind !== 'bare' && node.field ? `${node.field}:` : '';
+  return `${modifier === 'prohibited' ? 'NOT ' : ''}${field}${shortText(search, operand)}`;
+}
+
 /* --- the per-element SQL filter --- */
 
 /** One array level of the filter: the JSON array its EXISTS unnests and the alias of its element. */
@@ -787,6 +833,8 @@ interface Condition {
 interface Translation {
   readonly leaf?: string;
   readonly level: string;
+  /** Whether the node holds a clause whose field the notice names. */
+  readonly named: boolean;
   readonly parts: readonly Condition[];
 }
 
@@ -998,18 +1046,20 @@ function existsOver(level: ArrayLevel, condition: Fragments): Condition {
  *
  * `fields` lists the clauses' fields under `named`, the array the notice
  * names: `top` itself, or an array under it when `top` holds one entry per
- * record. A clause in `unmet` ({@link unmetClauses}) states nothing and names no field.
- * `filter` is absent when no clause states anything about one element.
+ * record. A clause in `idle` ({@link unmetClauses}, {@link ignoredClauses}) states nothing and names no field.
+ * `filter` is absent when no clause states anything about one element. Beside
+ * one, `unstated` holds the outermost operands with such a clause that it leaves
+ * out, in source order.
  */
 function tieFilter(
   search: string,
   group: GroupNode,
-  unmet: ReadonlySet<ClauseNode>,
+  idle: ReadonlySet<ClauseNode>,
   top: string,
   named: string,
   arrayPaths: readonly string[],
   comparison: (path: string) => Comparison,
-): { fields: string[]; filter?: string } {
+): { fields: string[]; filter?: string; unstated: Operand[] } {
   const levels = arrayLevels(top, arrayPaths);
   const inTop = [...levels.keys()];
   const levelOf = (path: string) => levels.get(path) as ArrayLevel;
@@ -1090,6 +1140,8 @@ function tieFilter(
   });
 
   const fields = new Set<string>();
+  /** The operands with a named clause that each group's own conditions leave out. */
+  const leftOut = new Map<GroupNode, ReadonlySet<Operand>>();
   /** The array level a group is read at, and whether the negations down to it exclude it. */
   interface Reading {
     readonly excluded: boolean;
@@ -1107,10 +1159,11 @@ function tieFilter(
     },
     leaf: (operand, { level }) => {
       const node = operand.node;
-      if (node.kind !== 'clause' || unmet.has(node) || !node.leaf.startsWith(`${level.path}.`)) {
-        return { level: level.path, parts: [] };
+      if (node.kind !== 'clause' || idle.has(node) || !node.leaf.startsWith(`${level.path}.`)) {
+        return { level: level.path, named: false, parts: [] };
       }
-      if (within(node.leaf, named)) fields.add(node.leaf);
+      const isNamed = within(node.leaf, named);
+      if (isNamed) fields.add(node.leaf);
       const own = levelOf(deepestArray(node.leaf, inTop) as string);
       if (node.field === '_missing_' && own.path !== level.path) {
         // An element misses a field of its nested array when no nested entry holds it, one without the array included.
@@ -1118,13 +1171,19 @@ function tieFilter(
         const parts = held
           ? [not(lift({ condition: held, level: own.path, occur: 'must' }, level.path))]
           : [];
-        return { level: level.path, leaf: node.leaf, parts };
+        return { level: level.path, leaf: node.leaf, named: isNamed, parts };
       }
       const condition = clauseCondition(search, node, own, comparison);
-      return { level: own.path, leaf: node.leaf, parts: condition ? [condition] : [] };
+      return {
+        level: own.path,
+        leaf: node.leaf,
+        named: isNamed,
+        parts: condition ? [condition] : [],
+      };
     },
     exit: (node, { excluded, level }, results) => {
       const occurs = occursOf(node.operands);
+      const isNamed = results.some((translation) => translation.named);
       const held: Item[] = [];
       const optional: Condition[] = [];
       const unstated = new Set<Occur>();
@@ -1146,19 +1205,44 @@ function tieFilter(
       const hasOptional = !occurs.includes('must') && occurs.includes('should');
       const dropsAlternatives = hasOptional && optional.length === 0;
       if (excluded && (unstated.has('must') || unstated.has('must_not') || dropsAlternatives)) {
-        return { level: level.path, parts: [] };
+        return { level: level.path, named: isNamed, parts: [] };
       }
       const parts = combine(level.path, held);
-      if (hasOptional && optional.length > 0 && (excluded || !unstated.has('should'))) {
-        parts.push(any(optional));
-      }
-      return { level: level.path, parts };
+      const statesOptional =
+        hasOptional && optional.length > 0 && (excluded || !unstated.has('should'));
+      if (statesOptional) parts.push(any(optional));
+      leftOut.set(
+        node,
+        new Set(
+          node.operands.filter((_, index) => {
+            const translation = results[index] as Translation;
+            const isStated =
+              translation.parts.length > 0 && (occurs[index] !== 'should' || statesOptional);
+            return translation.named && !isStated;
+          }),
+        ),
+      );
+      return { level: level.path, named: isNamed, parts };
     },
   });
 
-  if (result.parts.length === 0) return { fields: [...fields] };
+  if (result.parts.length === 0) return { fields: [...fields], unstated: [] };
+  const unstated: Operand[] = [];
+  const stated = [group];
+  for (const next of stated) {
+    const omitted = leftOut.get(next);
+    for (const operand of next.operands) {
+      if (omitted?.has(operand)) unstated.push(operand);
+      else if (operand.node.kind === 'group') stated.push(operand.node);
+    }
+  }
+  unstated.sort((a, b) => a.span.start - b.span.start);
   const condition = joined(result.parts, ' AND ');
-  return { fields: [...fields], filter: joinFragments(existsOver(levelOf(top), condition).sql) };
+  return {
+    fields: [...fields],
+    filter: joinFragments(existsOver(levelOf(top), condition).sql),
+    unstated,
+  };
 }
 
 /** A search's clauses that one array's elements can split, and the filter that ties them. */
@@ -1181,6 +1265,8 @@ interface ConjoinedArrayClauses {
    * group, whose negated condition, wider than openFDA's, would drop records that belong.
    */
   readonly filter?: string;
+  /** The clauses and groups on those fields that `filter` leaves out, as written. Absent when it states them all. */
+  readonly unstated?: readonly string[];
 }
 
 /**
@@ -1230,17 +1316,24 @@ export function findConjoinedArrayClauses(
     .filter((path) => outermost.has(path))
     .map((named) => {
       const { excluded, group } = outermost.get(named) as Tie;
-      const { fields, filter } = tieFilter(
+      const { fields, filter, unstated } = tieFilter(
         search,
         group,
-        unmetClauses(excluded ? group : root, group),
+        new Set([...unmetClauses(excluded ? group : root, group), ...ignoredClauses(group)]),
         shallowest(arrayPaths, named),
         named,
         arrayPaths,
         comparison,
       );
       if (excluded) return { array: named, excluded, fields };
-      return { array: named, fields, ...(filter === undefined ? {} : { filter }) };
+      return {
+        array: named,
+        fields,
+        ...(filter === undefined ? {} : { filter }),
+        ...(unstated.length === 0
+          ? {}
+          : { unstated: unstated.map((operand) => standaloneText(search, operand)) }),
+      };
     });
 }
 
@@ -1284,7 +1377,7 @@ export const listed = (items: readonly string[]) =>
  * nothing to say: no search, a total of 0 (every per-element match is also a
  * per-record one, so an empty result cannot be this mistake), or no such pair.
  * Names each array and its fields, and the staged route to a per-element
- * answer with its SQL condition. For an excluded group it says the group drops
+ * answer with its SQL condition, and what that leaves out. For an excluded group it says the group drops
  * more than one entry's matches. Caller text rides as code literals.
  *
  * Wiring: pass the parsed `input.search`, the result's total, the endpoint's
@@ -1303,7 +1396,7 @@ export function arrayTieNotice(
   const tied = findConjoinedArrayClauses(search, arrayPaths, singleEntryArrays, comparison);
   if (tied.length === 0) return;
   return tied
-    .map(({ array, excluded, fields, filter }) => {
+    .map(({ array, excluded, fields, filter, unstated = [] }) => {
       const where = `WHERE ${filter}`;
       const names = listed(fields.map((field) => codeLiteral(field)));
       const entries = `the ${codeLiteral(array)} entries`;
@@ -1323,7 +1416,11 @@ export function arrayTieNotice(
       } else {
         next = `${stagingCall(route)} and query the staged table, aliased t, in openfda_dataframe_query: ${codeLiteral(where)}`;
       }
-      return `openFDA matches each clause against the whole record, so the clauses on ${names} can be met by different ${codeLiteral(array)} entries. For one entry meeting them together, ${next}.`;
+      const omission =
+        unstated.length === 0
+          ? ''
+          : ` That condition leaves out ${listed(unstated.map((clause) => codeLiteral(clause)))}, which it cannot state, so compare ${unstated.length === 1 ? 'it' : 'them'} separately.`;
+      return `openFDA matches each clause against the whole record, so the clauses on ${names} can be met by different ${codeLiteral(array)} entries. For one entry meeting them together, ${next}.${omission}`;
     })
     .join(' ');
 }
