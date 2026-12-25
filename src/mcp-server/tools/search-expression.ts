@@ -24,6 +24,7 @@ import { searchReadingNotice, unsearchableValue } from '@/mcp-server/tools/searc
 import {
   capitalizeOperators,
   joinComparators,
+  readOperatorPluses,
   readRanges,
   readSingleQuotes,
 } from '@/mcp-server/tools/search-rewrites.js';
@@ -477,7 +478,8 @@ const LOWERCASE_BEFORE_PLUS = /(.?)\+(and|or|not)$/is;
  * Whether the `+` at `index` sets off a lowercase operator word that can only be
  * an operator: `x+and+b:y`, where a clause, group, or quoted value follows, or
  * `"x"+and+y`, where one ends before it. Between two plain words it can be text
- * (`Salt+and+Vinegar`), and every `+` stays.
+ * (`Salt+and+Vinegar`), and every `+` stays until {@link readOperatorPluses} knows
+ * the endpoint.
  */
 function touchesLowercaseOperator(search: string, index: number, escapedAt: number): boolean {
   const opensOperand = (at: number) => /["([{/]/.test(search[at] ?? '') || startsField(search, at);
@@ -731,7 +733,8 @@ export function optionalSearchInput(tool?: string) {
 
 /**
  * The rewrites that can change the length, which must leave refused characters at
- * their original positions. A comparator joins its value before the date step
+ * their original positions. The `+` beside an operator word comes first, since it
+ * decides where a value ends. A comparator joins its value before the date step
  * reads it. The operator words come after the steps that quote a value, which
  * settles whether the `and` beside it is an operator, and before letter case,
  * which would quote the `or` in `product_code:(not or dxn)` as a value. Where
@@ -740,7 +743,10 @@ export function optionalSearchInput(tool?: string) {
  */
 export function normalizeSearch(endpoint: string, search: string): string {
   if (SEARCH_REFUSED_CHARACTER.test(search)) return search;
-  const joined = joinComparators(endpoint, search);
+  const spaced = readOperatorPluses(endpoint, search);
+  // A value that now ends at a space can uncover a separator after it.
+  const separated = spaced === search ? search : normalizeSearchSeparators(spaced);
+  const joined = joinComparators(endpoint, separated);
   const dated = rewriteSearchDates(endpoint, joined);
   const read = capitalizeOperators(endpoint, quoteJoinedTerms(dated));
   const cased = rewriteLetterCase(endpoint, read);

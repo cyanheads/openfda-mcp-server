@@ -23,8 +23,11 @@ import {
   type Operand,
   occursOf,
   type ParsedSearch,
+  shortText,
+  UPPERCASE_OPERATORS,
 } from '@/mcp-server/tools/search-clauses.js';
-import { operatorWord } from '@/mcp-server/tools/search-rewrites.js';
+import { wordsAsStored } from '@/mcp-server/tools/search-letter-case.js';
+import { escapedTerm, operatorWord } from '@/mcp-server/tools/search-rewrites.js';
 
 const LETTER_OR_DIGIT = /[A-Za-z0-9]/;
 const ANY_VALUE = /^\*+$/;
@@ -328,18 +331,6 @@ function dropDangling(items: readonly Item[], isExplicit: (index: number) => boo
 
 /* --- the sentences --- */
 
-/** The longest group an explanation repeats in full. The suggested forms always do. */
-const LONGEST_NAMED_GROUP = 80;
-
-function operandName(search: string, { node, span }: Operand): string {
-  const text = search.slice(span.start, span.end);
-  return codeLiteral(
-    node.kind === 'group' && text.length > LONGEST_NAMED_GROUP
-      ? `${text.slice(0, LONGEST_NAMED_GROUP / 2)}…)`
-      : text,
-  );
-}
-
 const be = (items: readonly string[]) => (items.length === 1 ? 'is' : 'are');
 const allOf = (items: readonly string[]) => (items.length === 2 ? 'both' : 'all');
 
@@ -375,7 +366,7 @@ function mixedSentence(search: string, { group, occurs }: Reading): string {
   const named = (occur: Occur) =>
     group.operands
       .filter((_, i) => occurs[i] === occur)
-      .map((operand) => operandName(search, operand));
+      .map((operand) => codeLiteral(shortText(search, operand)));
   const required = named('must');
   const excluded = named('must_not');
   const optional = named('should');
@@ -455,9 +446,17 @@ function grouped(
 /** An unquoted word without the single quotes at its ends, which could pair up with others once it moves. */
 const withoutSingleQuotes = (word: string) => word.replace(/^'+(?=.)|(?<=.)'+$/g, '');
 
-/** Words as one value: a quoted phrase, or `AND` around a wildcard, which quotes would turn to text. */
-function phraseOf(words: readonly Word[]): Expression {
-  const isWildcard = (word: Word) => !word.quoted && word.text.replace(/\\./gs, '').includes('*');
+const isWildcard = (word: Word) => !word.quoted && word.text.replace(/\\./gs, '').includes('*');
+
+/**
+ * Words as one value: a quoted phrase. Quotes would turn a wildcard to text, so
+ * around one the phrases are joined by `AND`, or the words are one escaped term
+ * where the field matches only its `whole` value, which no part of it does.
+ */
+function phraseOf(words: readonly Word[], whole: boolean): Expression {
+  if (whole && words.length > 1 && words.some(isWildcard)) {
+    return text(escapedTerm(words.map((word) => word.text)));
+  }
   const parts: Word[][] = [];
   let open = false;
   for (const word of words) {
@@ -469,14 +468,19 @@ function phraseOf(words: readonly Word[]): Expression {
   const phrases = parts.flatMap((part) => {
     const phrase = part.map((word) => word.text).join(' ');
     if (parts.length > 1 && !LETTER_OR_DIGIT.test(phrase)) return [];
-    if (part.length > 1 || part[0]?.quoted) return [text(`"${phrase}"`)];
+    if (part.length > 1 || part[0]?.quoted || UPPERCASE_OPERATORS.has(phrase)) {
+      return [text(`"${phrase}"`)];
+    }
     return [text(withoutSingleQuotes(phrase))];
   });
   return combine('and', phrases);
 }
 
 /** Words with each `and`, `or`, and `not` between them read as an operator, `AND` binding first. */
-function operatorsOf(words: readonly Word[]): Expression {
+function operatorsOf(
+  words: readonly Word[],
+  toValue: (words: readonly Word[]) => Expression,
+): Expression {
   const values: { negated: boolean; words: Word[] }[] = [];
   const joins: ('and' | 'or')[] = [];
   let join: 'and' | 'or' = 'and';
@@ -500,9 +504,9 @@ function operatorsOf(words: readonly Word[]): Expression {
   const searchable = values.map((value) =>
     value.words.some((word) => LETTER_OR_DIGIT.test(word.text)),
   );
-  if (!searchable.includes(true)) return phraseOf(words);
+  if (!searchable.includes(true)) return toValue(words);
   const operands = values.map((value): Expression => {
-    const phrase = phraseOf(value.words);
+    const phrase = toValue(value.words);
     return value.negated ? { kind: 'not', of: phrase } : phrase;
   });
   return grouped(
@@ -512,10 +516,13 @@ function operatorsOf(words: readonly Word[]): Expression {
   );
 }
 
-/** One way to write the query: which operator binds first, and how a run's operator words read. */
+/** One way to write the query: which operator binds first, and how a run's words read. */
 interface Variant {
   /** The first form joins alternatives before `AND`, and reads a space beside a loose word as `AND`. */
   readonly first: boolean;
+  /** Whether a value typed in mixed case stays so on a field that stores a few such values. */
+  readonly keepMixed?: true;
+  /** Whether operator words in a run are operators, not words of the value. */
   readonly operators: boolean;
 }
 
@@ -526,8 +533,26 @@ interface Written {
   readonly text: Fragments;
 }
 
+/**
+ * The words of one value on `path` in its stored letter case. A value typed after
+ * `field:` had only its first word sent in that case. One in a `field:( … )` group
+ * had them all, and stays in mixed case as the single words beside it do.
+ */
+function inStoredCase(
+  endpoint: string,
+  path: string | undefined,
+  words: readonly Word[],
+  keepMixed: boolean,
+): readonly Word[] {
+  if (path === undefined) return words;
+  const texts = words.map((word) => word.text);
+  const stored = wordsAsStored(endpoint, path, texts, keepMixed);
+  return words.map((word, i) => ({ ...word, text: stored[i] as string }));
+}
+
 /** A group with a reading, rewritten as `variant` has it. */
 function writeItems(
+  endpoint: string,
   { group, items, open }: Reading,
   variant: Variant,
   operandText: (index: number) => Fragments,
@@ -539,7 +564,12 @@ function writeItems(
       typeof written === 'string' && field === undefined ? withoutSingleQuotes(written) : written,
     );
     if (words) {
-      expression = (variant.operators ? operatorsOf : phraseOf)(words);
+      const path = field ?? group.field;
+      const whole = isWholeValue(endpoint, path);
+      const keepMixed = variant.keepMixed ?? field === undefined;
+      const toValue = (value: readonly Word[]) =>
+        phraseOf(inStoredCase(endpoint, path, value, keepMixed), whole);
+      expression = variant.operators ? operatorsOf(words, toValue) : toValue(words);
       if (field !== undefined) {
         const value = render(expression);
         const enclosed = expression.kind === 'text' ? value : ['(', value, ')'];
@@ -588,6 +618,7 @@ function writeItems(
  * query costs what a flat one does.
  */
 function writeForm(
+  endpoint: string,
   search: string,
   root: GroupNode,
   readings: ReadonlyMap<GroupNode, Reading>,
@@ -611,7 +642,7 @@ function writeForm(
           : [opener, written.text, search.slice(node.content.end, span.end)];
       };
       const reading = readings.get(group);
-      if (reading) return { ...writeItems(reading, variant, operandText), changed: true };
+      if (reading) return { ...writeItems(endpoint, reading, variant, operandText), changed: true };
       const { content } = group;
       if (!results.some(({ changed }) => changed)) {
         return { bare: false, changed: false, text: search.slice(content.start, content.end) };
@@ -667,9 +698,12 @@ export function searchReadingNotice(
   const variants: Variant[] = [
     { first: true, operators: false },
     { first: false, operators: false },
+    { first: true, keepMixed: true, operators: false },
     ...(holdsOperatorWord ? [{ first: true, operators: true }] : []),
   ];
-  const forms = new Set(variants.map((variant) => writeForm(search, root, byGroup, variant)));
+  const forms = new Set(
+    variants.map((variant) => writeForm(endpoint, search, root, byGroup, variant)),
+  );
   forms.delete(search);
   if (forms.size > 0) sentences.push(`Write ${alternatives([...forms].map(codeLiteral))}.`);
   return sentences.join(' ');

@@ -1,14 +1,20 @@
 /**
  * @fileoverview The notice on how openFDA reads a `search`: words with no field
- * (#154), and `AND` and `OR` mixed in one group (#153). The occurrence rule and
- * the suggested forms are checked against an evaluator written here from
- * openFDA's answers, not from the server's own reading. Totals in the comments
- * are api.fda.gov's on 2026-12-21.
+ * (#154), `AND` and `OR` mixed in one group (#153), and the letter case and
+ * wildcards of the forms it suggests (#170). The occurrence rule and the
+ * suggested forms are checked against an evaluator written here from openFDA's
+ * answers, not from the server's own reading. Totals in the comments are
+ * api.fda.gov's on 2026-12-21, and on 2026-12-25 for #170.
  * @module tests/mcp-server/tools/search-reading.test
  */
 
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
+import {
+  caseSensitiveField,
+  getCatalogedEndpoints,
+  getFieldGroups,
+} from '@/mcp-server/tools/field-catalog.js';
 import { malformedSearchError, prepareSearch } from '@/mcp-server/tools/search-expression.js';
 
 const ctx = createMockContext({ errors: [malformedSearchError] });
@@ -288,6 +294,220 @@ describe('words with no field (#154)', () => {
 
   it('quotes a caller wildcard as code, unescaped', () => {
     expect(notice('f:a*b *c*')).toContain('`*c*` has no field');
+  });
+});
+
+describe('the stored letter case of a suggested value (#170)', () => {
+  it.each([
+    // Never stored in lowercase: 19 as suggested, 0 with only the first word in uppercase.
+    ['drug/drugsfda', 'sponsor_name:novo nordisk inc', ['sponsor_name:"NOVO NORDISK INC"']],
+    ['drug/drugsfda', 'sponsor_name:NOVO NORDISK INC', ['sponsor_name:"NOVO NORDISK INC"']],
+    [
+      'drug/drugsfda',
+      'sponsor_name:eli lilly and co', // 23
+      ['sponsor_name:"ELI LILLY AND CO"', 'sponsor_name:("ELI LILLY" AND CO)'],
+    ],
+    [
+      'drug/drugsfda',
+      'products.brand_name.exact:tylenol and codeine',
+      [
+        'products.brand_name.exact:"TYLENOL AND CODEINE"',
+        'products.brand_name.exact:(TYLENOL AND CODEINE)',
+      ],
+    ],
+    // Typed in mixed case, which a few stored values are: as stored in most records, then as typed.
+    [
+      'drug/drugsfda',
+      'sponsor_name:Novo Nordisk Inc',
+      ['sponsor_name:"NOVO NORDISK INC"', 'sponsor_name:"Novo Nordisk Inc"'],
+    ],
+    [
+      'drug/drugsfda',
+      'products.brand_name.exact:ANGIOTENSIN ll ACETATE',
+      [
+        'products.brand_name.exact:"ANGIOTENSIN LL ACETATE"',
+        'products.brand_name.exact:"ANGIOTENSIN ll ACETATE"',
+      ],
+    ],
+    [
+      'drug/event',
+      'primarysource.reportercountry.exact:United States',
+      [
+        'primarysource.reportercountry.exact:"UNITED STATES"',
+        'primarysource.reportercountry.exact:"United States"',
+      ],
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:Johnson and Johnson',
+      [
+        'sponsor_name:"JOHNSON AND JOHNSON"',
+        'sponsor_name:"Johnson and Johnson"',
+        'sponsor_name:(JOHNSON AND JOHNSON)',
+      ],
+    ],
+    // Stored in uppercase, or in lowercase, whatever was typed.
+    [
+      'device/510k',
+      'product_code:dxn or mnh', // 1,537 as the second form
+      ['product_code:"DXN OR MNH"', 'product_code:(DXN OR MNH)'],
+    ],
+    ['device/510k', 'product_code:Dxn Mnh', ['product_code:"DXN MNH"']],
+    // A value that is now a reserved word is quoted.
+    [
+      'device/510k',
+      'product_code:dxn or to',
+      ['product_code:"DXN OR TO"', 'product_code:(DXN OR "TO")'],
+    ],
+    [
+      'drug/orangebook',
+      'approved_prior_to_1982:TRUE or False',
+      ['approved_prior_to_1982:"true or false"', 'approved_prior_to_1982:(true OR false)'],
+    ],
+    // Fixed terms, in the case of the term each value is.
+    ['drug/shortages', 'status:to be discontinued', ['status:"To Be Discontinued"']], // 435
+    [
+      'drug/shortages',
+      'status:current or to be discontinued', // 1,547 as the second form
+      ['status:"Current or to be discontinued"', 'status:(Current OR "To Be Discontinued")'],
+    ],
+    // Case that does not matter, or that the catalog does not settle, stays as typed.
+    ['device/510k', 'applicant:abbott Diabetes', ['applicant:"abbott Diabetes"']],
+    ['device/510k', 'applicant.exact:abbott Diabetes', ['applicant.exact:"abbott Diabetes"']],
+    ['drug/drugsfda', 'made_up:abbott Diabetes', ['made_up:"abbott Diabetes"']],
+    // Among other clauses, and excluded.
+    [
+      'drug/drugsfda',
+      'sponsor_name:novo nordisk inc AND products.route:oral',
+      ['sponsor_name:"NOVO NORDISK INC" AND products.route:oral'],
+    ],
+    [
+      'drug/drugsfda',
+      'NOT sponsor_name:Novo Nordisk Inc',
+      ['NOT sponsor_name:"NOVO NORDISK INC"', 'NOT sponsor_name:"Novo Nordisk Inc"'],
+    ],
+    [
+      'drug/drugsfda',
+      'products.route:oral OR sponsor_name:Novo Nordisk Inc AND products.route:topical',
+      [
+        '(products.route:oral OR sponsor_name:"NOVO NORDISK INC") AND products.route:topical',
+        'products.route:oral OR (sponsor_name:"NOVO NORDISK INC" AND products.route:topical)',
+        '(products.route:oral OR sponsor_name:"Novo Nordisk Inc") AND products.route:topical',
+      ],
+    ],
+    // A field group: a fixed term as stored, and a name as typed, since a single word beside it is.
+    [
+      'drug/shortages',
+      'status:(to be discontinued OR current AND resolved)',
+      [
+        'status:(("To Be Discontinued" OR Current) AND Resolved)',
+        'status:("To Be Discontinued" OR (Current AND Resolved))',
+      ],
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(Novo Nordisk OR Pfizer AND merck)',
+      [
+        'sponsor_name:(("Novo Nordisk" OR Pfizer) AND MERCK)',
+        'sponsor_name:("Novo Nordisk" OR (Pfizer AND MERCK))',
+      ],
+    ],
+  ] as [string, string, string[]][])('on %s, %s', (endpoint, search, forms) => {
+    expect(formsOf(search, endpoint)).toEqual(forms);
+  });
+
+  it('writes a wildcard on a field matched as one value as one term, its spaces escaped', () => {
+    // 22; no whole value is both NOVO and NORD*
+    expect(formsOf('sponsor_name:novo nord*', 'drug/drugsfda')).toEqual([
+      'sponsor_name:NOVO\\ NORD*',
+    ]);
+    expect(formsOf('sponsor_name:Novo Nord*', 'drug/drugsfda')).toEqual([
+      'sponsor_name:NOVO\\ NORD*',
+      'sponsor_name:Novo\\ Nord*',
+    ]);
+    expect(formsOf('sponsor_name:johnson and john*', 'drug/drugsfda')).toEqual([
+      'sponsor_name:JOHNSON\\ AND\\ JOHN*',
+      'sponsor_name:(JOHNSON AND JOHN*)',
+    ]);
+    // Words the server quoted, and the slash that would open a regular expression.
+    expect(formsOf('applicant.exact:Hologic/Gen-Probe diag*', 'device/510k')).toEqual([
+      'applicant.exact:Hologic\\/Gen-Probe\\ diag*',
+    ]);
+    expect(formsOf('applicant.exact:Smith & Neph*', 'device/510k')).toEqual([
+      'applicant.exact:Smith\\ &\\ Neph*',
+    ]);
+    expect(formsOf('sponsor_name:(novo nord* OR pfizer AND merck)', 'drug/drugsfda')).toEqual([
+      'sponsor_name:((NOVO\\ NORD* OR PFIZER) AND MERCK)',
+      'sponsor_name:(NOVO\\ NORD* OR (PFIZER AND MERCK))',
+    ]);
+  });
+
+  it.each([
+    // 14,941; `open,\\ cla*` matches none.
+    ['device/recall', 'recall_status:open, cla*', 'recall_status:Open,\\ Cla*'],
+    ['drug/shortages', 'therapeutic_category:TOTAL PAREN*', 'therapeutic_category:Total\\ Paren*'],
+    // No listed value opens with it (`Other` alone is one), or the wildcard stands inside.
+    ['animalandveterinary/event', 'animal.species:other cam*', 'animal.species:Other\\ cam*'],
+    [
+      'drug/shortages',
+      'therapeutic_category:total *nutrition',
+      'therapeutic_category:total\\ *nutrition',
+    ],
+  ])(
+    'writes a wildcard in the case of the listed values it opens: %s %s',
+    (endpoint, search, form) => {
+      expect(formsOf(search, endpoint)).toEqual([form]);
+    },
+  );
+
+  it('keeps AND around a wildcard where the field is searched by word', () => {
+    // 17
+    expect(formsOf('recalling_firm:Novo nord*', 'drug/enforcement')).toEqual([
+      'recalling_firm:(Novo AND nord*)',
+    ]);
+  });
+
+  it('suggests only queries that go out unchanged with no notice, on every cataloged field', () => {
+    const failed: string[] = [];
+    let settled = 0;
+    let checked = 0;
+    for (const endpoint of getCatalogedEndpoints()) {
+      for (const field of (getFieldGroups(endpoint) ?? []).flatMap((group) => group.fields)) {
+        for (const path of [field.path, `${field.path}.exact`]) {
+          const entry = caseSensitiveField(endpoint, path);
+          if (entry && (entry.storedCase || entry.storedValues)) settled += 1;
+          const stored = entry?.storedValues?.find((value) =>
+            /^[A-Za-z]+(?: [A-Za-z]+)+$/.test(value),
+          );
+          const values = [
+            'ab cd',
+            'Ab Cd',
+            'ab and cd',
+            'ab or Cd',
+            'ab-cd ef',
+            'ab/cd ef*',
+            'ab cd*',
+          ];
+          for (const value of [
+            ...values,
+            ...(stored ? [stored.toLowerCase(), stored.toUpperCase()] : []),
+          ]) {
+            for (const search of [`${path}:${value}`, `x:1 AND ${path}:${value}`]) {
+              for (const form of formsOf(search, endpoint)) {
+                checked += 1;
+                const again = prepareSearch(endpoint, form, ctx);
+                if (again.search !== form || again.searchNotice !== undefined) {
+                  failed.push(`${endpoint} ${search} → ${form} → ${again.search}`);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(failed).toEqual([]);
+    expect(settled).toBeGreaterThan(80);
+    expect(checked).toBeGreaterThan(10_000);
   });
 });
 

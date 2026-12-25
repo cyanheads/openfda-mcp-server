@@ -114,6 +114,11 @@ export interface FieldEntry {
    * holds, or its commonest. No stored value may be a case variant of one of these.
    */
   storedValues?: readonly string[];
+  /**
+   * True when a value of a field whose letter case is settled can hold the word `AND`
+   * (`SMITH AND NEPHEW`), so one between two words is not known to join two values.
+   */
+  storesAnd?: true;
   /** Data type reported by openFDA. */
   type: 'string' | 'date' | 'integer' | 'float' | 'boolean';
   /**
@@ -169,6 +174,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'never-lower',
+          storesAnd: true,
           note: 'Country of the reporter',
         },
       ],
@@ -257,6 +263,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'Active substance name reported for the drug (e.g. "ASPIRIN")',
         },
         {
@@ -290,6 +297,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'OpenFDA brand name',
         },
         {
@@ -299,6 +307,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'OpenFDA generic name',
         },
         {
@@ -500,6 +509,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'Generic name',
         },
         {
@@ -855,6 +865,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'Active ingredient name',
         },
         {
@@ -948,6 +959,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'bare',
           caseSensitive: 'bare',
           storedCase: 'never-lower',
+          storesAnd: true,
           note: 'Sponsor/applicant name, matched as the whole value and stored uppercase with a few exceptions (sponsor_name:"PFIZER"). An all-lowercase value without a wildcard is sent uppercase, any other as written',
         },
       ],
@@ -962,6 +974,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'never-lower',
+          storesAnd: true,
           note: 'Brand name of each product in the application (e.g. "ELIQUIS"), matched in any letter case; set on nearly every application, including those without an openfda block',
         },
       ],
@@ -1078,6 +1091,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'Brand name, on harmonized applications only — search products.brand_name to reach the rest',
         },
         {
@@ -1087,6 +1101,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'Generic name',
         },
         {
@@ -1148,6 +1163,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'Applicant (e.g. "BRISTOL MYERS SQUIBB")',
         },
       ],
@@ -1170,6 +1186,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'never-lower',
+          storesAnd: true,
           note: 'Brand name (e.g. "ELIQUIS")',
         },
         {
@@ -1446,6 +1463,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           countable: 'bare',
           sortable: 'bare',
           caseSensitive: 'bare',
+          storesAnd: true,
           storedValues: ['Available', 'Limited Availability', 'Unavailable'],
           note: 'Current availability: "Available", "Limited Availability", or "Unavailable"',
         },
@@ -1524,6 +1542,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'OpenFDA brand name',
         },
         {
@@ -1558,6 +1577,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'Generic name from the drug label openFDA linked the record to (e.g. "ORAL SEMAGLUTIDE" where generic_name reads "Semaglutide Tablet"); generic_name words combinations, salts, and formulations its own way, so search a label-derived name in both: generic_name:"ORAL SEMAGLUTIDE" OR openfda.generic_name:"ORAL SEMAGLUTIDE". A record carries the openfda block only when openFDA linked it to a label, so a miss on openfda.* alone does not show the drug is absent',
         },
         {
@@ -1748,6 +1768,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'exact',
           caseSensitive: 'exact',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'Reported reactions — an array of MedDRA terms (e.g. "DIARRHOEA"), not comma-separated text',
         },
         {
@@ -4106,6 +4127,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'bare',
           caseSensitive: 'bare',
           storedCase: 'upper',
+          storesAnd: true,
           note: 'Product type (e.g. "HUMAN PRESCRIPTION DRUG", "HUMAN OTC DRUG")',
         },
         {

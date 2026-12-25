@@ -108,6 +108,49 @@ export function rewriteLetterCase(endpoint: string, search: string): string {
   return pieces.join('');
 }
 
+/** A prefix before a final `*` in the letter case of the listed values it opens, where they agree on one. */
+function prefixAsListed(written: string, storedValues: readonly string[]): string | undefined {
+  const prefix = /^[^*\\]+(?=\*$)/.exec(written)?.[0].toLowerCase();
+  if (prefix === undefined) return;
+  const opened = storedValues.filter((value) => value.toLowerCase().startsWith(prefix));
+  const [form, ...others] = new Set(opened.map((value) => value.slice(0, prefix.length)));
+  return form === undefined || others.length > 0 ? undefined : `${form}*`;
+}
+
+/**
+ * The words of one value in its stored letter case, or as written where the
+ * catalog does not settle that case. A `never-lower` field stores nearly every
+ * value in uppercase and a few in mixed case, so words that hold both cases stay
+ * as written with `keepMixed`. A lowercase tail alone does not count:
+ * {@link rewriteLetterCase} may have changed the first word only.
+ */
+export function wordsAsStored(
+  endpoint: string,
+  path: string,
+  words: readonly string[],
+  keepMixed: boolean,
+): readonly string[] {
+  const field = caseSensitiveField(endpoint, path);
+  if (!field) return words;
+  if (field.storedValues) {
+    const written = words.join(' ');
+    const stored = prefixAsListed(written, field.storedValues) ?? storedForm(written, true, field);
+    let next = 0;
+    return words.map(({ length }) => {
+      const start = next;
+      next += length + 1;
+      return stored.slice(start, start + length);
+    });
+  }
+  const isMixed = () => words.some((word, i) => (i === 0 ? /[a-z]/ : /[A-Z]/).test(word));
+  if (!field.storedCase || (field.storedCase === 'never-lower' && keepMixed && isMixed())) {
+    return words;
+  }
+  return words.map((word) =>
+    field.storedCase === 'lower' ? word.toLowerCase() : word.toUpperCase(),
+  );
+}
+
 /** Whether the clause's letter case can be why it matched nothing. */
 function caseUnsettled(texts: readonly string[], isTerm: boolean, field: FieldEntry): boolean {
   if (isTerm && texts.every((text) => field.storedValues?.includes(unescaped(text)))) return false;

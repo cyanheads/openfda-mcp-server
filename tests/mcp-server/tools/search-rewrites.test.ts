@@ -11,7 +11,13 @@
 import type { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
+import {
+  caseSensitiveField,
+  getCatalogedEndpoints,
+  getFieldGroups,
+} from '@/mcp-server/tools/field-catalog.js';
 import { malformedSearchError, prepareSearch } from '@/mcp-server/tools/search-expression.js';
+import { readOperatorPluses } from '@/mcp-server/tools/search-rewrites.js';
 import { linearTiming } from '../../helpers/cpu-timing.js';
 
 const ctx = createMockContext({ errors: [malformedSearchError] });
@@ -200,6 +206,335 @@ describe('an unquoted value of several words on a field matched by its whole val
     expect(searchNotice).toBe(
       '`And` is searched as a word in `proprietary_name`, not read as an operator. Write `proprietary_name:"Bisoprolol Fumarate And Hydrochlorothiazide"` or `proprietary_name:("Bisoprolol Fumarate" AND Hydrochlorothiazide)`.',
     );
+  });
+});
+
+/*
+ * #168 — in URL form a `+` is a space. Between two plain words it can also be
+ * text, so the endpoint-blind separator step keeps it; on a field matched only as
+ * stored, a lowercase `or` between two `+` joins two values of that field.
+ */
+describe('a + beside and, or, not, or to on a field matched only as stored (#168)', () => {
+  it.each([
+    // 0 as `(DXN+OR+MNH)`, 1,537 as sent now.
+    ['device/510k', 'product_code:(dxn+or+mnh)', 'product_code:(DXN OR MNH)'],
+    ['device/510k', 'product_code:(dxn+Or+mnh)', 'product_code:(DXN OR MNH)'],
+    // 0 before, 259 now; then 0 before, 1,173 now.
+    ['drug/drugsfda', 'sponsor_name:(pfizer+or+merck)', 'sponsor_name:(PFIZER OR MERCK)'],
+    ['drug/shortages', 'status:(current+or+resolved)', 'status:(Current OR Resolved)'],
+    ['device/510k', 'product_code:(dxn+and+mnh)', 'product_code:(DXN AND MNH)'],
+    ['device/510k', 'product_code:(dxn+or+mnh+or+lzg)', 'product_code:(DXN OR MNH OR LZG)'],
+    ['device/510k', 'product_code:(dxn+or+not+mnh)', 'product_code:(DXN OR NOT MNH)'],
+    ['device/510k', 'product_code:(dxn+and+not+mnh)', 'product_code:(DXN AND NOT MNH)'],
+    // A space on one side of the word, where the other `+` reads as Lucene's required operator.
+    ['device/510k', 'product_code:(dxn+or mnh)', 'product_code:(DXN OR MNH)'],
+    ['device/510k', 'product_code:(dxn +or mnh)', 'product_code:(DXN  OR MNH)'],
+    ['device/510k', 'product_code:(dxn +or+mnh)', 'product_code:(DXN  OR MNH)'],
+    ['device/510k', 'product_code:(dxn or not+mnh)', 'product_code:(DXN OR NOT MNH)'],
+    // `not` is a stored product code, and Oregon is `OR`.
+    ['device/510k', 'product_code:(not+or+dxn)', 'product_code:("NOT" OR DXN)'],
+    ['device/510k', 'product_code:(dxn+or+or)', 'product_code:(DXN OR "OR")'],
+    ['device/510k', 'product_code:((dxn+or+mnh)+and+lzg)', 'product_code:((DXN OR MNH) AND LZG)'],
+    [
+      'device/510k',
+      'applicant:"abbott"+and+product_code:(dxn+or+mnh)',
+      'applicant:"abbott" AND product_code:(DXN OR MNH)',
+    ],
+    // The `/` of a value opens no regular expression.
+    [
+      'drug/shortages',
+      'therapeutic_category:(Analgesia/Addiction+or+Oncology)',
+      'therapeutic_category:("Analgesia/Addiction" OR Oncology)',
+    ],
+    [
+      'device/pma',
+      'pma_number:(p980040/s001+or+p970004/s002)',
+      'pma_number:("P980040/S001" OR "P970004/S002")',
+    ],
+    // A `+` that ends a word belongs to it.
+    ['device/covid19serology', 'group:(hiv++or+negative)', 'group:(HIV+ OR Negative)'],
+    // A field that stores nearly every value in uppercase takes both forms of `or`.
+    [
+      'drug/drugsfda',
+      'products.brand_name.exact:(lipitor+or+crestor)',
+      'products.brand_name.exact:(LIPITOR OR CRESTOR)',
+    ],
+    ['drug/drugsfda', 'sponsor_name:(PFIZER+or+MERCK)', 'sponsor_name:(PFIZER OR MERCK)'],
+  ])('%s sends %s as %s', (endpoint, search, expected) => {
+    expect(sent(search, endpoint)).toBe(expected);
+  });
+
+  it.each([
+    // 22 records; as loose words openFDA answers 1.
+    [
+      'drug/drugsfda',
+      'sponsor_name:(vistapharm+llc+or+esperion+theraps+inc)',
+      'sponsor_name:("VISTAPHARM LLC" OR "ESPERION THERAPS INC")',
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(novo+nordisk+inc+or+pfizer)',
+      'sponsor_name:("NOVO NORDISK INC" OR PFIZER)',
+    ],
+    // 171,104 reports; as loose words 70,764.
+    [
+      'drug/event',
+      'patient.drug.openfda.generic_name.exact:(fluconazole+or+levothyroxine+sodium+anhydrous)',
+      'patient.drug.openfda.generic_name.exact:(FLUCONAZOLE OR "LEVOTHYROXINE SODIUM ANHYDROUS")',
+    ],
+    [
+      'drug/orangebook',
+      'products.route.exact:(urethral+or+topical,+vaginal)',
+      'products.route.exact:(URETHRAL OR "TOPICAL, VAGINAL")',
+    ],
+    [
+      'drug/shortages',
+      'status:(current+or+to+be+discontinued)',
+      'status:(Current OR "To Be Discontinued")',
+    ],
+    ['drug/drugsfda', 'sponsor_name:(back+to+basics)', 'sponsor_name:("BACK TO BASICS")'],
+    // The one stored value that opens with `not`.
+    [
+      'device/event',
+      'patient.sequence_number_outcome:(death+or+not+applicable)',
+      'patient.sequence_number_outcome:(Death OR "Not Applicable")',
+    ],
+    [
+      'other/nsde',
+      'dosage_form:(tablet+or+not+applicable)',
+      'dosage_form:(TABLET OR "NOT APPLICABLE")',
+    ],
+    // A phrase would read the `*` as text.
+    [
+      'drug/orangebook',
+      'products.application_name.exact:(novo+nord*+or+pfizer)',
+      'products.application_name.exact:(NOVO\\ NORD* OR PFIZER)',
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(NOVO+NORD*+or+PFIZER)',
+      'sponsor_name:(NOVO\\ NORD* OR PFIZER)',
+    ],
+    [
+      'drug/orangebook',
+      'products.application_name.exact:(smith/kline+beech*+or+pfizer)',
+      'products.application_name.exact:(SMITH\\/KLINE\\ BEECH* OR PFIZER)',
+    ],
+    ['device/510k', 'product_code:(dxn+or+-mnh+lzg)', 'product_code:(DXN OR -"MNH LZG")'],
+  ])('sends the words of one value as that value: %s %s', (endpoint, search, expected) => {
+    expect(sent(search, endpoint)).toBe(expected);
+  });
+
+  it.each([
+    // 44, 23, and 30 records, where the two names apart match none, none, and 174.
+    ['drug/drugsfda', 'sponsor_name:(smith+and+nephew)', 'sponsor_name:("SMITH AND NEPHEW")'],
+    [
+      'drug/drugsfda',
+      'openfda.generic_name.exact:(carbidopa+and+levodopa)',
+      'openfda.generic_name.exact:("CARBIDOPA AND LEVODOPA")',
+    ],
+    [
+      'drug/orangebook',
+      'products.brand_name.exact:(telmisartan+and+hydrochlorothiazide)',
+      'products.brand_name.exact:("TELMISARTAN AND HYDROCHLOROTHIAZIDE")',
+    ],
+    [
+      'drug/orangebook',
+      'products.brand_name.exact:(TELMISARTAN+and+HYDROCHLOROTHIAZIDE)',
+      'products.brand_name.exact:("TELMISARTAN AND HYDROCHLOROTHIAZIDE")',
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(eli+lilly+and+co+or+pfizer)',
+      'sponsor_name:("ELI LILLY AND CO" OR PFIZER)',
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(smith+and+nephew+and+not+pfizer)',
+      'sponsor_name:("SMITH AND NEPHEW" AND NOT PFIZER)',
+    ],
+  ])('reads and as text where a stored value holds it: %s %s', (endpoint, search, expected) => {
+    expect(sent(search, endpoint)).toBe(expected);
+  });
+
+  it.each([
+    [
+      'drug/drugsfda',
+      'openfda.route.exact:(oral+and+topical)',
+      'openfda.route.exact:(ORAL AND TOPICAL)',
+    ],
+    [
+      'drug/orangebook',
+      'products.route.exact:(oral+and+topical,+vaginal)',
+      'products.route.exact:(ORAL AND "TOPICAL, VAGINAL")',
+    ],
+  ])(
+    'reads and as an operator where no stored value holds it: %s %s',
+    (endpoint, search, expected) => {
+      expect(sent(search, endpoint)).toBe(expected);
+    },
+  );
+
+  it.each([
+    ['device/510k', 'product_code:dxn+or+mnh', 'product_code:(DXN OR MNH)'],
+    ['device/510k', '-product_code:dxn+or+mnh', '-product_code:(DXN OR MNH)'],
+    [
+      'device/510k',
+      'product_code:dxn+or+mnh AND device_name:pump',
+      'product_code:(DXN OR MNH) AND device_name:pump',
+    ],
+    ['drug/drugsfda', 'sponsor_name:eli+lilly+and+co', 'sponsor_name:"ELI LILLY AND CO"'],
+    ['drug/shortages', 'status:to+be+discontinued', 'status:"To Be Discontinued"'],
+    [
+      'drug/event',
+      'primarysource.reportercountry.exact:antigua+and+barbuda',
+      'primarysource.reportercountry.exact:"ANTIGUA AND BARBUDA"',
+    ],
+    [
+      'drug/drugsfda',
+      'openfda.route.exact:intra-articular+or+rectal',
+      'openfda.route.exact:("INTRA-ARTICULAR" OR RECTAL)',
+    ],
+    ['drug/drugsfda', 'sponsor_name:NOVO+NORD*+to+X', 'sponsor_name:NOVO\\ NORD*\\ TO\\ X'],
+    // The word joins two clauses, not two values.
+    [
+      'device/510k',
+      'product_code:dxn+or+decision_date:20240101',
+      'product_code:DXN OR decision_date:20240101',
+    ],
+  ])('keeps every value of a clause with its field: %s %s', (endpoint, search, expected) => {
+    const prepared = prepareSearch(endpoint, search, ctx);
+    expect(prepared.search).toBe(expected);
+    expect(prepared.searchNotice).toBeUndefined();
+  });
+
+  it('reads an operator word at the end of a term as the form typed with spaces', () => {
+    for (const [plus, spaced] of [
+      ['product_code:dxn+or mnh', 'product_code:dxn or mnh'],
+      ['product_code:(dxn+and mnh)', 'product_code:(dxn and mnh)'],
+    ] as const) {
+      expect(prepareSearch('device/510k', plus, ctx), plus).toEqual(
+        prepareSearch('device/510k', spaced, ctx),
+      );
+    }
+  });
+
+  /*
+   * `(NOT PFIZER OR MERCK)` is every sponsor but Pfizer to openFDA, and `("NOT" PFIZER)`
+   * is Pfizer alone. Neither may stand in for what the caller typed.
+   */
+  it.each([
+    ['sponsor_name:(not+pfizer)', 'sponsor_name:("NOT PFIZER")'],
+    ['sponsor_name:not+pfizer', 'sponsor_name:"NOT PFIZER"'],
+    ['sponsor_name:(not+pfizer+or+merck)', 'sponsor_name:("NOT PFIZER OR MERCK")'],
+  ])('sends a term that opens with not as one value: %s', (search, expected) => {
+    expect(sent(search, 'drug/drugsfda')).toBe(expected);
+  });
+
+  it.each([
+    ['a field searched by word', 'food/enforcement', 'product_description:(salt+and+vinegar)'],
+    [
+      'a field that stores values in any case',
+      'other/nsde',
+      'proprietary_name:(oxycodone+and+acetaminophen)',
+    ],
+    ['a .exact form stored in any case', 'device/510k', 'applicant.exact:(smith+and+nephew)'],
+    [
+      'a mixed-case value where some are stored so',
+      'drug/drugsfda',
+      'products.brand_name.exact:(Tylenol+and+Codeine)',
+    ],
+    ['a value whose letter case is open', 'drug/drugsfda', 'sponsor_name:(Pfizer+or+merck)'],
+    ['a wildcard whose letter case is open', 'drug/drugsfda', 'sponsor_name:(pfizer+or+merc*)'],
+    ['an uncataloged path', 'device/510k', 'unknown_code:(dxn+or+mnh)'],
+    ['a quoted phrase', 'device/510k', 'product_code:"DXN+OR+MNH"'],
+    ['an escaped plus', 'device/510k', 'product_code:(DXN\\+OR\\+MNH)'],
+    ['a regular expression', 'device/510k', 'product_code:/D+or+M/'],
+    ['a range', 'drug/drugsfda', 'application_number:[a+or+b TO c]'],
+    ['a word that only starts with one', 'drug/drugsfda', 'sponsor_name:(NOVO+ORION)'],
+    ['a value that ends in a plus', 'device/covid19serology', 'group:(HIV+)'],
+    ['a value with no such word', 'drug/drugsfda', 'sponsor_name:(NOVO+NORDISK)'],
+  ])('leaves %s as written: %s %s', (_name, endpoint, search) => {
+    expect(sent(search, endpoint)).toBe(search);
+  });
+
+  // The separator step already reads a `+` beside an uppercase operator as a space.
+  it.each([
+    ['product_code:DXN+AND+medtronic', 'product_code:DXN AND medtronic'],
+    ['product_code:(DXN+OR+MNH)', 'product_code:(DXN OR MNH)'],
+  ])('leaves uppercase operators to the separator step: %s', (search, expected) => {
+    expect(sent(search, 'device/510k')).toBe(expected);
+  });
+
+  it('joins two values on every cataloged field that settles its letter case', () => {
+    let ruled = 0;
+    let kept = 0;
+    for (const endpoint of getCatalogedEndpoints()) {
+      for (const field of (getFieldGroups(endpoint) ?? []).flatMap((group) => group.fields)) {
+        for (const form of [field.path, `${field.path}.exact`]) {
+          const entry = caseSensitiveField(endpoint, form);
+          // A `+` before `(` is literal, so a value holding one is no plain word.
+          const values = entry?.storedValues?.filter((value) => !value.includes('(')) ?? [];
+          if (entry?.storedValues && values.length === 0) continue;
+          const [a = 'a1 b2', b = entry?.storedValues ? a : 'c3'] = values;
+          const plus = `${form}:(${`${a} or ${b}`.toLowerCase().replaceAll(' ', '+')})`;
+          if (!entry || (!entry.storedCase && !entry.storedValues)) {
+            kept += 1;
+            expect(sent(plus, endpoint)).toBe(plus);
+            continue;
+          }
+          ruled += 1;
+          const stored = [a, b].map((value) => {
+            const cased = entry.storedValues
+              ? value
+              : entry.storedCase === 'lower'
+                ? value
+                : value.toUpperCase();
+            return /[\s/-]/.test(cased) ? `"${cased}"` : cased;
+          });
+          expect(sent(plus, endpoint)).toBe(`${form}:(${stored.join(' OR ')})`);
+        }
+      }
+    }
+    expect(ruled).toBeGreaterThan(100);
+    expect(kept).toBeGreaterThan(200);
+  });
+
+  /** Every sequence of `length` tokens, joined by `+`. */
+  const sequences = (tokens: string[], length: number): string[][] =>
+    length === 0
+      ? [[]]
+      : sequences(tokens, length - 1).flatMap((head) => tokens.map((token) => [...head, token]));
+  const operatorWords = ['and', 'or', 'not', 'to', 'dxn', 'MNH*', '"lzg"'];
+  const plusSequences = [
+    ...sequences(operatorWords, 4),
+    ...sequences([...operatorWords, 'OR', 'a/b', 'a-b', '\\+', 'hiv+'], 3),
+    // Two slashes with a wildcard between their words are a regular expression.
+  ].filter((parts) => !parts.includes('MNH*') || parts.filter((part) => part === 'a/b').length < 2);
+
+  it.each([
+    ['device/510k', 'product_code'],
+    ['drug/drugsfda', 'sponsor_name'],
+    ['drug/orangebook', 'products.brand_name.exact'],
+    ['drug/shortages', 'status'],
+  ])('settles in one pass over sequences of tokens joined by +: %s %s', (endpoint, path) => {
+    const moved: string[] = [];
+    let ran = 0;
+    for (const parts of plusSequences) {
+      for (const search of [`${path}:(${parts.join('+')})`, `${path}:${parts.join('+')}`]) {
+        let once: string;
+        try {
+          once = prepareSearch(endpoint, search, ctx).search;
+        } catch {
+          continue;
+        }
+        ran += 1;
+        const twice = prepareSearch(endpoint, once, ctx).search;
+        if (twice !== once) moved.push(`${search} → ${once} → ${twice}`);
+      }
+    }
+    expect(moved).toEqual([]);
+    expect(ran).toBeGreaterThan(plusSequences.length);
   });
 });
 
@@ -527,6 +862,37 @@ describe('search rewrite timing', { timeout: 0 }, () => {
       (n) => `patient.drug.drugindication:(${'(& '.repeat(n / 4)}a${')'.repeat(n / 4)})`,
     ],
   ];
+
+  /** The `+` step reads a term only on a field matched as stored, which `product_code` on 510(k) is. */
+  const plusShapes: [string, (n: number) => string][] = [
+    ['one term of operator words', (n) => `product_code:${'a+or+'.repeat(n / 5)}b`],
+    ['one term of nothing but operator words', (n) => `product_code:(${'or+'.repeat(n / 3)}a)`],
+    ['many short terms', (n) => 'product_code:a+or+b '.repeat(n / 20)],
+    ['a run of + before the word', (n) => `product_code:(a${'+'.repeat(n)}or+b)`],
+    ['escaped + throughout', (n) => `product_code:(${'\\+'.repeat(n / 2)}+or+b)`],
+    ['one long word', (n) => `product_code:(${'a'.repeat(n)}+or+b)`],
+    ['slashes inside words', (n) => `product_code:(${'a/'.repeat(n / 2)}b+or+c)`],
+    ['slashes that open nothing', (n) => `product_code:(a+or+b ${'/ '.repeat(n / 2)})`],
+    ['nested groups', (n) => `product_code:${'(a+or+'.repeat(n / 6)}b${')'.repeat(n / 6)}`],
+    ['one long line ending in a break', (n) => `product_code:(${'a+or+'.repeat(n / 5)}b)\ny`],
+    ['breaks throughout', (n) => `product_code:(${'a+or\r\n'.repeat(n / 6)}b)`],
+  ];
+
+  it.each(plusShapes)('readOperatorPluses stays linear on %s', (_name, build) => {
+    const small = build(SIZES[0]!);
+    expect(readOperatorPluses('device/510k', small)).not.toBe(small);
+    let ratio = 0;
+    for (const size of SIZES.slice(1)) {
+      const { t5k, t320k: tSize } = linearTiming(
+        (search: string) => readOperatorPluses('device/510k', search),
+        small,
+        build(size),
+      );
+      expect(tSize, `${size} characters`).toBeLessThan(500_000);
+      ratio = tSize / t5k;
+    }
+    expect(ratio).toBeLessThan(256);
+  });
 
   it.each(shapes)('stays linear on %s', (_name, build) => {
     const run = (search: string) => {

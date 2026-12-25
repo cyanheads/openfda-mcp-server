@@ -149,6 +149,16 @@ describe('field catalog', () => {
       expect(entry?.storedValues).toBeUndefined();
     });
 
+    // A field with no settled case is left as typed, so what its values hold is not recorded.
+    it('records that a value can hold AND only where the letter case is settled', () => {
+      const holding = allEntries().filter(({ field }) => field.storesAnd);
+      expect(holding.filter(({ field }) => !field.storedCase && !field.storedValues)).toEqual([]);
+      expect(entryAt('drug/drugsfda', 'sponsor_name')?.storesAnd).toBe(true); // SMITH AND NEPHEW
+      expect(entryAt('drug/drugsfda', 'openfda.generic_name')?.storesAnd).toBe(true);
+      expect(entryAt('drug/drugsfda', 'openfda.route')?.storesAnd).toBeUndefined();
+      expect(entryAt('device/510k', 'product_code')?.storesAnd).toBeUndefined();
+    });
+
     it('finds the entry by the form that matches only as stored', () => {
       const found = (endpoint: string, expression: string) =>
         caseSensitiveField(endpoint, expression)?.path;
