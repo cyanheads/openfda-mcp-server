@@ -1,3 +1,4 @@
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -791,6 +792,12 @@ describe('openfda_count_values', () => {
         'drug/drugsfda',
         'submissions.submission_type:"ORIG" AND submissions.submission_status_date:[20230101 TO *]',
         `openFDA matches each clause against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.submission_status_date\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%' AND rpad(replace(s->>'submission_status_date', '-', ''), 8, '01') >= '20230101')\`.`,
+      ],
+      // The condition states no regular expression, so the notice names the clause it leaves out (#169).
+      [
+        'drug/drugsfda',
+        'submissions.submission_type:"ORIG" AND submissions.submission_status:/A.*/',
+        `openFDA matches each clause against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.submission_status\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%')\`. That condition leaves out \`submissions.submission_status:/A.*/\`, which it cannot state, so compare it separately.`,
       ],
     ] as const)('names the %s search tool, on both surfaces', async (endpoint, search, notice) => {
       mockQuery.mockResolvedValue(TALLY);
@@ -1755,5 +1762,101 @@ describe('openfda_count_values', () => {
       });
       expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
     });
+  });
+});
+
+describe('openfda_count_values — field input alias (#171)', () => {
+  beforeEach(() => {
+    mockQuery.mockReset();
+    mockQuery.mockResolvedValue({
+      meta: { lastUpdated: '2026-01-01' },
+      results: [
+        { term: 'NAUSEA', count: 100 },
+        { term: 'FATIGUE', count: 50 },
+      ],
+    });
+    vi.mocked(getOpenFdaService).mockReturnValue({ query: mockQuery } as never);
+  });
+
+  const FIELD = 'patient.reaction.reactionmeddrapt.exact';
+
+  /** Calls the tool with raw wire arguments, as a client would send them. */
+  const call = (args: Record<string, unknown>) => runToolContract(countValuesTool, args as never);
+
+  /** The error a rejected call carries on `structuredContent`. */
+  const errorOf = (result: Awaited<ReturnType<typeof call>>) =>
+    (
+      result.structuredContent as unknown as {
+        error: {
+          code: number;
+          message: string;
+          data?: { reason?: string; recovery?: { hint?: string } };
+        };
+      }
+    ).error;
+
+  it('answers field as it answers count, on both surfaces', async () => {
+    const rest = { endpoint: 'drug/event', search: 'serious:1', limit: 10 };
+    const withCount = await call({ ...rest, count: FIELD });
+    const withField = await call({ ...rest, field: FIELD });
+
+    expect(withField.isError).toBeUndefined();
+    expect(withField.structuredContent).toMatchObject({
+      results: [
+        { term: 'NAUSEA', count: 100 },
+        { term: 'FATIGUE', count: 50 },
+      ],
+    });
+    expect(withField.structuredContent).toEqual(withCount.structuredContent);
+    expect(textOf(withField.content)).toBe(textOf(withCount.content));
+    expect(mockQuery.mock.calls[1]?.slice(0, 2)).toEqual(mockQuery.mock.calls[0]?.slice(0, 2));
+    expect(mockQuery.mock.calls[1]?.[1]).toMatchObject({ count: FIELD });
+  });
+
+  it.each([
+    ['the same path', FIELD],
+    ['another path', 'serious'],
+  ])('rejects field sent beside count with %s, naming the alias', async (_label, field) => {
+    const result = await call({ endpoint: 'drug/event', count: FIELD, field });
+
+    expect(result.isError).toBe(true);
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data?.reason).toBe('invalid_arguments');
+    const hint = 'field is an alias of count; send one of them, not both.';
+    expect(error.data?.recovery?.hint).toContain(hint);
+    expect(textOf(result.content)).toContain(hint);
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['neither count nor field', { endpoint: 'drug/event' }],
+    ['a blank field', { endpoint: 'drug/event', field: '  ' }],
+    ['a key that is no alias', { endpoint: 'drug/event', count: FIELD, facet: 'serious' }],
+    ['an endpoint outside the enum', { endpoint: 'drug/nope', field: FIELD }],
+  ])('still rejects %s', async (_label, args) => {
+    const result = await call(args);
+
+    expect(result.isError).toBe(true);
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_arguments' },
+    });
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  it('advertises count and not field', () => {
+    const schema = z.toJSONSchema(countValuesTool.input, { io: 'input' }) as {
+      properties: Record<string, unknown>;
+      required: string[];
+    };
+    expect(Object.keys(schema.properties)).toEqual([
+      'endpoint',
+      'count',
+      'search',
+      'interval',
+      'limit',
+    ]);
+    expect(schema.required).toEqual(['endpoint', 'count']);
   });
 });
