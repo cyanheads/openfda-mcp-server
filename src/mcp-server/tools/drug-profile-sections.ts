@@ -83,15 +83,14 @@ export function originalPackager(rec: Record<string, unknown>): boolean | null {
 
 /** Derive a human marketing/approval status from a Drugs@FDA application record. */
 function deriveMarketingStatus(app: Record<string, unknown>): string | null {
-  const products = app.products as Array<Record<string, unknown>> | undefined;
-  if (Array.isArray(products)) {
-    const statuses = [
-      ...new Set(
-        products.map((p) => p.marketing_status).filter((s): s is string => typeof s === 'string'),
-      ),
-    ];
-    if (statuses.length > 0) return statuses.join(', ');
-  }
+  const statuses = [
+    ...new Set(
+      productsOf(app)
+        .map((p) => p.marketing_status)
+        .filter((s): s is string => typeof s === 'string'),
+    ),
+  ];
+  if (statuses.length > 0) return statuses.join(', ');
   const submissions = app.submissions as Array<Record<string, unknown>> | undefined;
   if (Array.isArray(submissions)) {
     if (submissions.some((s) => s.submission_status === 'AP')) return 'Approved';
@@ -115,6 +114,29 @@ function startsWithWords(text: string, lead: string): boolean {
   const prefix = wordsOf(lead);
   return prefix.length > 0 && prefix.every((word, i) => words[i] === word);
 }
+
+/**
+ * How `term` sits in a record's names, by whole words: in a `generic` name, opening a
+ * `brand` name (`Humalog` of `Humalog KwikPen`), or only `inside` a longer brand
+ * (`adrenaline` of `Anti Bacterial Hand Gel Adrenaline`), which can be another drug's.
+ * Undefined when no name holds it.
+ */
+export function nameMatch(
+  term: string,
+  generics: readonly string[],
+  brands: readonly string[],
+): 'generic' | 'brand' | 'inside' | undefined {
+  if (generics.some((name) => containsWords(name, term))) return 'generic';
+  if (brands.some((name) => startsWithWords(name, term))) return 'brand';
+  return brands.some((name) => containsWords(name, term)) ? 'inside' : undefined;
+}
+
+/** True when either name's words hold the other's: `MINOXIDIL` and `MINOXIDIL TOPICAL 2%`. */
+export const sharesName = (a: string, b: string) => containsWords(a, b) || containsWords(b, a);
+
+/** True when a name in each list is one drug's: they share words, and both join ingredients or neither does. */
+export const agreeOnGeneric = (a: readonly string[], b: readonly string[]) =>
+  a.some((x) => b.some((y) => sharesName(x, y) && joinsIngredients(x) === joinsIngredients(y)));
 
 /** A name that joins several ingredients (`sitagliptin and metformin`, `a/b`). */
 const COMBINATION = /\s(?:and|with)\s|[,;/+]/i;
@@ -155,9 +177,7 @@ function productRank(
   key: string,
 ): number[] {
   const brand = typeof product.brand_name === 'string' ? product.brand_name : '';
-  const ingredients = (Array.isArray(product.active_ingredients) ? product.active_ingredients : [])
-    .map((ingredient) => (ingredient as Record<string, unknown>).name)
-    .filter((name): name is string => typeof name === 'string');
+  const ingredients = ingredientsOf(product);
   const ingredientWords = new Set(ingredients.flatMap(wordsOf));
   const combination = COMBINATION.test(key);
   const brandOwn =
@@ -176,6 +196,36 @@ function productRank(
     Number(/^(?:NDA|BLA)/i.test(applicationNumber)),
     marketingRank(product.marketing_status),
   ];
+}
+
+/** A Drugs@FDA application's `products[]`, empty when the record carries none. */
+function productsOf(app: Record<string, unknown>): Record<string, unknown>[] {
+  return Array.isArray(app.products) ? (app.products as Record<string, unknown>[]) : [];
+}
+
+/** The names of a Drugs@FDA product's active ingredients. */
+function ingredientsOf(product: Record<string, unknown>): string[] {
+  return (Array.isArray(product.active_ingredients) ? product.active_ingredients : [])
+    .map((ingredient) => (ingredient as Record<string, unknown>).name)
+    .filter((name): name is string => typeof name === 'string');
+}
+
+/**
+ * A Drugs@FDA application's names, for {@link nameMatch}: its products' brands, and its
+ * generic names, openFDA's harmonized ones ahead of each product's own ingredients.
+ */
+export function applicationNames(app: Record<string, unknown>): {
+  brands: string[];
+  generics: string[];
+} {
+  const products = productsOf(app);
+  return {
+    brands: strings(products.map((product) => product.brand_name)),
+    generics: [
+      ...strings(openfdaOf(app).generic_name),
+      ...strings(products.map((product) => ingredientsOf(product).join(' AND '))),
+    ],
+  };
 }
 
 /** Digits of an application or submission number, for tie-breaks; unnumbered sorts last. */
@@ -204,7 +254,7 @@ export function pickApplication(
   let bestOrdinal = Number.POSITIVE_INFINITY;
   for (const app of applications) {
     const number = typeof app.application_number === 'string' ? app.application_number : '';
-    const products = Array.isArray(app.products) ? (app.products as Record<string, unknown>[]) : [];
+    const products = productsOf(app);
     const rank = (products.length > 0 ? products : [{}])
       .map((product) => productRank(product, number, input, key))
       .reduce((a, b) => (compareRanks(a, b) >= 0 ? a : b));
@@ -327,13 +377,12 @@ export function supplementAfterLabel(
 
 /** The approval section for a picked application, ranked among `candidates` matches. */
 export function approvalOf(app: Record<string, unknown>, candidates: number): Approval {
-  const products = Array.isArray(app.products) ? (app.products as Record<string, unknown>[]) : [];
   return {
     applicationNumber: first(app.application_number),
     sponsor: first(app.sponsor_name),
     marketingStatus: deriveMarketingStatus(app),
     ...originalApproval(app),
-    brandNames: strings(products.map((product) => product.brand_name)),
+    brandNames: applicationNames(app).brands,
     candidates,
   };
 }

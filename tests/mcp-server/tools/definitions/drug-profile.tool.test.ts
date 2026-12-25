@@ -25,6 +25,7 @@ import {
 } from '@/mcp-server/tools/definitions/drug-profile.tool.js';
 import {
   isIngredientAlone,
+  nameMatch,
   originalApproval,
   pickApplication,
   supplementAfterLabel,
@@ -4428,6 +4429,327 @@ describe('openfda_drug_profile', () => {
       );
     });
   });
+
+  /**
+   * A label can carry the typed name only inside a longer brand, on a different drug:
+   * `adrenaline` is on one US label, a hand gel's. Records as api.fda.gov returned them
+   * on 2026-12-25, trimmed to the fields the profile reads.
+   */
+  describe('a name found only inside a longer brand (#166)', () => {
+    const label = (
+      brand: string,
+      generic: string,
+      application = 'M003',
+      set = brand,
+    ): ReturnType<typeof labelRecord> =>
+      labelRecord({
+        set,
+        generic,
+        brand,
+        manufacturer: 'Acme',
+        ndc: '0000-0001',
+        application,
+        original: true,
+      });
+    const HAND_GEL = label('Anti Bacterial Hand Gel Adrenaline', 'ALCOHOL');
+    const MELON_MUSE = label('Melon Muse', 'ALCOHOL');
+    const MUSE: ApplicationRow = [
+      'NDA020700',
+      'MEDA PHARMS',
+      [['MUSE', 'Prescription', 'Yes', ['ALPROSTADIL']]],
+    ];
+
+    const profile = async (drug: string, upstream: ProfileUpstream) => {
+      mockQuery.mockImplementation(serveProfile(upstream));
+      const result = await runToolContract(drugProfileTool, { drug });
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        approval: { applicationNumber: string } | null;
+        identity: { brand_names: string[] };
+        label: unknown;
+        meta: { fanOutKey: string; resolvedVia: string };
+        notice?: string;
+      };
+      if (structured.notice) expect(textOfResult(result)).toContain(structured.notice);
+      return structured;
+    };
+    const searched = (endpoint: string) =>
+      mockQuery.mock.calls
+        .filter(([name]) => name === endpoint)
+        .map(([, params]) => (params as { search: string }).search);
+    const PART = 'is only part of the brand name';
+
+    it('keys on the typed name, not the other drug, and says what the label is', async () => {
+      const {
+        approval,
+        identity,
+        label: shown,
+        meta,
+        notice,
+      } = await profile('adrenaline', {
+        flagged: [HAND_GEL],
+        selection: { results: [] },
+      });
+
+      expect(meta.fanOutKey).toBe('adrenaline');
+      expect(searched('drug/enforcement')).toEqual([
+        'openfda.generic_name:"adrenaline" OR product_description:"adrenaline"',
+      ]);
+      expect(searched('drug/shortages')).toEqual([
+        'generic_name:"adrenaline" OR openfda.generic_name:"adrenaline"',
+      ]);
+      expect(searched('drug/drugsfda')).toEqual([
+        selectionSearch('adrenaline'),
+        'openfda.generic_name:"adrenaline" OR products.active_ingredients.name:"adrenaline"',
+      ]);
+      expect(approval).toBeNull();
+      expect(identity.brand_names).toEqual(['Anti Bacterial Hand Gel Adrenaline']);
+      expect(shown).not.toBeNull();
+      expect(notice).toBe(
+        '`adrenaline` is only part of the brand name `Anti Bacterial Hand Gel Adrenaline` (generic `ALCOHOL`), so identity and label may describe another drug; recalls and shortage were searched under `adrenaline`. If US labels use another name for the drug you mean, profile its US generic name.',
+      );
+    });
+
+    it('keys on the ingredient of an application whose own brand opens with the name', async () => {
+      const upstream = {
+        flagged: [MELON_MUSE],
+        selection: { results: applications([MUSE]) },
+      };
+      const { approval, meta, notice } = await profile('MUSE', upstream);
+
+      expect(approval?.applicationNumber).toBe('NDA020700');
+      expect(meta.fanOutKey).toBe('ALPROSTADIL');
+      expect(searched('drug/enforcement')).toEqual([
+        'openfda.generic_name:"ALPROSTADIL" OR product_description:"ALPROSTADIL"',
+      ]);
+      // The application has no label of its own here, so the sanitizer's is still the one shown.
+      expect(notice).toContain(
+        '`MUSE` is only part of the brand name `Melon Muse` (generic `ALCOHOL`), so identity and label may describe another drug; recalls and shortage were searched under `ALPROSTADIL`.',
+      );
+      expect(notice).not.toContain('If US labels use another name');
+    });
+
+    it('says nothing once the application’s own label is the one shown', async () => {
+      const { identity, meta, notice } = await profile('MUSE', {
+        flagged: [MELON_MUSE],
+        selection: { results: applications([MUSE]) },
+        ownLabel: [label('MUSE', 'ALPROSTADIL', 'NDA020700')],
+      });
+
+      expect(identity.brand_names).toEqual(['MUSE']);
+      expect(meta.fanOutKey).toBe('ALPROSTADIL');
+      expect(notice ?? '').not.toContain(PART);
+    });
+
+    it.each([
+      ['its generic is the ingredient', 'M032', 'MINOXIDIL'],
+      ['it is filed under that application', 'NDA019501', 'MINOXIDIL TOPICAL 2%'],
+      ['it is filed there under a salt name', 'NDA019501', 'MINOXIDIL SULFATE'],
+    ])(
+      'says nothing about a longer brand the application confirms: %s',
+      async (_label, application, generic) => {
+        const { approval, meta, notice } = await profile('Rogaine', {
+          flagged: [label("Women's Rogaine", generic, application)],
+          selection: {
+            results: applications([
+              ['NDA019501', 'KENVUE', [['ROGAINE', 'Over-the-counter', 'Yes', ['MINOXIDIL']]]],
+            ]),
+          },
+        });
+
+        expect(approval?.applicationNumber).toBe('NDA019501');
+        expect(meta.fanOutKey).toBe('MINOXIDIL');
+        expect(notice ?? '').not.toContain(PART);
+      },
+    );
+
+    const CONSTA = label('RISPERDAL CONSTA', 'RISPERIDONE', 'NDA021346');
+    const CONSTA_ROW: ApplicationRow = [
+      'NDA021346',
+      'J AND J',
+      [['RISPERDAL CONSTA', 'Prescription', 'Yes', ['RISPERIDONE']]],
+    ];
+    const DISKUS = label('FLOVENT DISKUS', 'FLUTICASONE PROPIONATE', 'NDA020833');
+    const DISKUS_ROW: ApplicationRow = [
+      'NDA020833',
+      'GLAXO',
+      [['FLOVENT DISKUS', 'Prescription', 'Yes', ['FLUTICASONE PROPIONATE']]],
+    ];
+    const SEREVENT_ROW: ApplicationRow = [
+      'NDA020692',
+      'GLAXO',
+      [['SEREVENT DISKUS', 'Discontinued', 'No', ['SALMETEROL XINAFOATE']]],
+    ];
+    const ADVAIR_ROW: ApplicationRow = [
+      'NDA021077',
+      'GLAXO',
+      [['ADVAIR DISKUS', 'Prescription', 'No', ['FLUTICASONE PROPIONATE', 'SALMETEROL XINAFOATE']]],
+    ];
+
+    it.each([
+      ['Consta', CONSTA, [CONSTA_ROW], 'RISPERIDONE'],
+      ['Diskus', DISKUS, [DISKUS_ROW, SEREVENT_ROW], 'Diskus'],
+      ['Diskus', DISKUS, [DISKUS_ROW, ADVAIR_ROW], 'Diskus'],
+    ] as const)(
+      'keys on the label’s generic only when every application matched carries it: %s (%#)',
+      async (drug, shown, rows, key) => {
+        const { meta, notice } = await profile(drug, {
+          flagged: [shown],
+          selection: { results: applications([...rows]) },
+        });
+        expect(meta.fanOutKey).toBe(key);
+        expect(notice).toContain(PART);
+        expect(notice).toContain(`recalls and shortage were searched under \`${key}\`.`);
+      },
+    );
+
+    it('names the application’s brand when its own label carries another', async () => {
+      const { identity, meta, notice } = await profile('PM', {
+        flagged: [label('Pain Relief PM', 'ACETAMINOPHEN, DIPHENHYDRAMINE HCL')],
+        selection: {
+          results: applications([
+            [
+              'NDA020943',
+              'RECRO',
+              [['VERELAN PM', 'Prescription', 'Yes', ['VERAPAMIL HYDROCHLORIDE']]],
+            ],
+          ]),
+        },
+        ownLabel: [label('Verapamil Hydrochloride', 'VERAPAMIL HYDROCHLORIDE', 'NDA020943')],
+      });
+      expect(identity.brand_names).toEqual(['Verapamil Hydrochloride']);
+      expect(meta.fanOutKey).toBe('PM');
+      expect(notice).toContain(
+        '`PM` is only part of the brand name `VERELAN PM` (generic `VERAPAMIL HYDROCHLORIDE`), so identity, label, and approval may describe another drug; recalls and shortage were searched under `PM`.',
+      );
+    });
+
+    it('names the application’s brand when no label carries the name', async () => {
+      const { meta, notice } = await profile('Dromoran', {
+        selection: {
+          results: applications([
+            [
+              'NDA008720',
+              'VALEANT',
+              [['LEVO-DROMORAN', 'Discontinued', 'No', ['LEVORPHANOL TARTRATE']]],
+            ],
+          ]),
+        },
+      });
+      expect(meta).toMatchObject({ fanOutKey: 'Dromoran', resolvedVia: 'none' });
+      expect(notice).toContain(
+        '`Dromoran` is only part of the brand name `LEVO-DROMORAN`, so approval may describe another drug; recalls and shortage were searched under `Dromoran`.',
+      );
+    });
+
+    it('joins the ingredients of an application that has no generic name', async () => {
+      const { meta } = await profile('Twinject', {
+        flagged: [label('Extra Twinject Rub', 'MENTHOL')],
+        selection: {
+          results: applications([
+            ['NDA000001', 'ACME', [['TWINJECT', 'Prescription', 'Yes', ['ALPHA', 'BETA']]]],
+          ]),
+        },
+      });
+      expect(meta.fanOutKey).toBe('ALPHA AND BETA');
+    });
+
+    it('reads the generic name of the application first', async () => {
+      const [application] = applications([MUSE]);
+      const { meta } = await profile('MUSE', {
+        flagged: [MELON_MUSE],
+        selection: {
+          results: [{ ...application, openfda: { generic_name: ['ALPROSTADIL URETHRAL'] } }],
+        },
+      });
+      expect(meta.fanOutKey).toBe('ALPROSTADIL URETHRAL');
+    });
+
+    it('keys on the typed name when the application only holds it as an ingredient', async () => {
+      const { approval, meta, notice } = await profile('camphor', {
+        flagged: [label('Icy Camphor Rub', 'MENTHOL')],
+        selection: {
+          results: applications([
+            ['NDA000002', 'ACME', [['OTHERBRAND', 'Prescription', 'Yes', ['CAMPHOR']]]],
+          ]),
+        },
+      });
+      expect(approval?.applicationNumber).toBe('NDA000002');
+      expect(meta.fanOutKey).toBe('camphor');
+      expect(notice).toContain('so identity and label may describe another drug;');
+    });
+
+    it('counts the approval among what may be another drug when it too holds the name inside', async () => {
+      const { approval, meta, notice } = await profile('Muse', {
+        flagged: [MELON_MUSE],
+        selection: {
+          results: applications([
+            ['NDA000003', 'ACME', [['COLD MUSE RELIEF', 'Prescription', 'Yes', ['ZINC']]]],
+          ]),
+        },
+      });
+      expect(approval?.applicationNumber).toBe('NDA000003');
+      expect(meta.fanOutKey).toBe('Muse');
+      expect(notice).toContain('so identity, label, and approval may describe another drug;');
+    });
+
+    it('names identity alone for an NDC listing, and gives the advice once', async () => {
+      const {
+        label: shown,
+        meta,
+        notice,
+      } = await profile('adrenaline', {
+        ndc: [{ brand_name: 'Hand Gel Adrenaline', generic_name: 'Alcohol', openfda: {} }],
+        selection: { results: [] },
+      });
+      expect(meta).toMatchObject({ resolvedVia: 'ndc', fanOutKey: 'adrenaline' });
+      expect(shown).toBeNull();
+      expect(notice).toContain('No drug label or Drugs@FDA application matched `adrenaline`');
+      expect(notice).toContain(
+        '`adrenaline` is only part of the brand name `Hand Gel Adrenaline` (generic `Alcohol`), so identity may describe another drug; recalls and shortage were searched under `adrenaline`.',
+      );
+      expect(notice?.match(/profile its US generic name/g)).toHaveLength(1);
+    });
+
+    it('leaves out a generic name the record does not carry', async () => {
+      const { notice } = await profile('adrenaline', {
+        flagged: [{ openfda: { brand_name: ['Hand Gel Adrenaline'] } }],
+        selection: { results: [] },
+      });
+      expect(notice).toContain('the brand name `Hand Gel Adrenaline`, so identity');
+    });
+
+    it.each([
+      ['Humalog', 'Humalog KwikPen', 'INSULIN LISPRO', 'INSULIN LISPRO'],
+      ['Tylenol', 'TYLENOL Extra Strength', 'ACETAMINOPHEN', 'ACETAMINOPHEN'],
+      ['menthol', 'Icy Menthol Rub', 'CAMPHOR AND MENTHOL', 'menthol'],
+    ])(
+      'changes nothing for %s, which opens the brand or is in the generic name: %s',
+      async (drug, brand, generic, key) => {
+        const { meta, notice } = await profile(drug, {
+          flagged: [label(brand, generic)],
+          selection: { results: [] },
+        });
+        expect(meta.fanOutKey).toBe(key);
+        expect(notice ?? '').not.toContain(PART);
+      },
+    );
+
+    it('says nothing when the application’s own label only qualifies a brand the name opened', async () => {
+      const { identity, meta, notice } = await profile('Motrin', {
+        flagged: [label('Motrin IB', 'IBUPROFEN', 'M013')],
+        selection: {
+          results: applications([
+            ['NDA020516', 'KENVUE', [["CHILDREN'S MOTRIN", 'Prescription', 'Yes', ['IBUPROFEN']]]],
+          ]),
+        },
+        ownLabel: [label("Children's Motrin", 'IBUPROFEN', 'NDA020516')],
+      });
+      expect(identity.brand_names).toEqual(["Children's Motrin"]);
+      expect(meta.fanOutKey).toBe('IBUPROFEN');
+      expect(notice ?? '').not.toContain(PART);
+    });
+  });
 });
 
 /**
@@ -5720,6 +6042,28 @@ describe('isIngredientAlone', () => {
     ['---', 'Epinephrine Injection', 'Injection', false, 'a key with no words'],
   ] as const)('%j in %j (form %j): %s %s', (key, generic_name, dosage_form, alone, _why) => {
     expect(isIngredientAlone({ generic_name, dosage_form }, key)).toBe(alone);
+  });
+});
+
+/** How a typed name sits in a record's names, read by whole words (#166). */
+describe('nameMatch', () => {
+  it.each([
+    // [term, generics, brands, match]
+    ['adrenaline', ['ALCOHOL'], ['Anti Bacterial Hand Gel Adrenaline'], 'inside'],
+    ['MUSE', ['ALCOHOL'], ['Melon Muse'], 'inside'],
+    ['Humalog', ['INSULIN LISPRO'], ['Humalog KwikPen'], 'brand'],
+    ['humalog kwikpen', ['INSULIN LISPRO'], ['Humalog KwikPen'], 'brand'],
+    ['metformin', ['METFORMIN HYDROCHLORIDE'], ['Glucophage'], 'generic'],
+    // The generic name decides first, and any name on the record counts.
+    ['menthol', ['CAMPHOR AND MENTHOL'], ['Menthol Rub'], 'generic'],
+    ['menthol', ['CAMPHOR', 'MENTHOL'], ['Icy Menthol'], 'generic'],
+    ['tylenol', ['ACETAMINOPHEN'], ["Children's Tylenol", 'Tylenol'], 'brand'],
+    // Part of a word is no match.
+    ['muse', ['ALCOHOL'], ['Amusement'], undefined],
+    ['muse', [], [], undefined],
+    ['---', ['ALCOHOL'], ['Melon Muse'], undefined],
+  ] as const)('%j in generics %j and brands %j is %s', (term, generics, brands, match) => {
+    expect(nameMatch(term, generics, brands)).toBe(match);
   });
 });
 

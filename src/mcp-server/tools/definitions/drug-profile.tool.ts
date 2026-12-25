@@ -15,19 +15,24 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { defaultIsTransient } from '@cyanheads/mcp-ts-core/utils';
 import {
+  agreeOnGeneric,
+  applicationNames,
   approvalOf,
   containsWords,
   first,
   joinsIngredients,
+  nameMatch,
   openfdaOf,
   originalPackager,
   pickApplication,
+  sharesName,
   strings,
   summarizeShortage,
   supplementAfterLabel,
 } from '@/mcp-server/tools/drug-profile-sections.js';
 import { codeLiteral, recordItem, recordLine, truncate } from '@/mcp-server/tools/format-utils.js';
 import { nonBlankString } from '@/mcp-server/tools/schema-utils.js';
+import { listed } from '@/mcp-server/tools/search-clauses.js';
 import {
   foldDiacritics,
   foldSmartPunctuation,
@@ -142,6 +147,7 @@ const PROFILE_DEADLINE_MS = 50_000;
 const CANDIDATE_LIMIT = 100;
 
 const SHORTER_NAME = 'Use a shorter brand or generic name.';
+const US_GENERIC_NAME = 'profile its US generic name.';
 
 /** A sub-query that failed, kept so the caller learns the section is unknown rather than absent. */
 interface SectionFailure {
@@ -275,6 +281,15 @@ function identityFromLabel(rec: Record<string, unknown>, preferredApplication?: 
   };
 }
 
+/** Every generic and brand name the resolved label or drug/ndc record carries, for {@link nameMatch}. */
+function resolvedNames(
+  label: Record<string, unknown> | undefined,
+  { brand_names, generic_name }: Identity,
+): { brands: string[]; generics: string[] } {
+  const generics = label ? openfdaOf(label).generic_name : generic_name;
+  return { brands: brand_names, generics: strings(generics) };
+}
+
 /** Build identity from a drug/ndc record (top-level fields + openfda cross-refs). */
 function identityFromNdc(rec: Record<string, unknown>): Identity {
   const o = openfdaOf(rec);
@@ -398,7 +413,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         fanOutKey: z
           .string()
           .describe(
-            'Name the recall/enforcement and shortage sub-queries ran against, and the Drugs@FDA approval search when the input name matches no application — the input term when it is whole words of the resolved generic name (an ingredient such as "metformin" or "adalimumab", so one label\'s product-specific generic does not narrow them), otherwise the resolved generic name, falling back to a brand name, then the input term. Derived from the label the name itself matched, before any swap to the approval\'s own label. The adverse-event sub-queries instead key off the input term to match heterogeneous reporter-entered values.',
+            'Name the recall/enforcement and shortage sub-queries ran against, and the Drugs@FDA approval search when the input name matches no application — the input term when it is whole words of the resolved generic name (an ingredient such as "metformin" or "adalimumab", so one label\'s product-specific generic does not narrow them), otherwise the resolved generic name, falling back to a brand name, then the input term. When the name is only inside a longer brand, that label can be another drug\'s, so the key is the ingredient of the picked application when its own brand opens with the name, else the label\'s generic when every matched application carries it, else the input term. Derived from the label the name itself matched, before any swap to the approval\'s own label. The adverse-event sub-queries instead key off the input term to match heterogeneous reporter-entered values.',
           ),
       })
       .describe('Request metadata.'),
@@ -413,7 +428,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           .string()
           .nullable()
           .describe(
-            'Generic name (openfda.generic_name) of the resolved label or NDC record — it can name one product (e.g. "ADALIMUMAB-AACF" on a biosimilar\'s label). meta.fanOutKey uses it unless the input term is whole words of it.',
+            'Generic name (openfda.generic_name) of the resolved label or NDC record — it can name one product (e.g. "ADALIMUMAB-AACF" on a biosimilar\'s label). meta.fanOutKey uses it unless the input term is whole words of it or only inside a longer brand.',
           ),
         product_ndc: z.string().nullable().describe('Representative product NDC, when available.'),
         manufacturer: z
@@ -660,7 +675,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       .string()
       .optional()
       .describe(
-        "Guidance when smart punctuation was folded, the drug could not be resolved, upstream errors degraded the profile, no label or Drugs@FDA application matched the name, a failed label lookup left another label shown, the label predates its application's latest efficacy or labeling supplement by over 30 days, the shortage matched a longer name, no shortage record is listed for the ingredient alone, the approval ranking or shortage counts covered only the first 100 matches, or none of the recalls shown names the input. Absent otherwise.",
+        "Guidance when smart punctuation was folded, the drug could not be resolved, upstream errors degraded the profile, no label or Drugs@FDA application matched the name, the name is only part of a longer brand that may be another drug, a failed label lookup left another label shown, the label predates its application's latest efficacy or labeling supplement by over 30 days, the shortage matched a longer name, no shortage record is listed for the ingredient alone, the approval ranking or shortage counts covered only the first 100 matches, or none of the recalls shown names the input. Absent otherwise.",
       ),
   },
 
@@ -768,8 +783,33 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         : EMPTY_IDENTITY;
 
     /**
+     * A name only inside a longer brand can belong to another drug, so that record's
+     * generic neither ranks the applications nor keys the sub-queries. The ingredient of
+     * an application whose own brand opens with the name does, else the label's generic when
+     * every application matched carries it (`Contin` of `MS Contin`, not `Diskus`, which
+     * several drugs' brands hold), else the name itself.
+     */
+    const matched = resolvedNames(labelRecord, identity);
+    const insideOnly = nameMatch(term, matched.generics, matched.brands) === 'inside';
+    const nameKey = insideOnly
+      ? term
+      : fanOutKeyFor(term, identity.generic_name, identity.brand_names[0]);
+    const picked = selectionRes ? pickApplication(selectionRes.results, term, nameKey) : undefined;
+    const pickedNames = picked && applicationNames(picked);
+    const pickMatch = pickedNames && nameMatch(term, pickedNames.generics, pickedNames.brands);
+    const isOneDrugs =
+      picked !== undefined &&
+      selectionRes?.results.every((app) =>
+        agreeOnGeneric(applicationNames(app).generics, matched.generics),
+      );
+    let keySource = identity.generic_name ?? identity.brand_names[0] ?? null;
+    if (insideOnly && pickMatch === 'brand') keySource = pickedNames?.generics[0] ?? null;
+    else if (insideOnly && !isOneDrugs) keySource = null;
+    const key = insideOnly ? fanOutKeyFor(term, keySource, undefined) : nameKey;
+
+    /**
      * 3. Fan out in parallel off the resolved identity. Structured endpoints key off
-     * `fanOutKeyFor` — a typed ingredient, else the resolved generic name; the free-text
+     * that key — a typed ingredient, else the resolved generic name; the free-text
      * adverse-event field keys off the user's term, which matches the heterogeneous
      * reporter-entered medicinalproduct values with better recall. Recalls and the
      * approval fallback also search each record's own field for the key: openFDA fills
@@ -780,13 +820,9 @@ export const drugProfileTool = tool('openfda_drug_profile', {
      * parentheses; a clause AND-ed beside one must group the OR first, since openFDA
      * reads `a OR b AND c` as `a +b +c`.
      */
-    const key = fanOutKeyFor(term, identity.generic_name, identity.brand_names[0]);
     const keyPhrase = phrase(key);
     // Read off the name the key came from: a `;` between its ingredients is a space in the key.
-    const keyIsCombination = joinsIngredients(
-      key === term ? folded.text : (identity.generic_name ?? identity.brand_names[0] ?? key),
-    );
-    const picked = selectionRes ? pickApplication(selectionRes.results, term, key) : undefined;
+    const keyIsCombination = joinsIngredients(key === term ? folded.text : (keySource ?? key));
     const pickNumber = picked ? first(picked.application_number) : null;
     if (labelRecord && pickNumber !== null) identity = identityFromLabel(labelRecord, pickNumber);
     // The label in hand is not the picked application's own: look that one up.
@@ -1010,6 +1046,27 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       degradedSections: degraded.map((d) => d.section),
     });
 
+    /**
+     * The brand the name is only part of, on the record finally shown. The key confirms
+     * that record when it came from a sound match and names the same generic, and so does
+     * the application the name opens a brand of, when the label is filed under it.
+     */
+    const shownNames = resolvedNames(labelRecord, identity);
+    const confirmed =
+      (!insideOnly || pickMatch === 'brand') &&
+      (shownNames.generics.some((generic) => sharesName(generic, key)) ||
+        (pickMatch === 'brand' && identity.application_number === pickNumber));
+    const shownMatch = nameMatch(term, shownNames.generics, shownNames.brands);
+    let longerBrands: readonly string[] = [];
+    if (shownMatch === 'inside') longerBrands = shownNames.brands;
+    // The approval's own label can lack the name: `Verapamil Hydrochloride` for `VERELAN PM`.
+    else if (shownMatch === undefined && pickMatch === 'inside') {
+      longerBrands = pickedNames?.brands ?? [];
+    }
+    const longerBrand = confirmed
+      ? undefined
+      : longerBrands.find((brand) => containsWords(brand, term));
+
     // `notice` is last-wins, so every condition this call raises is joined into one.
     const notices: string[] = [];
     if (foldNotice) notices.push(foldNotice);
@@ -1049,7 +1106,22 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         ? ' Adverse events are reports that used the name as typed.'
         : '';
       notices.push(
-        `${missed}, so an empty section describes that name, not the drug.${events} If US labels use another name for this drug, profile its US generic name.`,
+        `${missed}, so an empty section describes that name, not the drug.${events} If US labels use another name for this drug, ${US_GENERIC_NAME}`,
+      );
+    }
+    if (longerBrand !== undefined) {
+      const sections: string[] = resolvedVia === 'none' ? [] : ['identity'];
+      if (label) sections.push('label');
+      if (approval && pickMatch === 'inside') sections.push('approval');
+      const generic = identity.generic_name
+        ? ` (generic ${codeLiteral(identity.generic_name)})`
+        : '';
+      const advice =
+        key === term && !notices.some((notice) => notice.endsWith(US_GENERIC_NAME))
+          ? ` If US labels use another name for the drug you mean, ${US_GENERIC_NAME}`
+          : '';
+      notices.push(
+        `${codeLiteral(term)} is only part of the brand name ${codeLiteral(longerBrand)}${generic}, so ${listed(sections)} may describe another drug; recalls and shortage were searched under ${codeLiteral(key)}.${advice}`,
       );
     }
     /**
