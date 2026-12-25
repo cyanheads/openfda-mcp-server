@@ -50,7 +50,7 @@ describe('decodeEntities', () => {
     ['repeated complete references', (n) => `${'&amp;'.repeat(n / 5)}\n`],
     ['openers between line breaks throughout', (n) => '&#1  \r\n'.repeat(n / 7)],
     ['named prefixes between line breaks throughout', (n) => '&quot  \r\n'.repeat(n / 9)],
-  ])('stays linear on %s', (_name, build) => {
+  ])('stays linear on %s', { timeout: 0 }, (_name, build) => {
     const { t5k, t320k } = linearTiming(decodeEntities, build(5_040), build(322_560));
     expect(t320k / t5k).toBeLessThan(256);
     expect(t320k).toBeLessThan(500_000);

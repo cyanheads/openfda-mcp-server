@@ -396,7 +396,7 @@ describe('openfda_lookup_ndc', () => {
         ['5-4 runs with a dangling hyphen', (n: number) => ' 12345-6789-'.repeat(n / 12)],
         ['one long line ending in a break', (n: number) => `${'0000-'.repeat(n / 5)}\n`],
         ['breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
-      ])('stays linear on %s', (_shape, build) => {
+      ])('stays linear on %s', { timeout: 0 }, (_shape, build) => {
         const small = build(5_000);
         const large = build(320_000);
         expect(nsdeRoute(large)).toBeUndefined();

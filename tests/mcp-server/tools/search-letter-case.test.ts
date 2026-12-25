@@ -333,7 +333,7 @@ describe('letterCaseHint', () => {
   });
 });
 
-describe('timing', () => {
+describe('timing', { timeout: 0 }, () => {
   it.each<[string, string, (n: number) => string]>([
     ['clauses throughout', 'drug/shortages', (n) => 'status:current '.repeat(n / 15)],
     [

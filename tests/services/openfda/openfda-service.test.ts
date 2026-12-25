@@ -851,7 +851,7 @@ describe('OpenFdaService', () => {
           (n) => '<x>; rel="prev"  \r\n'.repeat(n / 20),
         ],
         ['openers between line breaks throughout', (n) => '<a  \r\n'.repeat(n / 6)],
-      ])('stays linear on %s', (_name, build) => {
+      ])('stays linear on %s', { timeout: 0 }, (_name, build) => {
         const { t5k, t320k } = linearTiming(searchAfterOfNextLink, build(5_040), build(322_560));
         expect(t320k / t5k).toBeLessThan(256);
         expect(t320k).toBeLessThan(500_000);

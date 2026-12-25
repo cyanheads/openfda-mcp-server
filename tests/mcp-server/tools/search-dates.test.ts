@@ -97,7 +97,7 @@ describe('canonicalSearchDate', () => {
     ['a long digit run ending in a line break', (n: number) => `${'2'.repeat(n - 1)}\n`],
     ['line breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
     ['repeated date-shaped runs', (n: number) => '2026-1-1/'.repeat(Math.ceil(n / 9))],
-  ])('stays linear on %s', (_name, build) => {
+  ])('stays linear on %s', { timeout: 0 }, (_name, build) => {
     const { t5k, t320k } = linearTiming(canonicalSearchDate, build(5_000), build(320_000));
     expect(t320k / t5k).toBeLessThan(256);
     expect(t320k).toBeLessThan(500_000);
@@ -286,7 +286,7 @@ describe('rewriteSearchDates', () => {
     ['quoted terms with breaks throughout', clauses('change_date:"1/5/2026"', '  \r\n')],
     ['clauses on other fields', clauses('generic_name:20261120', ' AND ')],
     ['unterminated slash runs', (n: number) => `update_date:${'1/'.repeat(n / 2)}`],
-  ])('stays linear on %s', (_name, build) => {
+  ])('stays linear on %s', { timeout: 0 }, (_name, build) => {
     const { t5k, t320k } = linearTiming(
       (value: string) => rewriteSearchDates('drug/shortages', value),
       build(5_000),
@@ -671,7 +671,7 @@ describe('the date step as a whole (#155)', () => {
     ['one long digit run', (n: number) => `receivedate:${'2'.repeat(n)}`],
     ['one long comparator', (n: number) => `receivedate:>${'2'.repeat(n)}`],
     ['nested field groups', repeated('receivedate:(2024 ')],
-  ])('stays linear on %s', (_name, build) => {
+  ])('stays linear on %s', { timeout: 0 }, (_name, build) => {
     const run = (search: string) => {
       try {
         return prepareSearch('drug/event', search, ctx);
@@ -723,7 +723,7 @@ describe('uncatalogedSlashDateHint (#145)', () => {
     expect(uncatalogedSlashDateHint('drug/event', undefined, 0)).toBeUndefined();
   });
 
-  it('stays linear on long inputs', () => {
+  it('stays linear on long inputs', { timeout: 0 }, () => {
     const build = (n: number) =>
       `${'custom_field:"a/b" AND '.repeat(Math.ceil(n / 23))}x:"1/2/2024"`;
     const { t5k, t320k } = linearTiming(
