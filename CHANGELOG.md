@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.12.2](changelog/0.12.x/0.12.2.md) — 2026-12-25
+
+Plus-sign searches keep names whole, suggested queries use the stored letter case, drug profiles stop taking recalls and shortages from a longer brand's drug, and count_values accepts field for count.
+
 ## [0.12.1](changelog/0.12.x/0.12.1.md) — 2026-12-21
 
 Searches are read the way they are typed: operators, quotes, dates, and letter case are normalized or explained, and clauses openFDA would drop are rejected. Drug profiles show the newest label and date their sections. Default approval pages leave out review documents and letter text.
