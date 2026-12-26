@@ -1160,11 +1160,16 @@ describe('search rewrite timing', { timeout: 0 }, () => {
       'marks in nested groups',
       (n) => `patient.drug.drugindication:(${'(& '.repeat(n / 4)}a${')'.repeat(n / 4)})`,
     ],
-    // #172 multi-word whole-value groups and line-break shapes.
-    ['whole-value runs beside OR', (n) => `sponsor_name:(${'a b OR '.repeat(n / 7)}c)`],
-    ['whole-value runs beside AND', (n) => `sponsor_name:(${'a b AND '.repeat(n / 8)}c)`],
+    // Line-break shapes.
     ['one long line ending in a break', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
     ['breaks throughout', (n) => '  \r\n'.repeat(n / 4)],
+  ];
+
+  /** #172 whole-value / `storesAnd` group shapes, run on `drug/drugsfda` where `sponsor_name` is cataloged. */
+  const wholeValueShapes: [string, (n: number) => string][] = [
+    ['whole-value runs beside OR', (n) => `sponsor_name:(${'a b OR '.repeat(n / 7)}c)`],
+    ['whole-value runs beside AND', (n) => `sponsor_name:(${'a b AND '.repeat(n / 8)}c)`],
+    ['whole-value mixed AND/OR', (n) => `sponsor_name:(${'a AND '.repeat(n / 6)}b OR c)`],
   ];
 
   /** The `+` step reads a term only on a field matched as stored, which `product_code` on 510(k) is. */
@@ -1181,6 +1186,19 @@ describe('search rewrite timing', { timeout: 0 }, () => {
     ['one long line ending in a break', (n) => `product_code:(${'a+or+'.repeat(n / 5)}b)\ny`],
     ['breaks throughout', (n) => `product_code:(${'a+or\r\n'.repeat(n / 6)}b)`],
   ];
+
+  it.each(wholeValueShapes)('prepareSearch on drug/drugsfda stays linear on %s', (_name, build) => {
+    const run = (search: string) => prepareSearch('drug/drugsfda', search, ctx);
+    const small = build(SIZES[0]!);
+    expect(run(small).searchNotice).toBeDefined();
+    let ratio = 0;
+    for (const size of SIZES.slice(1)) {
+      const { t5k, t320k: tSize } = linearTiming(run, small, build(size));
+      expect(tSize, `${size} characters`).toBeLessThan(500_000);
+      ratio = tSize / t5k;
+    }
+    expect(ratio).toBeLessThan(256);
+  });
 
   it.each(plusShapes)('readOperatorPluses stays linear on %s', (_name, build) => {
     const small = build(SIZES[0]!);

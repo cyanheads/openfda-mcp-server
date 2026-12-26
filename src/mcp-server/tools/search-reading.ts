@@ -567,21 +567,26 @@ function unquotedItemWords(reading: Reading, item: Item): readonly Word[] | unde
 /** Merge adjacent unquoted word items joined by `AND` on a `storesAnd` field. */
 function mergeAndItems(reading: Reading): readonly Item[] {
   const merged: Item[] = [];
+  let currentWords: Word[] | undefined;
   for (const item of reading.items) {
     const prev = merged[merged.length - 1];
-    const prevWords = prev ? unquotedItemWords(reading, prev) : undefined;
     const nextWords =
       item.connector === 'and' && item.modifier === undefined
         ? unquotedItemWords(reading, item)
         : undefined;
-    if (prev && prevWords && nextWords) {
-      merged[merged.length - 1] = {
-        ...prev,
-        words: [...prevWords, { operator: 'and', quoted: false, text: 'AND' }, ...nextWords],
-      };
-    } else {
-      merged.push(item);
+    if (prev && nextWords) {
+      const prevWords = currentWords ?? unquotedItemWords(reading, prev);
+      if (prevWords) {
+        if (!currentWords) {
+          currentWords = [...prevWords];
+          merged[merged.length - 1] = { ...prev, words: currentWords };
+        }
+        currentWords.push({ operator: 'and', quoted: false, text: 'AND' }, ...nextWords);
+        continue;
+      }
     }
+    currentWords = undefined;
+    merged.push(item);
   }
   return merged;
 }
