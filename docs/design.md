@@ -245,7 +245,7 @@ A matched search with two required clauses under one array gets a notice that na
 
 `openfda_drug_profile` takes a name, not a query, so a delimiter in it is not a caller error.
 
-- **The name is read once** (`searchableName`): accents are folded to their letter, since openFDA stores names unaccented, and each run of whitespace and refused characters becomes one space.
+- **The name is read once** (`readDrugName`): accents are folded to their letter, since openFDA stores names unaccented, and each run of whitespace and refused characters becomes one space.
 - **`\` and `"` are escaped for the phrase, never stripped.** Stripping only the quotes lets a trailing `\` escape the closing one: `aspirin\` then matched 27,101 unrelated labels instead of 743. The analyzer discards an escaped delimiter, so escaping costs no matches.
 - **A name with no ASCII letter or digit fails as `blank_drug_name`.** Its phrase would match nothing, and the profile would describe whatever ranks first.
 
