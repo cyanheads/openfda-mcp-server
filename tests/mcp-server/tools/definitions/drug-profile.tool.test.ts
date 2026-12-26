@@ -18,11 +18,8 @@ vi.mock('@/services/openfda/openfda-service.js', () => ({
   getOpenFdaService: vi.fn(),
 }));
 
-import {
-  drugProfileTool,
-  fanOutKeyFor,
-  searchableName,
-} from '@/mcp-server/tools/definitions/drug-profile.tool.js';
+import { drugProfileTool } from '@/mcp-server/tools/definitions/drug-profile.tool.js';
+import { fanOutKeyFor, readDrugName } from '@/mcp-server/tools/drug-profile-identity.js';
 import {
   isIngredientAlone,
   nameMatch,
@@ -488,6 +485,108 @@ const APPLICATION_ROWS = {
   troglitazone: [
     ['NDA020720', 'PFIZER PHARMS', [['REZULIN', 'Discontinued', 'No', ['TROGLITAZONE']]]],
     ['NDA020719', 'SANKYO', [['PRELAY', 'Discontinued', 'No', ['TROGLITAZONE']]]],
+  ],
+  cortrophin: [
+    [
+      'NDA009854',
+      'ANI PHARMS',
+      [['CORTROPHIN-ZINC', 'Discontinued', 'No', ['CORTICOTROPIN-ZINC HYDROXIDE']]],
+    ],
+    [
+      'NDA008975',
+      'ANI PHARMS',
+      [
+        ['PURIFIED CORTROPHIN GEL', 'Discontinued', 'No', ['CORTICOTROPIN']],
+        ['PURIFIED CORTROPHIN GEL', 'Prescription', 'Yes', ['CORTICOTROPIN']],
+      ],
+    ],
+  ],
+  orthoTri: [
+    [
+      'NDA021241',
+      'JANSSEN PHARMS',
+      [['ORTHO TRI-CYCLEN LO', 'Discontinued', 'Yes', ['ETHINYL ESTRADIOL', 'NORGESTIMATE']]],
+    ],
+    [
+      'NDA019697',
+      'JANSSEN PHARMS',
+      [
+        ['ORTHO TRI-CYCLEN', 'Discontinued', 'Yes', ['ETHINYL ESTRADIOL', 'NORGESTIMATE']],
+        ['ORTHO TRI-CYCLEN', 'Discontinued', 'No', ['ETHINYL ESTRADIOL', 'NORGESTIMATE']],
+      ],
+    ],
+    [
+      'NDA021690',
+      'ORTHO MCNEIL PHARM',
+      [
+        ['ORTHO TRI-CYCLEN 28', 'Prescription', 'No', ['ETHINYL ESTRADIOL', 'NORGESTIMATE']],
+        ['ORTHO TRI-CYCLEN 21', 'Prescription', 'No', ['ETHINYL ESTRADIOL', 'NORGESTIMATE']],
+      ],
+    ],
+  ],
+  loestrin: [
+    [
+      'NDA021871',
+      'TEVA BRANDED PHARM',
+      [['LOESTRIN 24 FE', 'Discontinued', 'Yes', ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE']]],
+    ],
+    [
+      'NDA017875',
+      'TEVA BRANDED PHARM',
+      [
+        [
+          'LOESTRIN 21 1.5/30',
+          'Discontinued',
+          'Yes',
+          ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE'],
+        ],
+      ],
+    ],
+    [
+      'NDA017876',
+      'TEVA BRANDED PHARM',
+      [['LOESTRIN 21 1/20', 'Discontinued', 'Yes', ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE']]],
+    ],
+    [
+      'NDA017354',
+      'TEVA BRANDED PHARM',
+      [['LOESTRIN FE 1/20', 'Discontinued', 'Yes', ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE']]],
+    ],
+    [
+      'NDA022501',
+      'APIL',
+      [['LO LOESTRIN FE', 'Prescription', 'Yes', ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE']]],
+    ],
+    [
+      'NDA017355',
+      'TEVA BRANDED PHARM',
+      [
+        [
+          'LOESTRIN FE 1.5/30',
+          'Discontinued',
+          'Yes',
+          ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE'],
+        ],
+      ],
+    ],
+  ],
+  ogestrel: [
+    [
+      'ANDA075288',
+      'DR REDDYS LABS SA',
+      [
+        ['LOW-OGESTREL-21', 'Discontinued', 'No', ['ETHINYL ESTRADIOL', 'NORGESTREL']],
+        ['LOW-OGESTREL-28', 'Prescription', 'No', ['ETHINYL ESTRADIOL', 'NORGESTREL']],
+      ],
+    ],
+    [
+      'ANDA075406',
+      'WATSON LABS',
+      [
+        ['OGESTREL 0.5/50-21', 'Discontinued', 'No', ['ETHINYL ESTRADIOL', 'NORGESTREL']],
+        ['OGESTREL 0.5/50-28', 'Discontinued', 'No', ['ETHINYL ESTRADIOL', 'NORGESTREL']],
+      ],
+    ],
   ],
 } satisfies Record<string, ApplicationRow[]>;
 
@@ -4750,6 +4849,130 @@ describe('openfda_drug_profile', () => {
       expect(notice ?? '').not.toContain(PART);
     });
   });
+
+  describe('approval ranking: brand prefix over brand contains (#173)', () => {
+    const label = (brand: string, generic: string, application: string, set = application) =>
+      labelRecord({
+        set,
+        generic,
+        brand,
+        manufacturer: 'Original Pharma',
+        ndc: '0000-0001',
+        application,
+        original: true,
+      });
+
+    it('Loestrin picks NDA017354 and keeps Loestrin Fe 28 Day label instead of swapping to Lo Loestrin Fe', async () => {
+      const loestrinLabel = label(
+        'Loestrin Fe 28 Day',
+        'NORETHINDRONE ACETATE AND ETHINYL ESTRADIOL AND FERROUS FUMARATE',
+        'ANDA076081',
+        'loestrin-fe-28',
+      );
+      const loLoestrinLabel = label(
+        'Lo Loestrin Fe',
+        'NORETHINDRONE ACETATE AND ETHINYL ESTRADIOL, ETHINYL ESTRADIOL, AND FERROUS FUMARATE',
+        'NDA022501',
+        'lo-loestrin-fe',
+      );
+      const base = serveProfile({
+        flagged: [loestrinLabel],
+        selection: { results: applications(APPLICATION_ROWS.loestrin) },
+      });
+      mockQuery.mockImplementation(async (endpoint, params) => {
+        if (endpoint === 'drug/label' && params.search?.includes('NDA022501')) {
+          return { meta: meta({ total: 1 }), results: [loLoestrinLabel] };
+        }
+        return base(endpoint, params);
+      });
+
+      const result = await runToolContract(drugProfileTool, { drug: 'Loestrin' });
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        approval: { applicationNumber: string } | null;
+        identity: { application_number: string | null; brand_names: string[] };
+        meta: { fanOutKey: string };
+      };
+      expect(structured.approval?.applicationNumber).toBe('NDA017354');
+      expect(structured.identity.application_number).toBe('ANDA076081');
+      expect(structured.identity.brand_names).toEqual(['Loestrin Fe 28 Day']);
+      const text = textOfResult(result);
+      expect(text).toContain('**Application number:** NDA017354');
+      expect(text).toContain('**Brand names:** Loestrin Fe 28 Day');
+      expect(text).toContain(
+        'The identity and label above come from ANDA076081, a different application.',
+      );
+      expect(text).not.toContain('Lo Loestrin Fe');
+      expect(mockQuery.mock.calls).toHaveLength(8);
+    });
+
+    it('Ogestrel picks ANDA075406 and sets meta.fanOutKey to ETHINYL ESTRADIOL AND NORGESTREL', async () => {
+      const lowOgestrelLabel = label(
+        'Low-Ogestrel',
+        'NORGESTREL AND ETHINYL ESTRADIOL',
+        'ANDA075288',
+        'low-ogestrel',
+      );
+      mockQuery.mockImplementation(
+        serveProfile({
+          flagged: [lowOgestrelLabel],
+          selection: { results: applications(APPLICATION_ROWS.ogestrel) },
+        }),
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'Ogestrel' });
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        approval: { applicationNumber: string } | null;
+        meta: { fanOutKey: string };
+        notice?: string;
+      };
+      expect(structured.approval?.applicationNumber).toBe('ANDA075406');
+      expect(structured.meta.fanOutKey).toBe('ETHINYL ESTRADIOL AND NORGESTREL');
+      expect(structured.notice).toContain('`Low-Ogestrel`');
+      expect(structured.notice).toContain(
+        'recalls and shortage were searched under `ETHINYL ESTRADIOL AND NORGESTREL`.',
+      );
+      expect(structured.notice).not.toContain('If US labels use another name');
+      const enforcementSearches = mockQuery.mock.calls
+        .filter(([ep]) => ep === 'drug/enforcement')
+        .map(([, p]) => (p as { search: string }).search);
+      expect(enforcementSearches).toEqual([
+        'openfda.generic_name:"ETHINYL ESTRADIOL AND NORGESTREL" OR product_description:"ETHINYL ESTRADIOL AND NORGESTREL"',
+      ]);
+      const text = textOfResult(result);
+      expect(text).toContain('fan-out key: `ETHINYL ESTRADIOL AND NORGESTREL`');
+      expect(text).toContain('**Application number:** ANDA075406');
+      expect(text).toContain(structured.notice!);
+      expect(mockQuery.mock.calls).toHaveLength(8);
+    });
+
+    it('Cortrophin keeps NDA008975 over discontinued CORTROPHIN-ZINC', async () => {
+      const cortrophinLabel = label(
+        'Purified Cortrophin Gel',
+        'REPOSITORY CORTICOTROPIN',
+        'NDA008975',
+        'cortrophin-gel',
+      );
+      mockQuery.mockImplementation(
+        serveProfile({
+          flagged: [cortrophinLabel],
+          selection: { results: applications(APPLICATION_ROWS.cortrophin) },
+        }),
+      );
+
+      const result = await runToolContract(drugProfileTool, { drug: 'Cortrophin' });
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        approval: { applicationNumber: string } | null;
+        identity: { application_number: string | null };
+      };
+      expect(structured.approval?.applicationNumber).toBe('NDA008975');
+      expect(structured.identity.application_number).toBe('NDA008975');
+      expect(textOfResult(result)).toContain('**Application number:** NDA008975');
+      expect(mockQuery.mock.calls).toHaveLength(7);
+    });
+  });
 });
 
 /**
@@ -5470,6 +5693,27 @@ describe('pickApplication', () => {
     ],
     ['Jantoven', 'WARFARIN SODIUM', APPLICATION_ROWS.jantoven, 'ANDA040416'],
     ['troglitazone', 'troglitazone', APPLICATION_ROWS.troglitazone, 'NDA020719'],
+    ['Cortrophin', 'CORTICOTROPIN', APPLICATION_ROWS.cortrophin, 'NDA008975'],
+    ['Ortho Tri', 'ETHINYL ESTRADIOL AND NORGESTIMATE', APPLICATION_ROWS.orthoTri, 'NDA019697'],
+    [
+      'Ortho Tri-Cyclen',
+      'ETHINYL ESTRADIOL AND NORGESTIMATE',
+      APPLICATION_ROWS.orthoTri,
+      'NDA019697',
+    ],
+    [
+      'Loestrin',
+      'ETHINYL ESTRADIOL AND NORETHINDRONE ACETATE',
+      APPLICATION_ROWS.loestrin,
+      'NDA017354',
+    ],
+    [
+      'Loestrin Fe',
+      'ETHINYL ESTRADIOL AND NORETHINDRONE ACETATE',
+      APPLICATION_ROWS.loestrin,
+      'NDA017354',
+    ],
+    ['Ogestrel', 'Ogestrel', APPLICATION_ROWS.ogestrel, 'ANDA075406'],
   ] as const)('%s (key %j) picks from its corpus', (input, key, rows, expected) => {
     expect(pick([...rows] as ApplicationRow[], input, key)).toBe(expected);
   });
@@ -5485,6 +5729,166 @@ describe('pickApplication', () => {
         ['ANDA040416', 'UPSHER', [['JANTOVEN', 'Discontinued', 'No', ['WARFARIN SODIUM']]]],
       ],
       'ANDA040416',
+    ],
+    [
+      'an exact brand outranks a brand prefix regardless of marketing status',
+      'Loestrin',
+      'ETHINYL ESTRADIOL AND NORETHINDRONE ACETATE',
+      [
+        [
+          'NDA017354',
+          'TEVA',
+          [
+            [
+              'LOESTRIN FE 1/20',
+              'Prescription',
+              'Yes',
+              ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE'],
+            ],
+          ],
+        ],
+        [
+          'ANDA099999',
+          'OTHER',
+          [['LOESTRIN', 'Discontinued', 'No', ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE']]],
+        ],
+      ],
+      'ANDA099999',
+    ],
+    [
+      'a whitespace-delimited brand prefix outranks a marketed contains-only NDA',
+      'Loestrin',
+      'ETHINYL ESTRADIOL AND NORETHINDRONE ACETATE',
+      [
+        [
+          'NDA022501',
+          'APIL',
+          [
+            [
+              'LO LOESTRIN FE',
+              'Prescription',
+              'Yes',
+              ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE'],
+            ],
+          ],
+        ],
+        [
+          'NDA017354',
+          'TEVA',
+          [
+            [
+              'LOESTRIN FE 1/20',
+              'Discontinued',
+              'No',
+              ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE'],
+            ],
+          ],
+        ],
+      ],
+      'NDA017354',
+    ],
+    [
+      'a whitespace-delimited brand prefix outranks ingredient shape and NDA over ANDA',
+      'Prevpac',
+      'LANSOPRAZOLE',
+      [
+        ['NDA020406', 'TAKEDA', [['MY PREVPAC', 'Prescription', 'Yes', ['LANSOPRAZOLE']]]],
+        [
+          'ANDA050757',
+          'TAKEDA',
+          [
+            [
+              'PREVPAC PLUS',
+              'Discontinued',
+              'No',
+              ['AMOXICILLIN', 'CLARITHROMYCIN', 'LANSOPRAZOLE'],
+            ],
+          ],
+        ],
+      ],
+      'ANDA050757',
+    ],
+    [
+      'a multi-word brand input matches a whitespace-delimited brand prefix across internal hyphens',
+      'Ortho Tri Cyclen',
+      'ETHINYL ESTRADIOL AND NORGESTIMATE',
+      [
+        [
+          'NDA099001',
+          'OTHER',
+          [['MY ORTHO TRI-CYCLEN', 'Prescription', 'Yes', ['ETHINYL ESTRADIOL', 'NORGESTIMATE']]],
+        ],
+        [
+          'NDA021241',
+          'JANSSEN',
+          [['ORTHO TRI-CYCLEN LO', 'Discontinued', 'No', ['ETHINYL ESTRADIOL', 'NORGESTIMATE']]],
+        ],
+      ],
+      'NDA021241',
+    ],
+    [
+      'leading whitespace on brand_name still qualifies as a brand prefix',
+      'Loestrin',
+      'ETHINYL ESTRADIOL AND NORETHINDRONE ACETATE',
+      [
+        [
+          'NDA022501',
+          'APIL',
+          [
+            [
+              'LO LOESTRIN FE',
+              'Prescription',
+              'Yes',
+              ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE'],
+            ],
+          ],
+        ],
+        [
+          'NDA017354',
+          'TEVA',
+          [
+            [
+              '  LOESTRIN FE 1/20',
+              'Discontinued',
+              'No',
+              ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE'],
+            ],
+          ],
+        ],
+      ],
+      'NDA017354',
+    ],
+    [
+      'leading punctuation on brand_name does not qualify as a brand prefix',
+      'Loestrin',
+      'ETHINYL ESTRADIOL AND NORETHINDRONE ACETATE',
+      [
+        [
+          'NDA022501',
+          'APIL',
+          [
+            [
+              'LO LOESTRIN FE',
+              'Prescription',
+              'Yes',
+              ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE'],
+            ],
+          ],
+        ],
+        [
+          'NDA017354',
+          'TEVA',
+          [
+            [
+              '-LOESTRIN FE 1/20',
+              'Discontinued',
+              'No',
+              ['ETHINYL ESTRADIOL', 'NORETHINDRONE ACETATE'],
+            ],
+          ],
+        ],
+      ],
+      'NDA022501',
     ],
     [
       'a brand equal to the input outranks a one-ingredient match for a single name',
@@ -5534,6 +5938,101 @@ describe('pickApplication', () => {
         ],
       ],
       'NDA022044',
+    ],
+    [
+      'a generic-named brand prefix on an ingredient query is no brand (single ingredient)',
+      'metformin',
+      'metformin',
+      [
+        [
+          'NDA020357',
+          'EMD SERONO',
+          [['GLUCOPHAGE', 'Discontinued', 'Yes', ['METFORMIN HYDROCHLORIDE']]],
+        ],
+        [
+          'ANDA090001',
+          'GENERIC',
+          [['METFORMIN ER', 'Prescription', 'No', ['METFORMIN HYDROCHLORIDE']]],
+        ],
+      ],
+      'NDA020357',
+    ],
+    [
+      'a generic-named brand prefix on an ingredient query is no brand (OTC combo)',
+      'ibuprofen',
+      'ibuprofen',
+      [
+        ['NDA018989', 'HALEON', [['ADVIL', 'Over-the-counter', 'Yes', ['IBUPROFEN']]]],
+        [
+          'NDA205110',
+          'HALEON',
+          [['IBUPROFEN PM', 'Over-the-counter', 'Yes', ['DIPHENHYDRAMINE CITRATE', 'IBUPROFEN']]],
+        ],
+      ],
+      'NDA018989',
+    ],
+    [
+      'a generic-named brand prefix on a combination ingredient query is no brand',
+      'sitagliptin and metformin',
+      'sitagliptin and metformin',
+      [
+        [
+          'NDA022044',
+          'MSD',
+          [['JANUMET', 'Prescription', 'Yes', ['METFORMIN HYDROCHLORIDE', 'SITAGLIPTIN']]],
+        ],
+        [
+          'ANDA202426',
+          'APOTEX',
+          [
+            [
+              'SITAGLIPTIN AND METFORMIN ER',
+              'Prescription',
+              'No',
+              ['METFORMIN HYDROCHLORIDE', 'SITAGLIPTIN'],
+            ],
+          ],
+        ],
+      ],
+      'NDA022044',
+    ],
+    [
+      'a hyphen after the input does not make a brand prefix',
+      'Cortrophin',
+      'CORTICOTROPIN',
+      [
+        [
+          'NDA009854',
+          'ANI',
+          [['CORTROPHIN-ZINC', 'Discontinued', 'No', ['CORTICOTROPIN-ZINC HYDROXIDE']]],
+        ],
+        [
+          'NDA008975',
+          'ANI',
+          [['PURIFIED CORTROPHIN GEL', 'Prescription', 'Yes', ['CORTICOTROPIN']]],
+        ],
+      ],
+      'NDA008975',
+    ],
+    [
+      'a slash after the input does not make a brand prefix',
+      'Alpha',
+      'DRUGA',
+      [
+        ['NDA000001', 'A', [['ALPHA/BETA', 'Discontinued', 'No', ['DRUGA']]]],
+        ['NDA000002', 'B', [['MY ALPHA', 'Prescription', 'Yes', ['DRUGA']]]],
+      ],
+      'NDA000002',
+    ],
+    [
+      'an apostrophe after the input does not make a brand prefix',
+      'Alpha',
+      'DRUGA',
+      [
+        ['NDA000001', 'A', [["ALPHA'S RELIEF", 'Discontinued', 'No', ['DRUGA']]]],
+        ['NDA000002', 'B', [['MY ALPHA', 'Prescription', 'Yes', ['DRUGA']]]],
+      ],
+      'NDA000002',
     ],
     [
       'one ingredient outranks a combination for a single name',
@@ -6058,6 +6557,9 @@ describe('nameMatch', () => {
     ['menthol', ['CAMPHOR AND MENTHOL'], ['Menthol Rub'], 'generic'],
     ['menthol', ['CAMPHOR', 'MENTHOL'], ['Icy Menthol'], 'generic'],
     ['tylenol', ['ACETAMINOPHEN'], ["Children's Tylenol", 'Tylenol'], 'brand'],
+    // Sole hyphenated brands still classify as 'brand', not 'inside'.
+    ['Toprol', ['METOPROLOL SUCCINATE'], ['TOPROL-XL'], 'brand'],
+    ['Duragesic', ['FENTANYL'], ['DURAGESIC-100'], 'brand'],
     // Part of a word is no match.
     ['muse', ['ALCOHOL'], ['Amusement'], undefined],
     ['muse', [], [], undefined],
@@ -6162,7 +6664,9 @@ describe('fanOutKeyFor', () => {
  * becomes one space, then the ends are trimmed. The handler tests above prove
  * the wiring; these tables are the rule.
  */
-describe('searchableName', () => {
+describe('readDrugName', () => {
+  const termOf = (name: string) => readDrugName(name).term;
+
   it.each([
     ['acetaminophen; codeine', 'acetaminophen codeine'],
     ['Ozempic®', 'Ozempic'],
@@ -6174,7 +6678,7 @@ describe('searchableName', () => {
     [`a${String.fromCodePoint(0xa0)}b`, 'a b'],
     ['®™', ''],
   ])('reads %j as %j', (name, searched) => {
-    expect(searchableName(name)).toBe(searched);
+    expect(termOf(name)).toBe(searched);
   });
 
   /**
@@ -6209,7 +6713,7 @@ describe('searchableName', () => {
     [`${String.fromCodePoint(0x2018)}Motrin${String.fromCodePoint(0x2019)}`, 'Motrin'],
     [`aspirin ${String.fromCodePoint(0x2013)} ibuprofen`, 'aspirin ibuprofen'],
   ])('folds %j to %j', (name, searched) => {
-    expect(searchableName(name)).toBe(searched);
+    expect(termOf(name)).toBe(searched);
   });
 
   it('folds curly apostrophe in handler and emits a fold notice while ASCII stays silent (#147)', async () => {
@@ -6227,12 +6731,9 @@ describe('searchableName', () => {
     expect(queryMock.mock.calls[0]?.[1]).toMatchObject({
       search: expect.stringContaining('"Children\'s Motrin"'),
     });
-    const curlyNotice = (
-      curlyCtx as unknown as { getEnrichment?: () => { notice?: string } }
-    ).getEnrichment?.()?.notice;
-    if (curlyNotice !== undefined) {
-      expect(curlyNotice).toContain("Folded smart punctuation to ASCII (U+2019 -> ').");
-    }
+    expect(getEnrichment(curlyCtx).notice).toContain(
+      "Folded smart punctuation to ASCII (U+2019 -> ').",
+    );
 
     queryMock.mockClear();
     const asciiCtx = createMockContext({ errors: drugProfileTool.errors });
@@ -6243,16 +6744,11 @@ describe('searchableName', () => {
     expect(queryMock.mock.calls[0]?.[1]).toMatchObject({
       search: expect.stringContaining('"Children\'s Motrin"'),
     });
-    const asciiNotice = (
-      asciiCtx as unknown as { getEnrichment?: () => { notice?: string } }
-    ).getEnrichment?.()?.notice;
-    if (asciiNotice !== undefined) {
-      expect(asciiNotice).not.toContain('Folded smart punctuation');
-    }
+    expect(getEnrichment(asciiCtx).notice).toMatch(/^Could not resolve/);
   });
 
   it.each([...'!#$;?^`|~'])('reads the refused mark %j as a word break', (mark) => {
-    expect(searchableName(`a${mark}b`)).toBe('a b');
+    expect(termOf(`a${mark}b`)).toBe('a b');
   });
 
   it('keeps every other printable ASCII character as written', () => {
@@ -6261,7 +6757,7 @@ describe('searchableName', () => {
       .join('');
 
     expect(accepted).toHaveLength(85);
-    expect(searchableName(`a ${accepted} b`)).toBe(`a ${accepted} b`);
+    expect(termOf(`a ${accepted} b`)).toBe(`a ${accepted} b`);
   });
 
   /**
@@ -6285,7 +6781,7 @@ describe('searchableName', () => {
     it.each(shapes)('stays linear on %s', (_name, build) => {
       let ratio = 0;
       for (let n = 10_000; n <= 320_000; n *= 2) {
-        const { t5k, t320k: tN } = linearTiming(searchableName, build(5_000), build(n));
+        const { t5k, t320k: tN } = linearTiming(termOf, build(5_000), build(n));
         expect(tN).toBeLessThan(500_000);
         ratio = tN / t5k;
       }

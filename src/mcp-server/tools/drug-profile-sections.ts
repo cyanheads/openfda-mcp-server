@@ -1,14 +1,23 @@
 /**
- * @fileoverview Selection logic behind `openfda_drug_profile`: the Drugs@FDA ranking that
- * picks a drug's own application (`pickApplication`), the approval section built from it
- * and its original submission (`originalApproval`), the supplement a label may predate
- * (`supplementAfterLabel`), and the shortage section, whose record is the brand's own, else
- * the ingredient's alone (`isIngredientAlone`), else the newest.
- * Pure functions over openFDA records, kept apart from the tool's fan-out and rendering.
+ * @fileoverview The sections of an `openfda_drug_profile`, each built from the records its
+ * sub-queries returned: label highlights, the adverse-event summary, recalls, the approval
+ * of the drug's own Drugs@FDA application (`pickApplication`, `originalApproval`) with the
+ * supplement a label may predate (`supplementAfterLabel`), and the shortage section, whose
+ * record is the brand's own, else the ingredient's alone (`isIngredientAlone`), else the
+ * newest. Also the whole-word name comparisons those choices rest on.
+ * Pure functions over openFDA records, kept apart from the tool's requests and rendering.
  * @module mcp-server/tools/drug-profile-sections
  */
 
 import { truncate } from '@/mcp-server/tools/format-utils.js';
+import type { OpenFdaResponse } from '@/services/openfda/types.js';
+
+/**
+ * Most Drugs@FDA applications ranked for the approval, and most shortage records
+ * tallied — openFDA's page ceiling, so one request each. A match total above it
+ * is disclosed, never silent.
+ */
+export const CANDIDATE_LIMIT = 100;
 
 /** One run of letters and digits. */
 const WORD = /[\p{L}\p{N}]+/gu;
@@ -81,6 +90,98 @@ export function originalPackager(rec: Record<string, unknown>): boolean | null {
   return Array.isArray(flag) ? flag.includes(true) : flag === true;
 }
 
+export interface LabelHighlights {
+  dosage: string | null;
+  /** `YYYYMMDD`, as stored. */
+  effective_time: string | null;
+  indications: string | null;
+  warnings: string | null;
+}
+
+/** A label section (array or string) cut to a readable length, or null when absent. */
+function labelText(value: unknown): string | null {
+  const text = Array.isArray(value) ? value.filter((v) => typeof v === 'string').join('\n') : value;
+  if (typeof text !== 'string' || text.length === 0) return null;
+  return text.length > 600 ? `${text.slice(0, 600)}...` : text;
+}
+
+/**
+ * The label section of a drug/label record. Rx SPL labels carry safety text in
+ * `boxed_warning` / `warnings_and_cautions`; the bare `warnings` field is the
+ * OTC-monograph section and is null for most prescription drugs, so it comes last.
+ */
+export function labelHighlights(rec: Record<string, unknown>): LabelHighlights {
+  return {
+    effective_time: first(rec.effective_time),
+    indications: labelText(rec.indications_and_usage),
+    warnings: labelText(rec.boxed_warning ?? rec.warnings_and_cautions ?? rec.warnings),
+    dosage: labelText(rec.dosage_and_administration),
+  };
+}
+
+export interface AdverseEvents {
+  last_updated: string | null;
+  seriousCount: number;
+  topReactions: Array<{ term: string; count: number }>;
+  total: number;
+}
+
+/**
+ * The adverse-event section from its three sub-queries: the matched `reports` (read for
+ * their total), the `reactions` tally, and the `serious` tally. All three or nothing: a
+ * failed one leaves the section unknown rather than reported beside an invented figure.
+ * Also null when no report matched.
+ */
+export function summarizeAdverseEvents(
+  reports: OpenFdaResponse | null,
+  reactions: OpenFdaResponse | null,
+  serious: OpenFdaResponse | null,
+): AdverseEvents | null {
+  if (!reports || !reactions || !serious) return null;
+  const topReactions = reactions.results.map((r) => ({
+    term: String(r.term),
+    count: Number(r.count ?? 0),
+  }));
+  const { total, lastUpdated } = reports.meta;
+  if (topReactions.length === 0 && total === 0) return null;
+  return {
+    total,
+    // A matched set with no serious=1 bucket has no serious reports.
+    seriousCount: Number(serious.results.find((b) => String(b.term) === '1')?.count ?? 0),
+    topReactions,
+    // `unknown` is the service's word for a response that carried no date.
+    last_updated: lastUpdated === 'unknown' ? null : lastUpdated,
+  };
+}
+
+export interface Recall {
+  classification: string | null;
+  /** `YYYYMMDD`, as stored. */
+  date: string | null;
+  product: string | null;
+  reason: string | null;
+  recall_number: string | null;
+  recalling_firm: string | null;
+  status: string | null;
+}
+
+/** One row of the recall section, from a drug/enforcement record. */
+export function recallOf(rec: Record<string, unknown>): Recall {
+  return {
+    // One drug enforcement report carries recall_number "": absent, not a number.
+    recall_number: first(rec.recall_number),
+    status: first(rec.status),
+    classification: (rec.classification as string) ?? null,
+    reason: rec.reason_for_recall ? truncate(rec.reason_for_recall as string, 300) : null,
+    recalling_firm: (rec.recalling_firm as string) ?? null,
+    product:
+      typeof rec.product_description === 'string' && rec.product_description.length > 0
+        ? truncate(rec.product_description, 300)
+        : null,
+    date: (rec.recall_initiation_date as string) ?? (rec.report_date as string) ?? null,
+  };
+}
+
 /** Derive a human marketing/approval status from a Drugs@FDA application record. */
 function deriveMarketingStatus(app: Record<string, unknown>): string | null {
   const statuses = [
@@ -102,10 +203,30 @@ function deriveMarketingStatus(app: Record<string, unknown>): string | null {
   return null;
 }
 
-/** True when `a` and `b` are the same words, in order — and there are some. */
-function sameWords(a: string, b: string): boolean {
-  const words = wordsOf(a);
-  return words.length > 0 && words.join(' ') === wordsOf(b).join(' ');
+/**
+ * How `brand` matches `inputWords` for Drugs@FDA application ranking:
+ * `2` when `brand`'s words equal `inputWords`,
+ * `1` when `brand` opens (allowing leading whitespace, not punctuation) with
+ * `inputWords` followed immediately by whitespace,
+ * `0` otherwise.
+ *
+ * Requiring trailing whitespace for tier 1 keeps hyphenated compounds like
+ * `CORTROPHIN-ZINC` below `PURIFIED CORTROPHIN GEL`, while promoting
+ * space-qualified lines such as `LOESTRIN FE 1/20` and `OGESTREL 0.5/50-21`.
+ */
+function brandMatchTier(brand: string, inputWords: readonly string[]): 0 | 1 | 2 {
+  if (inputWords.length === 0) return 0;
+  const matches = [...brand.matchAll(WORD)];
+  if (matches.length < inputWords.length) return 0;
+  for (let i = 0; i < inputWords.length; i++) {
+    if (matches[i]?.[0].toLowerCase() !== inputWords[i]) return 0;
+  }
+  if (matches.length === inputWords.length) return 2;
+  const firstMatch = matches[0];
+  const lastMatch = matches[inputWords.length - 1];
+  if (!firstMatch || !lastMatch) return 0;
+  if (firstMatch.index > 0 && !/^\s+$/.test(brand.slice(0, firstMatch.index))) return 0;
+  return /^\s/.test(brand.slice(lastMatch.index + lastMatch[0].length)) ? 1 : 0;
 }
 
 /** True when `lead`'s words open `text`'s, in order. */
@@ -116,16 +237,18 @@ function startsWithWords(text: string, lead: string): boolean {
 }
 
 /**
- * How `term` sits in a record's names, by whole words: in a `generic` name, opening a
+ * How a name sits in a record's names, by whole words: in a `generic` name, opening a
  * `brand` name (`Humalog` of `Humalog KwikPen`), or only `inside` a longer brand
  * (`adrenaline` of `Anti Bacterial Hand Gel Adrenaline`), which can be another drug's.
- * Undefined when no name holds it.
  */
+export type NameMatch = 'generic' | 'brand' | 'inside';
+
+/** The {@link NameMatch} of `term`, or undefined when no name holds it. */
 export function nameMatch(
   term: string,
   generics: readonly string[],
   brands: readonly string[],
-): 'generic' | 'brand' | 'inside' | undefined {
+): NameMatch | undefined {
   if (generics.some((name) => containsWords(name, term))) return 'generic';
   if (brands.some((name) => startsWithWords(name, term))) return 'brand';
   return brands.some((name) => containsWords(name, term)) ? 'inside' : undefined;
@@ -164,11 +287,12 @@ function compareRanks(a: number[], b: number[]): number {
 
 /**
  * Rank of one Drugs@FDA product as the input drug's own, one number per tier,
- * highest first: a brand name equal to the input (not one made of its ingredient
- * names, as a generic's is) → one ingredient, or several when `key` names a
- * combination → ingredients without a biologic suffix, led by the key's words
- * for a single key → `reference_drug: "Yes"` → an NDA or BLA → marketed over
- * discontinued over tentative.
+ * highest first: a brand name equal to the input (2), else opening with the
+ * input followed by whitespace (1) — neither when the input is made solely of
+ * the product's ingredient names and connectives → one ingredient, or several
+ * when `key` names a combination → ingredients without a biologic suffix, led
+ * by the key's words for a single key → `reference_drug: "Yes"` → an NDA or
+ * BLA → marketed over discontinued over tentative.
  */
 function productRank(
   product: Record<string, unknown>,
@@ -179,17 +303,20 @@ function productRank(
   const brand = typeof product.brand_name === 'string' ? product.brand_name : '';
   const ingredients = ingredientsOf(product);
   const ingredientWords = new Set(ingredients.flatMap(wordsOf));
+  const inputWords = wordsOf(input);
   const combination = COMBINATION.test(key);
-  const brandOwn =
-    sameWords(brand, input) &&
-    !wordsOf(brand).every((word) => ingredientWords.has(word) || CONNECTIVES.has(word));
+  const brandTier =
+    inputWords.length > 0 &&
+    !inputWords.every((word) => ingredientWords.has(word) || CONNECTIVES.has(word))
+      ? brandMatchTier(brand, inputWords)
+      : 0;
   const shape = combination ? ingredients.length > 1 : ingredients.length === 1;
   const plain =
     ingredients.length > 0 &&
     ingredients.every((name) => !BIOLOGIC_SUFFIX.test(name)) &&
     (combination || ingredients.some((name) => startsWithWords(name, key)));
   return [
-    Number(brandOwn),
+    brandTier,
     Number(shape),
     Number(plain),
     Number(product.reference_drug === 'Yes'),

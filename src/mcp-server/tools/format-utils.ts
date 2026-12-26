@@ -18,6 +18,12 @@ import {
   projectionLine,
 } from '@/services/openfda/record-projection.js';
 
+/** `a`, `a and b`, or `a, b, and c`. */
+export const listed = (items: readonly string[]) =>
+  items.length <= 2
+    ? items.join(' and ')
+    : `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+
 /**
  * Caller text interpolated into server-authored prose — an enrichment notice —
  * as a code literal a CommonMark parse reads back exactly, with nothing escaped:
@@ -419,6 +425,36 @@ export function formatRemainingFields(
     lines.push(recordLine`**${humanizeField(key)}:** ${formatted}`);
   }
   return lines;
+}
+
+/**
+ * One labeled list in a record, such as an application's submissions or a
+ * report's reactions: the label, then one item per entry carrying `lead`'s parts
+ * joined by ` | `, then the entry's other fields as `**Label:** value` lines
+ * inside the item, and a blank line ending the list — without it, the next line
+ * would continue the last item. Each entry keeps its own fields, so a count or a
+ * code is never read as another entry's. `rendered` names the keys `lead`
+ * renders verbatim whenever present.
+ */
+export function listBlock<T extends Record<string, unknown>>(
+  label: string,
+  entries: readonly T[],
+  lead: (entry: T) => unknown[],
+  rendered: readonly string[],
+): string[] {
+  if (entries.length === 0) return [];
+  const own = new Set(rendered);
+  return [
+    `**${label}:**`,
+    ...entries.flatMap((entry) => [
+      `- ${lead(entry)
+        .filter(Boolean)
+        .map((part, index) => (index === 0 ? recordItem(String(part)) : recordText(String(part))))
+        .join(' | ')}`,
+      ...formatRemainingFields(entry, own),
+    ]),
+    '',
+  ];
 }
 
 /**

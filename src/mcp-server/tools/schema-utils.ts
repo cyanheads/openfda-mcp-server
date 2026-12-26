@@ -187,6 +187,19 @@ export const upstreamError = {
 } as const;
 
 /**
+ * The `errors[]` entry every tool taking `search` declares for a query openFDA
+ * rejected, raised by the service below the handler.
+ */
+export const queryError = {
+  reason: 'query_error',
+  code: JsonRpcErrorCode.ValidationError,
+  when: 'openFDA rejected the query: an unknown field name or invalid syntax.',
+  recovery:
+    'Check field paths with openfda_describe_fields for this endpoint, join clauses with AND or OR, and put a value of several words in double quotes.',
+  thrownBy: 'service',
+} as const;
+
+/**
  * The `errors[]` entry every tool taking `search` declares for openFDA answering
  * 414, raised by the service below the handler. The limit is openFDA's own and
  * applies to the encoded request, so no length is checked before sending.
@@ -253,8 +266,10 @@ export function assertSkipWithinCeiling(skip: number, ctx: PaginationCeilingCont
  * that serializes to about 1 MB, rounded down to a multiple of 25, or openFDA's
  * own 1000-record page maximum where a full page is at most 1.27 MB.
  * `drug/event`'s 25 sits between its product-search (~18) and all-window (~50)
- * medians. A default stays well under its cap: 25 for short records, 10 or fewer
- * for heavy ones, 5 for drug reports and labels.
+ * medians. `drug/label` keeps openFDA's maximum though a full page can pass 50 MB:
+ * an oversized label page returns its section outline, and a `sections` selection
+ * is sized by the caller. A default stays well under its cap: 25 for short records,
+ * 10 or fewer for heavy ones, 5 for drug reports and labels.
  *
  * A byte budget on each page was rejected: it overrides an explicit `limit` with
  * a record count the caller cannot predict, and continuation stops being
@@ -586,19 +601,19 @@ export function optionalSortExpression(tool?: string) {
  * field.
  * Append any further text the tool needs after it.
  */
-/** Disclosure when one or more cataloged `wrong_form` keys in `sort` were auto-rewritten. */
-export function sortRewriteNotice(rewritten: OpenFdaResponse['rewrittenSort']): string | undefined {
-  if (!rewritten) return;
-  const subject = rewritten.rewrittenKeys.length === 1 ? 'that field' : 'those fields';
-  return `Sorted by "${rewritten.to}": openFDA sorts ${subject} only in that form.`;
-}
-
 export function sortDescription(options: { example?: string; newest?: string } = {}): string {
   const example = options.example ? `, e.g. ${options.example}` : '';
   const newest = options.newest
     ? ` With neither search nor sort, records come newest first by ${options.newest}.`
     : '';
   return `A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated${example}.${newest} Bare or .exact works for cataloged fields. A search without sort returns openFDA's index order, not relevance.`;
+}
+
+/** Disclosure when one or more cataloged `wrong_form` keys in `sort` were auto-rewritten. */
+export function sortRewriteNotice(rewritten: OpenFdaResponse['rewrittenSort']): string | undefined {
+  if (!rewritten) return;
+  const subject = rewritten.rewrittenKeys.length === 1 ? 'that field' : 'those fields';
+  return `Sorted by "${rewritten.to}": openFDA sorts ${subject} only in that form.`;
 }
 
 /**
