@@ -1,21 +1,23 @@
 /**
  * @fileoverview Rewrites of a caller's openFDA `search` that have one reading:
  * single quotes for double, `to` for `TO` in a range, a comparator split from
- * its value, lowercase `and`, `or`, and `not`, and the URL-form `+` beside one.
- * openFDA reads each as loose words searched in every field or as part of a
- * value, or refuses it. Anything with a second reading is left as written;
- * `search-reading.ts` words the notice for it.
+ * its value, an unquoted hyphenated or slashed term, and lowercase `and`, `or`,
+ * and `not`. openFDA reads each as loose words searched in every field or as part
+ * of a value, or refuses it. Anything with a second reading is left as written;
+ * `search-reading.ts` words the notice for it, and `search-plus.ts` reads the `+`.
  * @module mcp-server/tools/search-rewrites
  */
 
 import {
   caseSensitiveField,
-  type FieldEntry,
   isCatalogedDatePath,
   storesLowercaseWords,
 } from '@/mcp-server/tools/field-catalog.js';
 import {
+  closerOf,
   delimiterAt,
+  isEscaped,
+  joinedTermAt,
   joinedTermEnd,
   type Operand,
   type ParsedSearch,
@@ -62,10 +64,10 @@ export function operatorWord(search: string, operand: Operand): 'and' | 'or' | '
 const SIGN_BEFORE_QUOTE = /(?:^|[\s("')\]}+])(?:(?:and|or|not)?\+|-)$/i;
 
 /** Whether the `'` at `i` sits where a value or term can start, with text right after it. */
-function opensQuote(search: string, i: number, escapedAt: number): boolean {
+function opensQuote(search: string, i: number): boolean {
   if (!/[^\s']/.test(search[i + 1] ?? ' ')) return false;
   if (i === 0) return true;
-  if (escapedAt === i - 1) return false;
+  if (isEscaped(search, i - 1)) return false;
   return (
     /[\s(:]/.test(search[i - 1] as string) ||
     SIGN_BEFORE_QUOTE.test(search.slice(Math.max(0, i - 5), i))
@@ -156,24 +158,18 @@ export function readSingleQuotes(search: string): { phrases: string[]; search: s
   const phrases: string[] = [];
   if (!search.includes("'")) return { phrases, search };
   const edits: { span: SourceSpan; text: string }[] = [];
-  let escapedAt = -1;
   let i = 0;
   while (i < search.length) {
     const char = search[i];
-    if (char === '\\') {
-      escapedAt = i + 1;
-      i += 2;
-    } else if (char === '"') {
-      i = delimiterAt(search, i + 1, search.length, '"') + 1;
-    } else if (char === '[' || char === '{') {
-      i = delimiterAt(search, i + 1, search.length, ']}') + 1;
-    } else if (
+    // A slash inside a word is a joined term's, not a regular expression's.
+    const inWord =
       char === '/' &&
-      !(/[A-Za-z0-9]/.test(search[i - 1] ?? '') && /[A-Za-z0-9]/.test(search[i + 1] ?? ''))
-    ) {
-      // A slash inside a word is a joined term's, not a regular expression's.
-      i = delimiterAt(search, i + 1, search.length, '/') + 1;
-    } else if (char === "'" && opensQuote(search, i, escapedAt)) {
+      /[A-Za-z0-9]/.test(search[i - 1] ?? '') &&
+      /[A-Za-z0-9]/.test(search[i + 1] ?? '');
+    const closer = inWord ? undefined : closerOf(search, i);
+    if (char === '\\') i += 2;
+    else if (closer !== undefined) i = closer + 1;
+    else if (char === "'" && opensQuote(search, i)) {
       const { close, resume } = closingQuote(search, i);
       if (close !== undefined) {
         const text = `"${search.slice(i + 1, close)}"`;
@@ -238,28 +234,36 @@ export function readRanges(search: string): { phrases: string[]; search: string 
 const COMPARATOR = /^[<>]=?$/;
 /** A word a comparator can take unquoted: something to compare, and nothing Lucene reads as syntax. */
 const COMPARABLE = /^(?=.*[A-Za-z0-9])(?![<>=])[^\s*?"()[\]{}:/\\^~!]+$/;
-/** A date or a month with slashes, the year first or last. */
-const SLASHED_DATE = /^(?:\d{1,2}\/(?:\d{1,2}\/)?\d{4}|\d{4}\/\d{1,2}(?:\/\d{1,2})?)$/;
+/** The source of a pattern for a date or a month with slashes, the year first or last. */
+export const SLASHED_DATE = String.raw`(?:\d{1,2}/(?:\d{1,2}/)?\d{4}|\d{4}/\d{1,2}(?:/\d{1,2})?)`;
+const WHOLE_SLASHED_DATE = new RegExp(`^${SLASHED_DATE}$`);
 
-/** A slash date after a comparator that stands where a value does, up to where one can end. */
-const COMPARED_SLASHED_DATE =
-  /([\s(:][<>]=?\s*"?)(\d{1,2}\/(?:\d{1,2}\/)?\d{4}|\d{4}\/\d{1,2}(?:\/\d{1,2})?)(?=["\s)]|$)/g;
+/** A slash date after a comparator that stands where a value does, up to one of the characters in `ends` or the end. */
+const comparedDate = (ends: string) =>
+  new RegExp(`([\\s(:][<>]=?\\s*"?)(${SLASHED_DATE})(?=[${ends}]|$)`, 'g');
+const COMPARED_DATE = comparedDate('"\\s)');
+/** The same while a `+` can still stand for a space. */
+const COMPARED_DATE_IN_URL_FORM = comparedDate('"\\s)+');
 
 /**
- * Parse `search` with each slash date after a comparator read whole. As written,
- * the slash of `>=01/2024` opens a regular expression, as openFDA reads it, that
- * hides every clause up to the next one. The parse sees `-` for `/`, one
- * character for one, so its spans are `search`'s own.
+ * `search` with `-` for each slash of a date after a comparator, one character
+ * for one, so an offset in it is `search`'s own. As written, the slash of
+ * `>=01/2024` opens a regular expression, as openFDA reads it, that hides
+ * everything up to the next one from a scan.
  */
-export function parseComparedDates(search: string): ParsedSearch {
-  if (!search.includes('/')) return parseSearch(search);
-  return parseSearch(
-    search.replace(
-      COMPARED_SLASHED_DATE,
-      (_match, lead: string, date: string) => lead + date.replaceAll('/', '-'),
-    ),
+const comparedDatesWhole = (search: string, compared: RegExp) =>
+  search.replace(
+    compared,
+    (_match, lead: string, date: string) => lead + date.replaceAll('/', '-'),
   );
-}
+
+/** {@link comparedDatesWhole} for the scan that decides which `+` is a space. */
+export const urlFormDatesWhole = (search: string) =>
+  comparedDatesWhole(search, COMPARED_DATE_IN_URL_FORM);
+
+/** Parse `search` with each slash date after a comparator read whole. */
+export const parseComparedDates = (search: string): ParsedSearch =>
+  parseSearch(comparedDatesWhole(search, COMPARED_DATE));
 
 /**
  * Join a comparator to the value written after it: `field:> 5` and
@@ -279,7 +283,8 @@ export function joinComparators(endpoint: string, search: string): string {
       if (next.node.kind === 'group' || next.node.value.kind !== 'term') return;
       const text = search.slice(next.node.value.span.start, next.node.value.span.end);
       const comparable = COMPARABLE.test(text) && !LOWERCASE_OPERATOR.test(text);
-      const date = SLASHED_DATE.test(text) && isCatalogedDatePath(endpoint, operand.node.field);
+      const date =
+        WHOLE_SLASHED_DATE.test(text) && isCatalogedDatePath(endpoint, operand.node.field);
       if (comparable || date) {
         edits.push({ span: { start: operand.span.end, end: next.span.end }, text });
       }
@@ -288,165 +293,30 @@ export function joinComparators(endpoint: string, search: string): string {
   return splice(search, edits);
 }
 
-/* --- URL-form `+` around operator words --- */
-
-/** A slash between two letters or digits, which is part of a value and opens no regular expression. */
-const SLASH_IN_WORD = /(?<=[A-Za-z0-9])\/(?=[A-Za-z0-9])/g;
-
-/** A word of a term that writes `+` for a space, with a `+` that ends it (`hiv++or+hcv`). */
-const PLUS_WORD = /(?:\\.|[^+\\]|\+(?=\+|$))+/gs;
-
-/** An operator word with every `+` after it, which can only be a space. */
-const RESERVED_WORD = /^(and|or|not|to)\+*$/i;
-
-/** An operator word before a term, in the same group. */
-const OPERATOR_BEFORE = /(?:^|[\s("')\]}+])(?:and|or|&&) +$/i;
-
-/** What a word of a term is: text of a value, an operator between two, or an operator word with a side outside the term. */
-type WordRole = 'loose' | 'operator' | 'text';
-
-/**
- * The role of each word of a term. `or` always sets two values apart, `and` unless
- * a stored value can hold it, and `not` right after either. `to` is text. Of two
- * in a row the last with a word after it is the operator, as in
- * {@link operatorIndexes}. A term that opens with a `not` that follows no operator
- * has no one reading, so it is all text.
- */
-function wordRoles(
-  words: readonly string[],
-  storesAnd: boolean,
-  afterOperator: boolean,
-): WordRole[] {
-  const roles = words.map((): WordRole => 'text');
-  const last = words.length - 1;
-  const is = (at: number, ...names: string[]) => names.includes(words[at]?.toLowerCase() ?? '');
-  /** `Not Applicable` is the one value these fields store that opens with the word. */
-  const negates = (at: number) =>
-    is(at, 'not') && !(is(at + 1, 'applicable') && (at + 1 === last || is(at + 2, 'and', 'or')));
-  if (last > 0 && negates(0) && !afterOperator && !is(1, 'and', 'or')) return roles;
-
-  for (let i = last; i >= 0; i -= 1) {
-    if (!is(i, 'and', 'or')) continue;
-    if (i === 0 || i === last || roles[i + 1] === 'operator') roles[i] = 'loose';
-    else if (is(i, 'or') || !storesAnd || negates(i + 1)) roles[i] = 'operator';
-  }
-  for (let i = 0; i <= last; i += 1) {
-    if (!negates(i)) continue;
-    if (i === last) roles[i] = 'loose';
-    else if (i === 0 ? afterOperator : roles[i - 1] !== 'text') roles[i] = 'operator';
-  }
-  return roles;
-}
-
-/** Whether the catalog settles the letter case a value goes out in. */
-function settlesCase(field: FieldEntry, words: readonly string[]): boolean {
-  if (field.storedValues) {
-    const value = words.join(' ').toLowerCase();
-    return field.storedValues.some((stored) => stored.toLowerCase() === value);
-  }
-  if (field.storedCase !== 'never-lower') return field.storedCase !== undefined;
-  // A mixed-case value and a lowercase wildcard go out as written, and most values are uppercase.
-  const text = words.filter((word) => !RESERVED_WORD.test(word)).join(' ');
-  return !/[a-z]/.test(text) || !/[A-Z*]/.test(text.replace(/\\./gs, ''));
-}
+/* --- hyphenated and slashed terms --- */
 
 /** Words as one unquoted term: spaces escaped, and each slash, which would open a regular expression. */
 export const escapedTerm = (words: readonly string[]) =>
   words.map((word) => word.replace(/\\.|\//gs, (at) => (at === '/' ? '\\/' : at))).join('\\ ');
 
-/** Words as one value: a phrase, or an escaped term where a phrase would read a `*` or an escape as text. */
-function asOneValue(words: readonly string[]): string {
-  const text = words.join(' ');
-  if (words.length === 1) return text;
-  if (/[*\\]/.test(text)) return escapedTerm(words);
-  const sign = /^[+-]*/.exec(text)?.[0] ?? '';
-  return `${sign}"${text.slice(sign.length)}"`;
-}
-
-/**
- * One unquoted term with the `+` around its operator words read as spaces and the
- * words of each value kept together, or `undefined` when it holds no such word or
- * a value whose letter case is open. Several values need a group of their own in a
- * `clause`, right after its `field:`, to stay with the field, and `beside` another
- * operand when `AND` joins them, or openFDA would ignore that operand.
- */
-function readPlusTerm(
-  term: string,
-  field: FieldEntry,
-  afterOperator: boolean,
-  place: 'alone' | 'beside' | 'clause',
-): string | undefined {
-  const words = (term.match(PLUS_WORD) ?? [])
-    .map((word) => word.replace(RESERVED_WORD, '$1'))
-    .filter((word) => /[^+]/.test(word));
-  const isReserved = words.map((word) => RESERVED_WORD.test(word));
-  if (!isReserved.includes(true)) return;
-
-  const roles = wordRoles(words, field.storesAnd === true, afterOperator);
-  const pieces: string[] = [];
-  let value: string[] = [];
-  for (const [i, word] of words.entries()) {
-    if (roles[i] === 'text') {
-      value.push(word);
-      if (i < words.length - 1 && roles[i + 1] === 'text') continue;
-      if (!settlesCase(field, value)) return;
-      const text = asOneValue(value);
-      // Later steps leave a value that mixes cases, as `PAIN and FEVER` does.
-      pieces.push(
-        field.storedCase === 'never-lower' && value.length > 1 ? text.toUpperCase() : text,
-      );
-      value = [];
-    } else pieces.push(roles[i] === 'operator' ? word.toUpperCase() : word);
-  }
-  // A `+` at either end is a space beside an operator word, and before another word its required operator.
-  let before = '';
-  if (term.startsWith('+')) before = isReserved[0] ? ' ' : '+';
-  const after = term.endsWith('+') && isReserved.at(-1) ? ' ' : '';
-  const text = pieces.join(' ');
-  const needsGroup = place === 'clause' || (place === 'beside' && pieces.includes('AND'));
-  const isGroup = needsGroup && pieces.length > 1 && !roles.includes('loose');
-  return `${before}${isGroup ? `(${text})` : text}${after}`;
-}
-
-/**
- * Read the `+` around a lowercase operator word as openFDA's URL form means it, on
- * a field matched only as stored: `product_code:(dxn+or+mnh)` is two values, and
- * `sponsor_name:(eli+lilly+and+co)` one. The letter-case step would otherwise
- * capitalize the word inside the value, and the echoed query, sent again, would
- * read it as an operator. On every other field the word can be text
- * (`salt+and+vinegar`), so the term keeps its `+`.
- */
-export function readOperatorPluses(endpoint: string, search: string): string {
-  if (!/\+(?:and|or|not|to)\b|\b(?:and|or|not|to)\+/i.test(search)) return search;
-  const edits: { span: SourceSpan; text: string }[] = [];
-  // The parse sees `-` for a slash inside a word, so its spans are `search`'s own.
-  const { clauseNodes, groups } = parseSearch(search.replace(SLASH_IN_WORD, '-'));
-  // A negated term is left out: `NOT a+and+b` can exclude `a` alone or the two together.
-  const beside = new Set(
-    groups.flatMap(({ operands }) =>
-      operands.length > 1
-        ? operands.filter(({ modifier }) => modifier === undefined).map(({ node }) => node)
-        : [],
-    ),
-  );
-  let from = 0;
-  for (const node of clauseNodes) {
-    const { explicit, field: path, value } = node;
-    if (value.kind !== 'term' || value.quoted) continue;
-    const { end } = value.span;
-    // Lucene reads a `+` right before a word in a group as its required operator, outside the term.
-    const afterPlus = !explicit && search[value.span.start - 1] === '+';
-    const start = value.span.start - (afterPlus ? 1 : 0);
-    const field = caseSensitiveField(endpoint, path);
-    if (field) {
-      const afterOperator = !explicit && OPERATOR_BEFORE.test(search.slice(from, start));
-      const place = explicit ? 'clause' : beside.has(node) ? 'beside' : 'alone';
-      const text = readPlusTerm(search.slice(start, end), field, afterOperator, place);
-      if (text !== undefined) edits.push({ span: { start, end }, text });
+/** Quoting a whole joined term prevents openFDA from splitting identifiers or reading slashes as regexp syntax. */
+export function quoteJoinedTerms(search: string): string {
+  if (!search.includes('-') && !search.includes('/')) return search;
+  let out = '';
+  let copiedTo = 0;
+  for (let i = 0; i < search.length; i += 1) {
+    const closer = closerOf(search, i);
+    if (search[i] === '\\') i += 1;
+    else if (closer !== undefined) i = closer;
+    else {
+      const term = joinedTermAt(search, i);
+      if (!term) continue;
+      out += `${search.slice(copiedTo, term.start)}"${search.slice(term.start, term.end)}"`;
+      copiedTo = term.end;
+      i = term.end - 1;
     }
-    from = value.span.start;
   }
-  return splice(search, edits);
+  return out + search.slice(copiedTo);
 }
 
 /* --- operator words --- */
@@ -458,10 +328,12 @@ export function readOperatorPluses(endpoint: string, search: string): string {
  * `and` and `or` are operators between two operands, unless both are unquoted
  * words, where the word can be part of a name (`recalling_firm:Johnson and
  * Johnson`). Once a value is quoted, or the next thing is a clause, it can't be.
- * Inside a `field:( … )` group whose field is searched by word the values are
- * separate already (`separateValues`), so there it always is one. `not` is an
- * operator before a clause, group, or quoted value, or right after `AND` or `OR`. Before a plain word it stays a word: read as
- * `NOT`, `product not sterile` would return the opposite records.
+ * Inside a `field:( … )` group whose field is searched by word, or whose letter
+ * case is settled, the values are separate already (`separateOr`, `separateAnd`
+ * except where a field stores `AND`), so there it always is one. `not` is an
+ * operator before a clause, group, or quoted value, or right after `AND` or `OR`.
+ * Before a plain word it stays a word: read as `NOT`, `product not sterile` would
+ * return the opposite records.
  *
  * Read right to left, so the last of two operator words in a row (`wa or or`)
  * is the one that stays a value.
@@ -469,7 +341,8 @@ export function readOperatorPluses(endpoint: string, search: string): string {
 function operatorIndexes(
   search: string,
   operands: readonly Operand[],
-  separateValues: boolean,
+  separateOr: boolean,
+  separateAnd: boolean,
 ): number[] {
   const words = operands.map((operand) =>
     operand.modifier === undefined ? operatorWord(search, operand) : undefined,
@@ -498,7 +371,8 @@ function operatorIndexes(
     const negated = words[i + 1] === 'not' ? operandAt(i + 2) : undefined;
     const looksPastNot = negated !== undefined && negated.modifier === undefined;
     const right = looksPastNot ? negated : next;
-    if (!separateValues && isWord(left) && isWord(right) && !isExplicitClause(right)) continue;
+    const separate = word === 'or' || looksPastNot ? separateOr : separateAnd;
+    if (!separate && isWord(left) && isWord(right) && !isExplicitClause(right)) continue;
     operators.add(i);
     if (looksPastNot) operators.add(i + 1);
   }
@@ -516,8 +390,9 @@ export function capitalizeOperators(endpoint: string, search: string): string {
   if (!/\b(?:and|or|not)\b/i.test(search)) return search;
   const edits: { span: SourceSpan; text: string }[] = [];
   for (const { field, operands } of parseSearch(search).groups) {
-    const separateValues = field !== undefined && !storesLowercaseWords(endpoint, field);
-    for (const index of operatorIndexes(search, operands, separateValues)) {
+    const separateOr = field !== undefined && !storesLowercaseWords(endpoint, field);
+    const separateAnd = separateOr && !caseSensitiveField(endpoint, field)?.storesAnd;
+    for (const index of operatorIndexes(search, operands, separateOr, separateAnd)) {
       const { span } = operands[index] as Operand;
       edits.push({ span, text: search.slice(span.start, span.end).toUpperCase() });
     }

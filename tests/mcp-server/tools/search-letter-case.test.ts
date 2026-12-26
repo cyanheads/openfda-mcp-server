@@ -62,6 +62,25 @@ describe('rewriteLetterCase', () => {
       'products.brand_name.exact:"eliquis"',
       'products.brand_name.exact:"ELIQUIS"',
     ],
+    // Multi-word storedValues and storesAnd runs inside a field group (#172).
+    ['drug/shortages', 'status:(to be discontinued)', 'status:("To Be Discontinued")'],
+    [
+      'drug/shortages',
+      'status:(To Be Discontinued OR Current)',
+      'status:("To Be Discontinued" OR Current)',
+    ],
+    [
+      'drug/orangebook',
+      'products.brand_name.exact:(telmisartan and hydrochlorothiazide)',
+      'products.brand_name.exact:("TELMISARTAN AND HYDROCHLOROTHIAZIDE")',
+    ],
+    ['drug/drugsfda', 'sponsor_name:(smith and nephew)', 'sponsor_name:("SMITH AND NEPHEW")'],
+    ['drug/drugsfda', 'sponsor_name:(back to basics)', 'sponsor_name:("BACK TO BASICS")'],
+    [
+      'drug/orangebook',
+      'products.application_name.exact:(smith and neph*)',
+      'products.application_name.exact:(SMITH\\ AND\\ NEPH*)',
+    ],
   ])('%s sends %j as %j', (endpoint, search, expected) => {
     expect(rewriteLetterCase(endpoint, search)).toBe(expected);
   });
@@ -299,12 +318,49 @@ describe('letterCaseHint', () => {
       'sponsor_name:pfiz* AND application_number:/nda02.*/',
       `\`sponsor_name:pfiz*\` matches only in ${STORED} \`application_number:/nda02.*/\` matches only in uppercase.`,
     ],
+    // Adjacent unquoted words of a whole-value run are named together (#172).
+    [
+      'a multi-word unquoted run in a field group',
+      'drug/drugsfda',
+      'sponsor_name:(Novo Nordisk Inc)',
+      `\`sponsor_name:(Novo Nordisk Inc)\` matches only in ${STORED}`,
+    ],
+    [
+      'two multi-word runs separated by OR',
+      'drug/drugsfda',
+      'sponsor_name:(Novo Nordisk OR Pfizer Pharma)',
+      `\`sponsor_name:(Novo Nordisk)\` and \`sponsor_name:(Pfizer Pharma)\` match only in ${STORED}`,
+    ],
+    [
+      'a multi-word run on an .exact field',
+      'device/510k',
+      'applicant.exact:(Smith and Nephew)',
+      '`applicant.exact:(Smith and Nephew)` matches only in the letter case openFDA stores; drop .exact to match any case.',
+    ],
+    [
+      'a partial multi-word run on a listed field',
+      'drug/shortages',
+      'status:(to be)',
+      `\`status:(to be)\` matches only in ${STORED}`,
+    ],
+    [
+      'a multi-word run opening with digits',
+      'drug/drugsfda',
+      'sponsor_name:(123 Inc)',
+      `\`sponsor_name:(123 Inc)\` matches only in ${STORED}`,
+    ],
   ])('names %s: %s %j', (_name, endpoint, search, expected) => {
     expect(hint(endpoint, search)).toBe(expected);
   });
 
   it.each([
     ['a listed value as stored', 'drug/shortages', 'status:"Current"'],
+    [
+      'a listed multi-word value in a group as stored (#172)',
+      'drug/shortages',
+      'status:(To Be Discontinued)',
+    ],
+    ['a multi-word run with no letters (#172)', 'drug/drugsfda', 'sponsor_name:(123 456)'],
     ['a listed value written with an escape', 'drug/shortages', 'status:To\\ Be\\ Discontinued'],
     ['a value on a field stored uppercase', 'drug/drugsfda', 'application_number:"NDA999999"'],
     ['an uppercase range there', 'drug/drugsfda', 'application_number:[NDA1 TO NDA2]'],
@@ -351,6 +407,24 @@ describe('timing', { timeout: 0 }, () => {
       (n) => `product_code:${'('.repeat(n / 2)}a${')'.repeat(n / 2)}`,
     ],
     ['one long regular expression', 'drug/drugsfda', (n) => `sponsor_name:/${'a'.repeat(n)}/`],
+    // #172 multi-word storedValues, storesAnd, and line-break shapes.
+    [
+      'multi-word storedValues group',
+      'drug/shortages',
+      (n) => `status:(${'to be discontinued or '.repeat(n / 22)}current)`,
+    ],
+    [
+      'huge nested parens after storedValues prefix',
+      'drug/drugsfda',
+      (n) => `products.marketing_status:(none (${'x '.repeat(n / 2)}))`,
+    ],
+    [
+      'storesAnd lowercase and group',
+      'drug/drugsfda',
+      (n) => `sponsor_name:(${'a and '.repeat(n / 6)}b)`,
+    ],
+    ['one long line ending in a break', 'drug/drugsfda', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['breaks throughout', 'drug/drugsfda', (n) => '  \r\n'.repeat(n / 4)],
   ])('stays linear on %s', (_name, endpoint, build) => {
     for (const run of [rewriteLetterCase, hint]) {
       const { t5k, t320k } = linearTiming(

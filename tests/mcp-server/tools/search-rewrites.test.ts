@@ -17,7 +17,7 @@ import {
   getFieldGroups,
 } from '@/mcp-server/tools/field-catalog.js';
 import { malformedSearchError, prepareSearch } from '@/mcp-server/tools/search-expression.js';
-import { readOperatorPluses } from '@/mcp-server/tools/search-rewrites.js';
+import { readOperatorPluses } from '@/mcp-server/tools/search-plus.js';
 import { linearTiming } from '../../helpers/cpu-timing.js';
 
 const ctx = createMockContext({ errors: [malformedSearchError] });
@@ -206,6 +206,235 @@ describe('an unquoted value of several words on a field matched by its whole val
     expect(searchNotice).toBe(
       '`And` is searched as a word in `proprietary_name`, not read as an operator. Write `proprietary_name:"Bisoprolol Fumarate And Hydrochlorothiazide"` or `proprietary_name:("Bisoprolol Fumarate" AND Hydrochlorothiazide)`.',
     );
+  });
+
+  // Characterization: open-vocabulary whole-value runs stay unquoted, word-searched groups stay untouched.
+  it.each([
+    ['drug/drugsfda', 'sponsor_name:(NOVO NORDISK INC)'],
+    ['drug/drugsfda', 'sponsor_name:(NOVO NORDISK INC OR PFIZER)'],
+    ['drug/drugsfda', 'sponsor_name:(NOVO NORD* OR PFIZER)'],
+    ['device/510k', 'product_code:(DXN MNH OR LZG)'],
+    ['drug/drugsfda', 'sponsor_name:(PFIZER MERCK OR ABBVIE)'],
+    ['drug/event', 'patient.reaction.reactionmeddrapt.exact:(Liver injury OR Cardiac arrest)'],
+    ['device/510k', 'applicant:(Smith OR Stryker Corp.)'],
+  ])(
+    'characterization: %s sends open-vocabulary / word-searched %s as written',
+    (endpoint, search) => {
+      expect(sent(search, endpoint)).toBe(search);
+    },
+  );
+});
+
+/*
+ * #172 — settled multi-word values inside a field:( … ) group: listed
+ * storedValues entries (any case, including values with parens or opening with
+ * `Not`) and storesAnd fields with lowercase `and`.
+ */
+describe('settled multi-word values in a field group (#172)', () => {
+  it.each([
+    // drug/shortages status (1,547 and 435 live)
+    [
+      'drug/shortages',
+      'status:(To Be Discontinued OR Current)',
+      'status:("To Be Discontinued" OR Current)',
+    ],
+    ['drug/shortages', 'status:(to be discontinued)', 'status:("To Be Discontinued")'],
+    [
+      'drug/shortages',
+      'status:(to be discontinued or current)',
+      'status:("To Be Discontinued" OR Current)',
+    ],
+    [
+      'drug/shortages',
+      'status:(Current OR (to be discontinued))',
+      'status:(Current OR ("To Be Discontinued"))',
+    ],
+    [
+      'drug/shortages',
+      'status:(To Be Discontinued OR "Resolved")',
+      'status:("To Be Discontinued" OR "Resolved")',
+    ],
+    [
+      'drug/shortages',
+      'status:(to be discontinued AND update_date:2026)',
+      'status:("To Be Discontinued" AND update_date:[2026-01-01 TO 2026-12-31])',
+    ],
+    [
+      'drug/shortages',
+      'status:(to be discontinued OR current+or+resolved)',
+      'status:("To Be Discontinued" OR Current OR Resolved)',
+    ],
+    // device/event patient.sequence_number_outcome (225,368 live)
+    [
+      'device/event',
+      'patient.sequence_number_outcome:(death or not applicable)',
+      'patient.sequence_number_outcome:(Death OR "Not Applicable")',
+    ],
+    [
+      'device/event',
+      'patient.sequence_number_outcome:(not applicable or death)',
+      'patient.sequence_number_outcome:("Not Applicable" OR Death)',
+    ],
+    [
+      'device/event',
+      'patient.sequence_number_outcome:(death and not not applicable)',
+      'patient.sequence_number_outcome:(Death AND NOT "Not Applicable")',
+    ],
+    [
+      'device/event',
+      'patient.sequence_number_outcome:(NOT not applicable)',
+      'patient.sequence_number_outcome:(NOT "Not Applicable")',
+    ],
+    [
+      'device/event',
+      'patient.sequence_number_outcome:(death and not life threatening)',
+      'patient.sequence_number_outcome:(Death AND NOT "Life Threatening")',
+    ],
+    // Every other cataloged field with multi-word storedValues (including parens, commas, prefix overlap)
+    [
+      'drug/drugsfda',
+      'products.marketing_status:(none (tentative approval) or prescription)',
+      'products.marketing_status:("None (Tentative Approval)" OR Prescription)',
+    ],
+    [
+      'drug/shortages',
+      'therapeutic_category:(total parenteral nutrition or medical imaging or inborn errors)',
+      'therapeutic_category:("Total Parenteral Nutrition" OR "Medical Imaging" OR "Inborn Errors")',
+    ],
+    [
+      'drug/shortages',
+      'availability:(limited availability or available)',
+      'availability:("Limited Availability" OR Available)',
+    ],
+    [
+      'cosmetic/event',
+      'report_type:(expedited (15-day) or non-expedited (periodic))',
+      'report_type:("Expedited (15-Day)" OR "Non-Expedited (Periodic)")',
+    ],
+    [
+      'device/510k',
+      'advisory_committee_description:(general, plastic surgery or ear, nose, throat or dental)',
+      'advisory_committee_description:("General, Plastic Surgery" OR "Ear, Nose, Throat" OR Dental)',
+    ],
+    [
+      'device/510k',
+      'advisory_committee_description.exact:(clinical chemistry or general hospital)',
+      'advisory_committee_description.exact:("Clinical Chemistry" OR "General Hospital")',
+    ],
+    [
+      'device/recall',
+      'recall_status:(open, classified or completed)',
+      'recall_status:("Open, Classified" OR Completed)',
+    ],
+    ['device/covid19serology', 'panel:(panel 1 or panel 2)', 'panel:("Panel 1" OR "Panel 2")'],
+    [
+      'animalandveterinary/event',
+      'drug.route:(auricular (otic) or respiratory (inhalation))',
+      'drug.route:("Auricular (Otic)" OR "Respiratory (Inhalation)")',
+    ],
+    // Prefix overlap: "No" vs "No information provided"
+    [
+      'tobacco/problem',
+      'nonuser_affected:(no information provided or no or yes)',
+      'nonuser_affected:("No information provided" OR No OR Yes)',
+    ],
+  ])('rewrites multi-word storedValues on %s: %s → %s', (endpoint, search, expected) => {
+    const prepared = prepareSearch(endpoint, search, ctx);
+    expect(prepared.search).toBe(expected);
+    expect(prepared.searchNotice).toBeUndefined();
+    expect(sent(expected, endpoint)).toBe(expected);
+  });
+
+  it('rewrites every multi-word storedValues entry across the catalog', () => {
+    let checked = 0;
+    for (const endpoint of getCatalogedEndpoints()) {
+      for (const field of (getFieldGroups(endpoint) ?? []).flatMap((group) => group.fields)) {
+        for (const form of [field.path, `${field.path}.exact`]) {
+          const entry = caseSensitiveField(endpoint, form);
+          if (!entry?.storedValues) continue;
+          for (const value of entry.storedValues) {
+            if (!/\s/.test(value)) continue;
+            checked += 1;
+            const single = `${form}:(${value.toLowerCase()})`;
+            expect(sent(single, endpoint), single).toBe(`${form}:("${value}")`);
+            const withOr = `${form}:(${value.toLowerCase()} OR "${value}")`;
+            expect(sent(withOr, endpoint), withOr).toBe(`${form}:("${value}" OR "${value}")`);
+          }
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(25);
+  });
+
+  it.each([
+    // storesAnd fields with lowercase `and` (44, 23, 30 live)
+    ['drug/drugsfda', 'sponsor_name:(smith and nephew)', 'sponsor_name:("SMITH AND NEPHEW")'],
+    ['drug/drugsfda', 'sponsor_name:(eli lilly and co)', 'sponsor_name:("ELI LILLY AND CO")'],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(eli lilly and co or pfizer)',
+      'sponsor_name:("ELI LILLY AND CO" OR PFIZER)',
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(smith and nephew and not pfizer)',
+      'sponsor_name:("SMITH AND NEPHEW" AND NOT PFIZER)',
+    ],
+    ['drug/drugsfda', 'sponsor_name:(SMITH and NEPHEW)', 'sponsor_name:("SMITH AND NEPHEW")'],
+    ['drug/drugsfda', 'sponsor_name:(back to basics)', 'sponsor_name:("BACK TO BASICS")'],
+    [
+      'drug/orangebook',
+      'products.brand_name.exact:(telmisartan and hydrochlorothiazide)',
+      'products.brand_name.exact:("TELMISARTAN AND HYDROCHLOROTHIAZIDE")',
+    ],
+    [
+      'drug/drugsfda',
+      'products.brand_name.exact:(lipitor or crestor)',
+      'products.brand_name.exact:(LIPITOR OR CRESTOR)',
+    ],
+    [
+      'drug/drugsfda',
+      'openfda.generic_name.exact:(carbidopa and levodopa)',
+      'openfda.generic_name.exact:("CARBIDOPA AND LEVODOPA")',
+    ],
+    [
+      'drug/orangebook',
+      'products.application_name.exact:(smith and neph*)',
+      'products.application_name.exact:(SMITH\\ AND\\ NEPH*)',
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(smith and nephew) AND products.marketing_status:(none (tentative approval) or prescription)',
+      'sponsor_name:("SMITH AND NEPHEW") AND products.marketing_status:("None (Tentative Approval)" OR Prescription)',
+    ],
+  ])(
+    'keeps lowercase and as part of storesAnd value on %s: %s → %s',
+    (endpoint, search, expected) => {
+      const prepared = prepareSearch(endpoint, search, ctx);
+      expect(prepared.search).toBe(expected);
+      expect(prepared.searchNotice).toBeUndefined();
+      expect(sent(expected, endpoint)).toBe(expected);
+    },
+  );
+
+  it('quotes lowercase and runs on every cataloged storesAnd field with a settled letter case', () => {
+    let checked = 0;
+    for (const endpoint of getCatalogedEndpoints()) {
+      for (const field of (getFieldGroups(endpoint) ?? []).flatMap((group) => group.fields)) {
+        for (const form of [field.path, `${field.path}.exact`]) {
+          const entry = caseSensitiveField(endpoint, form);
+          if (!entry?.storesAnd || !entry.storedCase) continue;
+          checked += 1;
+          expect(sent(`${form}:(alpha and beta)`, endpoint), `${endpoint} ${form}`).toBe(
+            `${form}:("ALPHA AND BETA")`,
+          );
+          expect(sent(`${form}:(alpha and beta or gamma)`, endpoint), `${endpoint} ${form}`).toBe(
+            `${form}:("ALPHA AND BETA" OR GAMMA)`,
+          );
+        }
+      }
+    }
+    expect(checked).toBe(16);
   });
 });
 
@@ -599,6 +828,16 @@ describe('lowercase to in a range', () => {
   ])('leaves %j as written', (search) => {
     expect(sent(search)).toBe(search);
   });
+
+  // The slash of a term beside `+or+` hides the range until the `+` is read as a space. HTTP 500 → 24.
+  it('is capitalized after a term whose + hid it', () => {
+    const search = "product_code:dxn+or+mnh/x AND decision_date:['20200101' to 20201231]";
+    const ctx = createMockContext({ errors: [malformedSearchError] });
+    expect(prepareSearch('device/510k', search, ctx)).toEqual({
+      search: 'product_code:(DXN OR "MNH/X") AND decision_date:["20200101" TO 20201231]',
+      searchNotice: 'Read single quotes as double quotes: `"20200101"`.',
+    });
+  });
 });
 
 describe('single quotes around a value', () => {
@@ -657,6 +896,8 @@ describe('single quotes around a value', () => {
     "a:/it's 'x' y/",
     "5' b:1",
     "f:x\\ 'y'",
+    // The space before `'y'` is escaped there too, after a quote that closed nothing.
+    "f:'x' z\\ 'y'",
   ])('leaves %j as written', (search) => {
     expect(sent(search)).toBe(search);
   });
@@ -829,10 +1070,35 @@ describe('the pipeline is idempotent', () => {
     'product_code:"dxn"',
     'product_code:not',
   ];
+  const STORES_AND_TOKENS = [
+    'and',
+    'or',
+    'not',
+    'AND',
+    'OR',
+    'smith',
+    'nephew',
+    'sponsor_name:(',
+    ')',
+    '"pfizer"',
+  ];
+  const STORED_VALUES_TOKENS = [
+    'to',
+    'be',
+    'discontinued',
+    'or',
+    'not',
+    'OR',
+    'current',
+    'status:(',
+    ')',
+  ];
 
   it.each([
     ['drug/event', TOKENS],
     ['device/510k', CASED_TOKENS],
+    ['drug/drugsfda', STORES_AND_TOKENS],
+    ['drug/shortages', STORED_VALUES_TOKENS],
   ])('over every sequence of four boundary tokens on %s', (endpoint, tokens) => {
     const moved: string[] = [];
     const run = (search: string) => {
@@ -867,6 +1133,8 @@ describe('search rewrite timing', { timeout: 0 }, () => {
     ['closing quotes before a long space', (n) => `'a'${' '.repeat(n - 4)}b`],
     ['closing quotes with no opener', (n) => "a' ".repeat(n / 3)],
     ['one long word after each quote', (n) => `'a' ${'b'.repeat(n - 4)}`],
+    ['one long run of backslashes before a quote', (n) => `${'\\\\'.repeat(n / 2 - 2)} 'a'`],
+    ['backslashes before each quote', (n) => "\\\\'a ".repeat(n / 5)],
     ['lowercase operators between words', (n) => 'a and '.repeat(n / 6)],
     ['nothing but lowercase operators', (n) => 'and or not '.repeat(n / 11)],
     ['lowercase operators between clauses', (n) => 'a:"x" and '.repeat(n / 10)],
@@ -892,6 +1160,11 @@ describe('search rewrite timing', { timeout: 0 }, () => {
       'marks in nested groups',
       (n) => `patient.drug.drugindication:(${'(& '.repeat(n / 4)}a${')'.repeat(n / 4)})`,
     ],
+    // #172 multi-word whole-value groups and line-break shapes.
+    ['whole-value runs beside OR', (n) => `sponsor_name:(${'a b OR '.repeat(n / 7)}c)`],
+    ['whole-value runs beside AND', (n) => `sponsor_name:(${'a b AND '.repeat(n / 8)}c)`],
+    ['one long line ending in a break', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
+    ['breaks throughout', (n) => '  \r\n'.repeat(n / 4)],
   ];
 
   /** The `+` step reads a term only on a field matched as stored, which `product_code` on 510(k) is. */

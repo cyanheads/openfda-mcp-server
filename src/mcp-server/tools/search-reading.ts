@@ -8,17 +8,16 @@
  */
 
 import {
-  type FieldEntry,
-  getFieldGroups,
+  caseSensitiveField,
+  catalogField,
   isWordIndexed,
 } from '@/mcp-server/tools/field-catalog.js';
-import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
+import { codeLiteral, listed } from '@/mcp-server/tools/format-utils.js';
 import {
   type Fragments,
   foldGroups,
   type GroupNode,
   joinFragments,
-  listed,
   type Occur,
   type Operand,
   occursOf,
@@ -31,14 +30,6 @@ import { escapedTerm, operatorWord } from '@/mcp-server/tools/search-rewrites.js
 
 const LETTER_OR_DIGIT = /[A-Za-z0-9]/;
 const ANY_VALUE = /^\*+$/;
-
-function catalogField(endpoint: string, path: string): FieldEntry | undefined {
-  for (const { fields } of getFieldGroups(endpoint) ?? []) {
-    const field = fields.find((entry) => entry.path === path);
-    if (field) return field;
-  }
-  return;
-}
 
 /* --- values that match nothing --- */
 
@@ -167,8 +158,14 @@ interface Reading {
   readonly occurs: readonly Occur[];
   /** Whether a run with no field stands beside another operand with only a space between them. */
   readonly open: boolean;
+  /** Unquoted multi-word runs beside an operator in a whole-value field group. */
+  readonly split: readonly string[];
+  /** True when the group's field can store `AND` inside a value (`storesAnd`). */
+  readonly storesAnd: boolean;
   /** Operator words openFDA searches as words between two values of a field group. */
   readonly strays: readonly string[];
+  /** Per-operand word extraction, reused when merging `AND` runs on `storesAnd` fields. */
+  readonly words: readonly (Word | undefined)[];
 }
 
 /** Words of letters joined by `-` or `/`, which the server quotes: still a word, where an identifier is a whole value. */
@@ -237,15 +234,30 @@ function readGroup(endpoint: string, search: string, group: GroupNode): Reading 
 
   const items: Item[] = [];
   const texts: string[] = [];
+  const split: string[] = [];
   const strays = new Set<string>();
   let count = 0;
   let open = false;
+  const wholeField = isWholeValue(endpoint, field);
   for (const run of runs) {
     const first = run[0] as number;
     const named = run.filter(isNamed);
-    if (named.length === 0 && run.length > 1 && isWholeValue(endpoint, field)) {
+    if (named.length === 0 && run.length > 1 && wholeField) {
       // Beside an operator openFDA reads these words as separate values, so a form quotes them.
       const runWords = run.map((index) => words[index] as Word);
+      const last = run[run.length - 1] as number;
+      const besideOperator =
+        operands[first]?.connector !== undefined ||
+        operands[first]?.modifier !== undefined ||
+        operands[last + 1]?.connector !== undefined ||
+        operands[last + 1]?.modifier !== undefined;
+      if (
+        besideOperator &&
+        runWords.some((word) => !word.quoted) &&
+        runWords.some((word) => LETTER_OR_DIGIT.test(word.text))
+      ) {
+        split.push(runWords.map((word) => word.text).join(' '));
+      }
       items.push({ ...joinOf(operands[first]), index: first, words: runWords });
       continue;
     }
@@ -279,8 +291,20 @@ function readGroup(endpoint: string, search: string, group: GroupNode): Reading 
       (occur, i) => isInert(i) || (occur === 'should') === (field === undefined && isNamed(i)),
     );
   const mixed = mixesOperators(live) && !onlyLooseIgnored;
-  if (count === 0 && strays.size === 0 && !mixed) return;
-  return { group, items: kept, loose: { count, texts }, mixed, occurs, open, strays: [...strays] };
+  if (count === 0 && strays.size === 0 && split.length === 0 && !mixed) return;
+  const storesAnd = field !== undefined && caseSensitiveField(endpoint, field)?.storesAnd === true;
+  return {
+    group,
+    items: kept,
+    loose: { count, texts },
+    mixed,
+    occurs,
+    open,
+    split,
+    storesAnd,
+    strays: [...strays],
+    words,
+  };
 }
 
 const joinOf = (operand: Operand | undefined): Joined => ({
@@ -359,6 +383,10 @@ function looseSentence({ group, loose, mixed, occurs }: Reading): string {
 function straySentence({ group, strays }: Reading): string {
   const one = strays.length === 1;
   return `${listed(strays.map(codeLiteral))} ${one ? 'is searched as a word' : 'are searched as words'} in ${codeLiteral(group.field as string)}, not read as ${one ? 'an operator' : 'operators'}.`;
+}
+
+function splitSentence({ group, split }: Reading): string {
+  return `openFDA splits ${listed(split.map(codeLiteral))} into separate values beside an operator in ${codeLiteral(group.field as string)}.`;
 }
 
 /** Which operands of a mixed group count, as {@link occursOf} reads them. */
@@ -518,12 +546,57 @@ function operatorsOf(
 
 /** One way to write the query: which operator binds first, and how a run's words read. */
 interface Variant {
+  /** Merge adjacent unquoted word items joined by `AND` into one value on a `storesAnd` field. */
+  readonly andAsText?: true;
   /** The first form joins alternatives before `AND`, and reads a space beside a loose word as `AND`. */
   readonly first: boolean;
   /** Whether a value typed in mixed case stays so on a field that stores a few such values. */
   readonly keepMixed?: true;
   /** Whether operator words in a run are operators, not words of the value. */
   readonly operators: boolean;
+}
+
+/** The unquoted words an item in a field group stands for, or `undefined` when it is closed or explicit. */
+function unquotedItemWords(reading: Reading, item: Item): readonly Word[] | undefined {
+  if (clauseField(reading.group, item.index) !== undefined) return;
+  if (item.words !== undefined) return item.words;
+  const word = reading.words[item.index];
+  return word && !word.quoted ? [word] : undefined;
+}
+
+/** Merge adjacent unquoted word items joined by `AND` on a `storesAnd` field. */
+function mergeAndItems(reading: Reading): readonly Item[] {
+  const merged: Item[] = [];
+  for (const item of reading.items) {
+    const prev = merged[merged.length - 1];
+    const prevWords = prev ? unquotedItemWords(reading, prev) : undefined;
+    const nextWords =
+      item.connector === 'and' && item.modifier === undefined
+        ? unquotedItemWords(reading, item)
+        : undefined;
+    if (prev && prevWords && nextWords) {
+      merged[merged.length - 1] = {
+        ...prev,
+        words: [...prevWords, { operator: 'and', quoted: false, text: 'AND' }, ...nextWords],
+      };
+    } else {
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+/** Whether a `storesAnd` reading splits an unquoted name at `AND`. */
+function hasStoresAndSplit(reading: Reading): boolean {
+  if (!reading.storesAnd) return false;
+  return reading.items.some(
+    (item, i) =>
+      i > 0 &&
+      item.connector === 'and' &&
+      item.modifier === undefined &&
+      unquotedItemWords(reading, reading.items[i - 1] as Item) !== undefined &&
+      unquotedItemWords(reading, item) !== undefined,
+  );
 }
 
 /** A group's content as a form writes it, and whether it is one quoted value that needs no parentheses. */
@@ -553,10 +626,12 @@ function inStoredCase(
 /** A group with a reading, rewritten as `variant` has it. */
 function writeItems(
   endpoint: string,
-  { group, items, open }: Reading,
+  reading: Reading,
   variant: Variant,
   operandText: (index: number) => Fragments,
 ): Omit<Written, 'changed'> {
+  const { group, open } = reading;
+  const items = variant.andAsText && reading.storesAnd ? mergeAndItems(reading) : reading.items;
   const expressions = items.map(({ index, modifier, words }): Expression => {
     const field = clauseField(group, index);
     const written = operandText(index);
@@ -689,22 +764,47 @@ export function searchReadingNotice(
     .flatMap((reading) => [
       ...(reading.loose.count > 0 ? [looseSentence(reading)] : []),
       ...(reading.strays.length > 0 ? [straySentence(reading)] : []),
+      ...(reading.split.length > 0 ? [splitSentence(reading)] : []),
       ...(reading.mixed ? [mixedSentence(search, reading)] : []),
     ]);
 
   const holdsOperatorWord = readings.some(({ items }) =>
     items.some(({ words }) => words?.some(({ operator }) => operator !== undefined)),
   );
+  const storesAndSplit = readings.some(hasStoresAndSplit);
   const variants: Variant[] = [
     { first: true, operators: false },
     { first: false, operators: false },
     { first: true, keepMixed: true, operators: false },
     ...(holdsOperatorWord ? [{ first: true, operators: true }] : []),
+    ...(storesAndSplit
+      ? [
+          { andAsText: true as const, first: true, operators: false },
+          { andAsText: true as const, first: false, operators: false },
+        ]
+      : []),
   ];
   const forms = new Set(
     variants.map((variant) => writeForm(endpoint, search, root, byGroup, variant)),
   );
   forms.delete(search);
-  if (forms.size > 0) sentences.push(`Write ${alternatives([...forms].map(codeLiteral))}.`);
+  if (forms.size > 0) {
+    const splitOnly = readings.every(
+      (reading) =>
+        reading.split.length > 0 &&
+        reading.loose.count === 0 &&
+        reading.strays.length === 0 &&
+        !reading.mixed,
+    );
+    const splitCount = splitOnly
+      ? readings.reduce((sum, reading) => sum + reading.split.length, 0)
+      : 0;
+    const lead = splitOnly
+      ? splitCount === 1
+        ? 'For one value, write'
+        : 'To keep each as one value, write'
+      : 'Write';
+    sentences.push(`${lead} ${alternatives([...forms].map(codeLiteral))}.`);
+  }
   return sentences.join(' ');
 }

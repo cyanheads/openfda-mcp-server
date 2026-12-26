@@ -24,12 +24,13 @@ import {
   PAGE_SIZES,
   pageLimit,
   pageSizeNotice,
+  queryError,
   queryTooLongError,
   rateLimitedError,
   resolvePageSize,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
-import { arrayTieNotice } from '@/mcp-server/tools/search-clauses.js';
+import { arrayTieNotice } from '@/mcp-server/tools/search-array-ties.js';
 import { uncatalogedSlashDateHint } from '@/mcp-server/tools/search-dates.js';
 import {
   malformedSearchError,
@@ -293,14 +294,7 @@ export const countValuesTool = tool('openfda_count_values', {
     upstreamError,
     queryTooLongError,
     malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search or count query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases).',
-      thrownBy: 'service',
-    },
+    queryError,
     {
       reason: 'not_aggregatable',
       code: JsonRpcErrorCode.ValidationError,

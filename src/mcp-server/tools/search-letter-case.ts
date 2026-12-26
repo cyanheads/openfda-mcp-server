@@ -8,14 +8,15 @@
 import { caseSensitiveField, type FieldEntry } from '@/mcp-server/tools/field-catalog.js';
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
 import {
+  type ClauseNode,
+  type Operand,
   type ParsedSearch,
   parseSearch,
   type SourceSpan,
   UPPERCASE_OPERATORS,
+  unescaped,
 } from '@/mcp-server/tools/search-clauses.js';
-
-/** A value with each backslash escape resolved to the character it escapes. */
-const unescaped = (text: string) => text.replace(/\\(.)/gsu, '$1');
+import { escapedTerm, splice } from '@/mcp-server/tools/search-rewrites.js';
 
 /** `written` in the letter case of `stored`, which it equals otherwise; escapes stay. */
 function inCaseOf(written: string, stored: string): string {
@@ -25,6 +26,9 @@ function inCaseOf(written: string, stored: string): string {
     (_match, backslash: string) => `${backslash}${stored[at++]}`,
   );
 }
+
+/** Whether a term holds an unescaped `*` wildcard. */
+const hasUnescapedWildcard = (word: string) => word.replace(/\\./gs, '').includes('*');
 
 /** One term in its stored letter case, or as written where the catalog does not settle that case. */
 function storedForm(written: string, quoted: boolean, field: FieldEntry): string {
@@ -39,73 +43,276 @@ function storedForm(written: string, quoted: boolean, field: FieldEntry): string
   if (field.storedCase === 'lower') return written.toLowerCase();
   if (field.storedCase === 'never-lower') {
     // A wildcard's lowercase letters can match part of a mixed-case value.
-    const wildcard = !quoted && written.replace(/\\./gs, '').includes('*');
+    const wildcard = !quoted && hasUnescapedWildcard(written);
     if (wildcard || /[A-Z]/.test(written)) return written;
   }
   return field.storedCase === undefined ? written : written.toUpperCase();
 }
 
-/**
- * Where each word starts that is part of a longer unquoted value holding an
- * uppercase letter. openFDA reads words side by side in a `field:( … )` group as
- * one value, so the `ll` of `(ANGIOTENSIN ll ACETATE)` is not a lowercase value.
- */
-function mixedCaseWords(search: string, { groups }: ParsedSearch): ReadonlySet<number> {
-  const starts = new Set<number>();
-  for (const { field, operands } of groups) {
-    if (field === undefined) continue;
-    let words: SourceSpan[] = [];
-    const endValue = () => {
-      if (words.some(({ start, end }) => /[A-Z]/.test(search.slice(start, end)))) {
-        for (const { start } of words) starts.add(start);
-      }
-      words = [];
-    };
-    for (const { connector, modifier, node } of operands) {
-      const isWord =
-        node.kind === 'clause' &&
-        !node.explicit &&
-        node.value.kind === 'term' &&
-        !node.value.quoted;
-      if (!isWord || connector !== undefined || modifier !== undefined) endValue();
-      if (isWord && node.value.kind === 'term') words.push(node.value.span);
-    }
-    endValue();
+/** Lookup table for a field's multi-word `storedValues` entries, built once per entry. */
+interface MultiWordStoredIndex {
+  readonly byLower: ReadonlyMap<string, string>;
+  readonly firstWords: ReadonlySet<string>;
+  readonly maxLen: number;
+  readonly maxOps: number;
+}
+
+const MULTI_WORD_CACHE = new WeakMap<FieldEntry, MultiWordStoredIndex | null>();
+
+/** Collapse runs of spaces to one ASCII space inside short candidate text. */
+const collapseSpaces = (text: string) => text.replace(/ +/g, ' ');
+
+/** A bare unquoted word operand inside a `field:( … )` group. */
+type GroupWordOperand = Operand & {
+  readonly node: ClauseNode & {
+    readonly value: { readonly kind: 'term'; readonly quoted: false; readonly span: SourceSpan };
+  };
+};
+
+/** Whether `operand` is a bare unquoted word inside a `field:( … )` group. */
+function isGroupWord(operand: Operand): operand is GroupWordOperand {
+  return (
+    operand.node.kind === 'clause' &&
+    !operand.node.explicit &&
+    operand.node.value.kind === 'term' &&
+    !operand.node.value.quoted
+  );
+}
+
+/** Build or read the cached multi-word `storedValues` index for `field`. */
+function multiWordStoredIndex(field: FieldEntry): MultiWordStoredIndex | null {
+  const cached = MULTI_WORD_CACHE.get(field);
+  if (cached !== undefined) return cached;
+  if (!field.storedValues) {
+    MULTI_WORD_CACHE.set(field, null);
+    return null;
   }
-  return starts;
+  const byLower = new Map<string, string>();
+  const firstWords = new Set<string>();
+  let maxOps = 0;
+  let maxLen = 0;
+  for (const value of field.storedValues) {
+    if (!/\s/.test(value)) continue;
+    const ops = parseSearch(value).root.operands;
+    if (ops.length < 2) continue;
+    byLower.set(value.toLowerCase(), value);
+    const first = ops[0] as Operand;
+    firstWords.add(value.slice(first.span.start, first.span.end).toLowerCase());
+    if (ops.length > maxOps) maxOps = ops.length;
+    if (value.length > maxLen) maxLen = value.length;
+  }
+  const index = byLower.size === 0 ? null : { byLower, firstWords, maxLen, maxOps };
+  MULTI_WORD_CACHE.set(field, index);
+  return index;
+}
+
+/**
+ * Find every unquoted multi-word `storedValues` match inside `field:( … )`
+ * groups, longest match first so `"No information provided"` wins over `"No"`.
+ * Also handles stored values with parenthesized tails such as
+ * `"None (Tentative Approval)"` and `"Expedited (15-Day)"`.
+ */
+function collectGroupStoredValueEdits(
+  endpoint: string,
+  search: string,
+  parsed: ParsedSearch,
+): { edits: { span: SourceSpan; text: string }[]; covered: SourceSpan[] } {
+  const edits: { span: SourceSpan; text: string }[] = [];
+  const covered: SourceSpan[] = [];
+  let lastEditEnd = -1;
+
+  for (const group of parsed.groups) {
+    if (group.content.start < lastEditEnd) continue;
+    const { field: path, operands } = group;
+    if (path === undefined || operands.length < 2) continue;
+    const field = caseSensitiveField(endpoint, path);
+    const index = field && multiWordStoredIndex(field);
+    if (!index) continue;
+
+    const maxOperandLen = index.maxLen * 2;
+    let i = 0;
+    while (i < operands.length) {
+      const first = operands[i] as Operand;
+      if (!isGroupWord(first) || first.span.end - first.span.start > maxOperandLen) {
+        i += 1;
+        continue;
+      }
+      const firstText = search.slice(first.span.start, first.span.end);
+      if (!index.firstWords.has(firstText.toLowerCase())) {
+        i += 1;
+        continue;
+      }
+
+      const parts = [firstText];
+      let j = i + 1;
+      while (j < operands.length && parts.length < index.maxOps) {
+        const next = operands[j] as Operand;
+        if (next.connector !== undefined || next.modifier !== undefined) break;
+        if (next.span.end - next.span.start > maxOperandLen) break;
+        const isGroupTail =
+          next.node.kind === 'group' &&
+          next.node.field === path &&
+          search[next.span.start] === '(' &&
+          search[next.span.end - 1] === ')';
+        if (!isGroupWord(next) && !isGroupTail) break;
+        const raw = search.slice(next.span.start, next.span.end);
+        parts.push(isGroupTail ? collapseSpaces(raw) : raw);
+        j += 1;
+      }
+
+      let matched = 0;
+      for (let len = parts.length; len >= 2; len -= 1) {
+        const candidate = parts.slice(0, len).join(' ').toLowerCase();
+        const canonical = index.byLower.get(candidate);
+        if (canonical !== undefined) {
+          const end = (operands[i + len - 1] as Operand).span.end;
+          const span = { start: first.span.start, end };
+          edits.push({ span, text: `"${canonical}"` });
+          covered.push(span);
+          if (end > lastEditEnd) lastEditEnd = end;
+          matched = len;
+          break;
+        }
+      }
+      i += matched > 0 ? matched : 1;
+    }
+  }
+  return { edits, covered };
+}
+
+/**
+ * Quote settled multi-word `storedValues` entries written unquoted inside
+ * `field:( … )` groups (`status:(To Be Discontinued OR Current)`,
+ * `patient.sequence_number_outcome:(death or not applicable)`). Runs before
+ * `quoteJoinedTerms` and `capitalizeOperators` so values opening with `not` or
+ * holding parenthesized hyphenated tails (`Expedited (15-Day)`) settle intact.
+ */
+export function rewriteGroupStoredValues(endpoint: string, search: string): string {
+  if (!search.includes('(')) return search;
+  const { edits } = collectGroupStoredValueEdits(endpoint, search, parseSearch(search));
+  return edits.length === 0 ? search : splice(search, edits);
+}
+
+/** Whether `pos` falls inside any span in `covered` (sorted by `start`, disjoint). */
+function isCovered(covered: readonly SourceSpan[], pos: number): boolean {
+  let lo = 0;
+  let hi = covered.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const span = covered[mid] as SourceSpan;
+    if (pos < span.start) hi = mid - 1;
+    else if (pos >= span.end) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+/**
+ * Contiguous runs of bare unquoted words inside a `field:( … )` group, skipping
+ * any operand already covered by a settled multi-word `storedValues` match.
+ */
+function groupWordRuns(
+  operands: readonly Operand[],
+  covered: readonly SourceSpan[],
+): GroupWordOperand[][] {
+  const runs: GroupWordOperand[][] = [];
+  let current: GroupWordOperand[] | undefined;
+  for (const operand of operands) {
+    if (!isGroupWord(operand) || isCovered(covered, operand.span.start)) {
+      current = undefined;
+      continue;
+    }
+    if (current && operand.connector === undefined && operand.modifier === undefined) {
+      current.push(operand);
+    } else {
+      current = [operand];
+      runs.push(current);
+    }
+  }
+  return runs;
 }
 
 /**
  * Send each term on a field that matches only as stored in its stored letter
  * case, where the catalog settles it. Only a value that can match nothing as
- * written changes. Ranges, regular expressions, and existence clauses go out as
- * written: `application_number:<nda` matches every application, `<NDA` only some.
- * One parse and one pass, and a second call changes nothing.
+ * written changes. Multi-word `storedValues` in a `field:( … )` group rewrite
+ * to their quoted stored form, and a multi-word run uppercased with an operator
+ * word (`AND`, `OR`, `NOT`, `TO`) quotes the whole run instead of one word alone
+ * (`TELMISARTAN "AND" HYDROCHLOROTHIAZIDE`). Ranges, regular expressions, and
+ * existence clauses go out as written: `application_number:<nda` matches every
+ * application, `<NDA` only some. One parse and one pass, and a second call
+ * changes nothing.
  */
 export function rewriteLetterCase(endpoint: string, search: string): string {
-  const pieces: string[] = [];
-  let copiedTo = 0;
   const parsed = parseSearch(search);
-  let mixed: ReadonlySet<number> | undefined;
-  for (const { field: path, value } of parsed.clauseNodes) {
+  const hasFieldGroup = parsed.groups.length > 1;
+  const { edits, covered } = hasFieldGroup
+    ? collectGroupStoredValueEdits(endpoint, search, parsed)
+    : { edits: [] as { span: SourceSpan; text: string }[], covered: [] as SourceSpan[] };
+  const handled = new Set<ClauseNode>();
+
+  if (hasFieldGroup) {
+    for (const group of parsed.groups) {
+      const { field: path, operands } = group;
+      if (path === undefined) continue;
+      const field = caseSensitiveField(endpoint, path);
+      if (!field || (field.storedCase !== 'upper' && field.storedCase !== 'never-lower')) continue;
+
+      for (const run of groupWordRuns(operands, covered)) {
+        if (run.length < 2) continue;
+        const writtenWords = run.map((op) => search.slice(op.span.start, op.span.end));
+        const storedWords = writtenWords.map((word) => word.toUpperCase());
+        const hasOperatorWord = storedWords.some((word) => UPPERCASE_OPERATORS.has(word));
+        const hasUppercase = writtenWords.some((word) => /[A-Z]/.test(word));
+
+        if (field.storedCase === 'never-lower') {
+          const onlyLowercaseAnd =
+            !path.endsWith('.exact') &&
+            writtenWords.some((word) => word.toLowerCase() === 'and' && word !== 'AND') &&
+            writtenWords.every((word) => word.toLowerCase() === 'and' || !/[a-z]/.test(word));
+          const hasLowerWildcard = writtenWords.some(
+            (word) => /[a-z]/.test(word) && hasUnescapedWildcard(word),
+          );
+          if (hasUppercase && !onlyLowercaseAnd) {
+            // Mixed-case run on a never-lower field stays as written.
+            for (const op of run) handled.add(op.node);
+            continue;
+          }
+          if (hasOperatorWord && hasLowerWildcard) {
+            // Don't break a wildcard or quote "AND" alone.
+            for (const op of run) handled.add(op.node);
+            continue;
+          }
+        }
+
+        if (!hasOperatorWord) continue;
+        if (storedWords.every((word, idx) => word === writtenWords[idx])) continue;
+        for (const op of run) handled.add(op.node);
+        const text = storedWords.some((word) => /[*\\]/.test(word))
+          ? escapedTerm(storedWords)
+          : `"${storedWords.join(' ')}"`;
+        const start = (run[0] as Operand).span.start;
+        const end = (run[run.length - 1] as Operand).span.end;
+        edits.push({ span: { start, end }, text });
+      }
+    }
+  }
+
+  for (const node of parsed.clauseNodes) {
+    if (handled.has(node)) continue;
+    const { field: path, value } = node;
     if (value.kind !== 'term') continue;
+    if (covered.length > 0 && isCovered(covered, value.span.start)) continue;
     const field = caseSensitiveField(endpoint, path);
     if (!field) continue;
-    if (field.storedCase === 'never-lower') {
-      mixed ??= mixedCaseWords(search, parsed);
-      if (mixed.has(value.span.start)) continue;
-    }
     const { quoted, span } = value;
     const written = search.slice(span.start, span.end);
     const stored = storedForm(written, quoted, field);
     if (stored === written) continue;
     const reserved = !quoted && UPPERCASE_OPERATORS.has(stored);
-    pieces.push(search.slice(copiedTo, span.start), reserved ? `"${stored}"` : stored);
-    copiedTo = span.end;
+    edits.push({ span, text: reserved ? `"${stored}"` : stored });
   }
-  if (pieces.length === 0) return search;
-  pieces.push(search.slice(copiedTo));
-  return pieces.join('');
+  return edits.length === 0 ? search : splice(search, edits);
 }
 
 /** A prefix before a final `*` in the letter case of the listed values it opens, where they agree on one. */
@@ -142,7 +349,9 @@ export function wordsAsStored(
       return stored.slice(start, start + length);
     });
   }
-  const isMixed = () => words.some((word, i) => (i === 0 ? /[a-z]/ : /[A-Z]/).test(word));
+  const isMixed = () =>
+    words.some((word) => /[A-Z]/.test(word)) &&
+    words.some((word, i) => (i === 0 ? /[a-z]/ : /[A-Z]/).test(word));
   if (!field.storedCase || (field.storedCase === 'never-lower' && keepMixed && isMixed())) {
     return words;
   }
@@ -190,20 +399,53 @@ export function letterCaseHint(
 ): string | undefined {
   if (search === undefined || total > 0) return;
   const clausesByCase = new Map<string, Set<string>>();
-  for (const { node, span } of parseSearch(search).groups.flatMap((group) => group.operands)) {
-    if (node.kind !== 'clause' || node.value.kind === 'group') continue;
-    const field = caseSensitiveField(endpoint, node.field);
-    if (!field) continue;
-    const { value } = node;
-    const spans = value.kind === 'range' ? value.bounds.map((bound) => bound.span) : [value.span];
-    const texts = spans.map(({ start, end }) => search.slice(start, end));
-    if (!caseUnsettled(texts, value.kind === 'term', field)) continue;
-
-    const written = search.slice(span.start, span.end);
-    const how = matchingCase(field, value.kind === 'regexp');
+  const add = (how: string, clause: string) => {
     const clauses = clausesByCase.get(how) ?? new Set();
-    clauses.add(codeLiteral(node.explicit ? written : `${node.field}:${written}`));
+    clauses.add(codeLiteral(clause));
     clausesByCase.set(how, clauses);
+  };
+
+  for (const { field: groupPath, operands } of parseSearch(search).groups) {
+    const groupField =
+      groupPath !== undefined ? caseSensitiveField(endpoint, groupPath) : undefined;
+    let i = 0;
+    while (i < operands.length) {
+      const operand = operands[i] as Operand;
+      if (groupField && groupPath !== undefined && isGroupWord(operand)) {
+        let endIdx = i;
+        while (endIdx + 1 < operands.length) {
+          const next = operands[endIdx + 1] as Operand;
+          if (next.connector !== undefined || next.modifier !== undefined || !isGroupWord(next)) {
+            break;
+          }
+          endIdx += 1;
+        }
+        if (endIdx > i) {
+          const runText = search.slice(operand.span.start, (operands[endIdx] as Operand).span.end);
+          if (caseUnsettled([runText], true, groupField)) {
+            add(matchingCase(groupField, false), `${groupPath}:(${runText})`);
+          }
+          i = endIdx + 1;
+          continue;
+        }
+      }
+
+      const { node, span } = operand;
+      i += 1;
+      if (node.kind !== 'clause' || node.value.kind === 'group') continue;
+      const field = caseSensitiveField(endpoint, node.field);
+      if (!field) continue;
+      const { value } = node;
+      const spans = value.kind === 'range' ? value.bounds.map((bound) => bound.span) : [value.span];
+      const texts = spans.map(({ start, end }) => search.slice(start, end));
+      if (!caseUnsettled(texts, value.kind === 'term', field)) continue;
+
+      const written = search.slice(span.start, span.end);
+      add(
+        matchingCase(field, value.kind === 'regexp'),
+        node.explicit ? written : `${node.field}:${written}`,
+      );
+    }
   }
   if (clausesByCase.size === 0) return;
   return [...clausesByCase]

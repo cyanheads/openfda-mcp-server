@@ -17,7 +17,7 @@ import { searchDrugApprovalsTool } from '@/mcp-server/tools/definitions/search-d
 import { OBJECT_ARRAY_PATHS } from '@/mcp-server/tools/field-catalog.js';
 import { invalidCursorError } from '@/mcp-server/tools/pagination-cursor.js';
 import { paginationLimitReachedError } from '@/mcp-server/tools/schema-utils.js';
-import { findConjoinedArrayClauses } from '@/mcp-server/tools/search-clauses.js';
+import { findConjoinedArrayClauses } from '@/mcp-server/tools/search-array-ties.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 import { codeLiteralsIn, renderCommonMark } from '../../../helpers/commonmark.js';

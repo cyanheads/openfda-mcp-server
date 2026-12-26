@@ -29,7 +29,7 @@ import {
   pageSizeNotice,
   sortRewriteNotice,
 } from '@/mcp-server/tools/schema-utils.js';
-import { type ArrayTieRoute, arrayTieNotice } from '@/mcp-server/tools/search-clauses.js';
+import { type ArrayTieRoute, arrayTieNotice } from '@/mcp-server/tools/search-array-ties.js';
 import { uncatalogedSlashDateHint } from '@/mcp-server/tools/search-dates.js';
 import { phrasePlusHint } from '@/mcp-server/tools/search-expression.js';
 import { letterCaseHint } from '@/mcp-server/tools/search-letter-case.js';

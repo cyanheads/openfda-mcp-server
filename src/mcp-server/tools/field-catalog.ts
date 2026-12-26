@@ -4388,35 +4388,32 @@ export const ENDPOINT_SEARCH_ROUTES: Readonly<Record<string, EndpointSearchRoute
   'transparency/crl': { tool: 'openfda_search_drug_approvals', selector: 'dataset: "crl"' },
 };
 
-/** Resolve `endpoint` to its canonical catalog key and field groups. */
-function resolveEndpoint(endpoint: string): { groups: FieldGroup[]; key: string } | undefined {
-  if (FIELD_CATALOG[endpoint]) return { key: endpoint, groups: FIELD_CATALOG[endpoint] };
-  const entry = Object.entries(FIELD_CATALOG).find(([key]) => endpoint.endsWith(key));
-  return entry ? { key: entry[0], groups: entry[1] } : undefined;
+/** Each endpoint's entries by path, the one index every lookup below reads. */
+const FIELDS_BY_PATH = new Map(
+  Object.entries(FIELD_CATALOG).map(([endpoint, groups]) => [
+    endpoint,
+    new Map(groups.flatMap(({ fields }) => fields.map((field) => [field.path, field] as const))),
+  ]),
+);
+
+/** The entry for a bare `path` on `endpoint`, or `undefined`. A `.exact` form has none of its own. */
+export function catalogField(endpoint: string, path: string): FieldEntry | undefined {
+  return FIELDS_BY_PATH.get(endpoint)?.get(path);
 }
 
 /** Resolve an expression (`<path>` or `<path>.exact`) against the catalog. */
 function findCatalogField(
   endpoint: string,
   expression: string,
-): { exact: boolean; field: FieldEntry; groups: FieldGroup[]; key: string } | undefined {
-  const resolved = resolveEndpoint(endpoint);
-  if (!resolved) return undefined;
+): { exact: boolean; field: FieldEntry } | undefined {
   const exact = expression.endsWith('.exact');
-  const path = exact ? expression.slice(0, -'.exact'.length) : expression;
-  const field = resolved.groups.flatMap((g) => g.fields).find((f) => f.path === path);
-  return field ? { key: resolved.key, groups: resolved.groups, field, exact } : undefined;
+  const field = catalogField(endpoint, exact ? expression.slice(0, -'.exact'.length) : expression);
+  return field && { exact, field };
 }
 
-/**
- * Return the field groups for an endpoint, or undefined if the endpoint is not cataloged.
- *
- * Supports both exact paths ("drug/event") and partial matches where the key is
- * a suffix of the supplied endpoint (used by handlers that construct endpoints
- * dynamically, e.g. `${category}/enforcement`).
- */
+/** The field groups for an endpoint, or `undefined` when it is not cataloged. */
 export function getFieldGroups(endpoint: string): FieldGroup[] | undefined {
-  return resolveEndpoint(endpoint)?.groups;
+  return Object.hasOwn(FIELD_CATALOG, endpoint) ? FIELD_CATALOG[endpoint] : undefined;
 }
 
 /** Return all cataloged endpoint paths. */
@@ -4424,21 +4421,12 @@ export function getCatalogedEndpoints(): string[] {
   return Object.keys(FIELD_CATALOG);
 }
 
-/** Only the explicitly typed paths qualify for date conversion, never suffixes such as .exact. */
-const DATE_PATHS = new Map(
-  Object.entries(FIELD_CATALOG).map(([endpoint, groups]) => [
-    endpoint,
-    new Set(
-      groups.flatMap((group) =>
-        group.fields.filter((field) => field.type === 'date').map((field) => field.path),
-      ),
-    ),
-  ]),
-);
-
-/** Unknown fields and unknown endpoints supply no evidence that a value is a date. */
+/**
+ * Whether `path` is typed as a date on `endpoint`. Only a bare path qualifies, never its `.exact` form, and an
+ * unknown field or endpoint supplies no evidence that a value is a date.
+ */
 export function isCatalogedDatePath(endpoint: string, path: string): boolean {
-  return DATE_PATHS.get(endpoint)?.has(path) === true;
+  return catalogField(endpoint, path)?.type === 'date';
 }
 
 /** How openFDA compares a search value with a stored one: by day, as one whole value, or word by word. */
@@ -4471,6 +4459,12 @@ export function countExpression(field: FieldEntry): string | null {
   }
 }
 
+/** Every expression `form` gives for a field of the endpoint, in catalog order. */
+const expressionsOf = (endpoint: string, form: (field: FieldEntry) => string | null): string[] =>
+  (getFieldGroups(endpoint) ?? [])
+    .flatMap(({ fields }) => fields.map(form))
+    .filter((expression) => expression !== null);
+
 /** What the catalog records about a `count` expression on an endpoint. */
 export type CountVerdict =
   /** The field is not cataloged for the endpoint — nothing is recorded. */
@@ -4489,7 +4483,7 @@ export type CountVerdict =
 export function countVerdict(endpoint: string, expression: string): CountVerdict {
   const found = findCatalogField(endpoint, expression);
   if (!found) return { kind: 'uncataloged' };
-  const { field, groups, exact } = found;
+  const { exact, field } = found;
   const unique = field.uniquePerRecord ? ({ uniquePerRecord: true } as const) : {};
 
   switch (field.countable) {
@@ -4498,10 +4492,7 @@ export function countVerdict(endpoint: string, expression: string): CountVerdict
     case 'none':
       return {
         kind: 'none',
-        alternatives: groups
-          .flatMap((g) => g.fields)
-          .map(countExpression)
-          .filter((e): e is string => e !== null),
+        alternatives: expressionsOf(endpoint, countExpression),
       };
     case 'bare':
     case 'exact':
@@ -4530,11 +4521,11 @@ export function perRecordIdGuidance(
   const found = findCatalogField(endpoint, expression);
   if (!found?.field.uniquePerRecord) return undefined;
 
-  const { key, field } = found;
+  const { field } = found;
   const fieldLabel = options?.markdown ? `\`${field.path}\`` : field.path;
-  const route = ENDPOINT_SEARCH_ROUTES[key];
+  const route = ENDPOINT_SEARCH_ROUTES[endpoint];
   if (!route) {
-    return `${fieldLabel} identifies individual ${key} records rather than returning a match total, so counting it tallies individual records instead of the endpoint total.`;
+    return `${fieldLabel} identifies individual ${endpoint} records rather than returning a match total, so counting it tallies individual records instead of the endpoint total.`;
   }
 
   const args: string[] = [];
@@ -4547,7 +4538,7 @@ export function perRecordIdGuidance(
   args.push('limit: 1');
   const scope = options?.search ? ' with the same search' : '';
   const totalLabel = options?.search ? 'the total matching records' : 'the total record count';
-  return `${fieldLabel} identifies individual ${key} records rather than returning a match total. To get ${totalLabel}, call ${route.tool} (${args.join(', ')})${scope} and read meta.total.`;
+  return `${fieldLabel} identifies individual ${endpoint} records rather than returning a match total. To get ${totalLabel}, call ${route.tool} (${args.join(', ')})${scope} and read meta.total.`;
 }
 
 /**
@@ -4585,57 +4576,34 @@ export function sortExpression(field: FieldEntry): string | null {
   }
 }
 
-/** The forms of the field's path that match a value only as stored. */
-function caseSensitiveForms({ caseSensitive, path }: FieldEntry): string[] {
-  switch (caseSensitive) {
-    case 'bare':
-      return [path];
-    case 'exact':
-      return [`${path}.exact`];
-    case 'both':
-      return [path, `${path}.exact`];
-    case 'none':
-      return [];
-  }
-}
-
-/** Each endpoint's entries, keyed by {@link caseSensitiveForms}. */
-const CASE_SENSITIVE_FIELDS = new Map(
-  Object.entries(FIELD_CATALOG).map(([endpoint, groups]) => [
-    endpoint,
-    new Map(
-      groups.flatMap((group) =>
-        group.fields.flatMap((field) =>
-          caseSensitiveForms(field).map((form) => [form, field] as const),
-        ),
-      ),
-    ),
-  ]),
-);
-
 /**
  * The entry for `expression` (`<path>` or `<path>.exact`) when that form matches
  * a value only in the letter case openFDA stores, or `undefined` when it ignores
  * case or is not cataloged on `endpoint`.
  */
 export function caseSensitiveField(endpoint: string, expression: string): FieldEntry | undefined {
-  return CASE_SENSITIVE_FIELDS.get(endpoint)?.get(expression);
+  const found = findCatalogField(endpoint, expression);
+  if (!found) return;
+  const { caseSensitive } = found.field;
+  return caseSensitive === 'both' || caseSensitive === (found.exact ? 'exact' : 'bare')
+    ? found.field
+    : undefined;
 }
 
 /**
- * Whether a lowercase `and`, `or`, or `not` between the words of a
- * `field:( … )` group on `expression` can be part of the value. A keyword or
- * `.exact` form is matched by its whole value, so openFDA reads unquoted words
- * side by side as one: `proprietary_name:(Oxycodone And Acetaminophen)`. False
- * where the words are read one by one, and where the catalog shows that no
- * stored value holds such a word. A `never-lower` bare field holds none either.
+ * Whether a lowercase `or` (and `and` unless the field is marked `storesAnd`)
+ * between the words of a `field:( … )` group on `expression` can be part of the
+ * value. A keyword or `.exact` form is matched by its whole value, so openFDA
+ * reads unquoted words side by side as one:
+ * `proprietary_name:(Oxycodone And Acetaminophen)`. False where the words are
+ * read one by one, and where the catalog settles the field's letter case.
  */
 export function storesLowercaseWords(endpoint: string, expression: string): boolean {
   const isExact = expression.endsWith('.exact');
   const field = caseSensitiveField(endpoint, expression);
   if (!field) return isExact;
   if (field.storedValues) return false;
-  return field.storedCase === undefined || (field.storedCase === 'never-lower' && isExact);
+  return field.storedCase === undefined;
 }
 
 /**
@@ -4668,7 +4636,7 @@ export type SortVerdict =
 export function sortVerdict(endpoint: string, expression: string): SortVerdict {
   const found = findCatalogField(endpoint, expression);
   if (!found) return { kind: 'uncataloged' };
-  const { field, groups, exact } = found;
+  const { exact, field } = found;
 
   switch (field.sortable) {
     case 'both':
@@ -4676,10 +4644,7 @@ export function sortVerdict(endpoint: string, expression: string): SortVerdict {
     case 'none':
       return {
         kind: 'none',
-        alternatives: groups
-          .flatMap((g) => g.fields)
-          .map(sortExpression)
-          .filter((e): e is string => e !== null),
+        alternatives: expressionsOf(endpoint, sortExpression),
       };
     case 'bare':
     case 'exact':

@@ -16,7 +16,7 @@ import {
   type SourceSpan,
   scanFieldClauses,
 } from '@/mcp-server/tools/search-clauses.js';
-import { parseComparedDates, splice } from '@/mcp-server/tools/search-rewrites.js';
+import { parseComparedDates, SLASHED_DATE, splice } from '@/mcp-server/tools/search-rewrites.js';
 
 /* --- one date value --- */
 
@@ -107,8 +107,7 @@ interface DateValue {
 }
 
 /** A slash date ending where a value can. */
-const WHOLE_SLASHED_DATE =
-  /(?:\d{1,2}\/(?:\d{1,2}\/)?\d{4}|\d{4}\/\d{1,2}(?:\/\d{1,2})?)(?=[\s)]|$)/y;
+const WHOLE_SLASHED_DATE = new RegExp(`${SLASHED_DATE}(?=[\\s)]|$)`, 'y');
 
 /** A comparator's bound, a slash date whole. The parser reads its first slash as a regular expression, as openFDA does. */
 function comparedSpan(search: string, span: SourceSpan): SourceSpan {

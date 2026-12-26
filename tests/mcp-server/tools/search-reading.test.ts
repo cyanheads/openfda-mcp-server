@@ -25,7 +25,7 @@ const notice = (search: string, endpoint = 'food/enforcement') =>
 /** The queries a notice says to write, in order. */
 const formsOf = (search: string, endpoint?: string): string[] => {
   const text = notice(search, endpoint) ?? '';
-  const from = text.lastIndexOf('Write ');
+  const from = Math.max(text.lastIndexOf('Write '), text.lastIndexOf(', write '));
   return from < 0
     ? []
     : [...text.slice(from).matchAll(/`([^`]+)`/g)].map((match) => match[1] as string);
@@ -410,6 +410,7 @@ describe('the stored letter case of a suggested value (#170)', () => {
       [
         'sponsor_name:(("Novo Nordisk" OR Pfizer) AND MERCK)',
         'sponsor_name:("Novo Nordisk" OR (Pfizer AND MERCK))',
+        'sponsor_name:("Novo Nordisk" OR "Pfizer AND MERCK")',
       ],
     ],
   ] as [string, string, string[]][])('on %s, %s', (endpoint, search, forms) => {
@@ -439,6 +440,7 @@ describe('the stored letter case of a suggested value (#170)', () => {
     expect(formsOf('sponsor_name:(novo nord* OR pfizer AND merck)', 'drug/drugsfda')).toEqual([
       'sponsor_name:((NOVO\\ NORD* OR PFIZER) AND MERCK)',
       'sponsor_name:(NOVO\\ NORD* OR (PFIZER AND MERCK))',
+      'sponsor_name:(NOVO\\ NORD* OR "PFIZER AND MERCK")',
     ]);
   });
 
@@ -465,6 +467,155 @@ describe('the stored letter case of a suggested value (#170)', () => {
     expect(formsOf('recalling_firm:Novo nord*', 'drug/enforcement')).toEqual([
       'recalling_firm:(Novo AND nord*)',
     ]);
+  });
+
+  describe('multi-word values beside operators on whole-value fields (#172)', () => {
+    it.each([
+      [
+        'drug/drugsfda',
+        'sponsor_name:(NOVO NORDISK INC OR PFIZER)',
+        'openFDA splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:("NOVO NORDISK INC" OR PFIZER)`.',
+      ],
+      [
+        'drug/drugsfda',
+        'sponsor_name:(PFIZER OR NOVO NORDISK INC)',
+        'openFDA splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(PFIZER OR "NOVO NORDISK INC")`.',
+      ],
+      [
+        'drug/drugsfda',
+        'sponsor_name:(NOVO NORD* OR PFIZER)',
+        'openFDA splits `NOVO NORD*` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(NOVO\\ NORD* OR PFIZER)`.',
+      ],
+      [
+        'device/510k',
+        'product_code:(DXN MNH OR LZG)',
+        'openFDA splits `DXN MNH` into separate values beside an operator in `product_code`. For one value, write `product_code:("DXN MNH" OR LZG)`.',
+      ],
+      [
+        'drug/drugsfda',
+        'sponsor_name:(PFIZER MERCK OR ABBVIE)',
+        'openFDA splits `PFIZER MERCK` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:("PFIZER MERCK" OR ABBVIE)`.',
+      ],
+      [
+        'drug/event',
+        'patient.reaction.reactionmeddrapt.exact:(Liver injury OR Cardiac arrest)',
+        'openFDA splits `Liver injury` and `Cardiac arrest` into separate values beside an operator in `patient.reaction.reactionmeddrapt.exact`. To keep each as one value, write `patient.reaction.reactionmeddrapt.exact:("Liver injury" OR "Cardiac arrest")`.',
+      ],
+      [
+        'drug/drugsfda',
+        'sponsor_name:(NOT NOVO NORDISK INC)',
+        'openFDA splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(NOT "NOVO NORDISK INC")`.',
+      ],
+    ])('on %s, leaves %s as written with a notice', (endpoint, search, expected) => {
+      const prepared = prepareSearch(endpoint, search, ctx);
+      expect(prepared.search).toBe(search);
+      expect(prepared.searchNotice).toBe(expected);
+      for (const form of formsOf(search, endpoint)) {
+        const again = prepareSearch(endpoint, form, ctx);
+        expect(again.search).toBe(form);
+        expect(again.searchNotice).toBeUndefined();
+      }
+    });
+
+    it.each([
+      ['drug/drugsfda', 'sponsor_name:(NOVO NORDISK INC)'],
+      ['drug/drugsfda', 'sponsor_name:(PFIZER OR (NOVO NORDISK INC))'],
+      ['drug/drugsfda', 'sponsor_name:("PFIZER" NOVO NORDISK INC)'],
+      ['device/510k', 'applicant:(Smith OR Stryker Corp.)'],
+      ['device/510k', 'applicant.exact:("Coca-Cola" "Pepsi-Cola" OR "Fanta")'],
+    ])('stays silent on %s %s', (endpoint, search) => {
+      const prepared = prepareSearch(endpoint, search, ctx);
+      expect(prepared.search).toBe(search);
+      expect(prepared.searchNotice).toBeUndefined();
+    });
+
+    it.each([
+      [
+        'drug/drugsfda',
+        'sponsor_name:(ELI LILLY AND CO)',
+        ['sponsor_name:("ELI LILLY" AND CO)', 'sponsor_name:"ELI LILLY AND CO"'],
+      ],
+      [
+        'drug/drugsfda',
+        'sponsor_name:(ELI LILLY AND CO OR PFIZER)',
+        [
+          'sponsor_name:("ELI LILLY" AND (CO OR PFIZER))',
+          'sponsor_name:(("ELI LILLY" AND CO) OR PFIZER)',
+          'sponsor_name:("ELI LILLY AND CO" OR PFIZER)',
+        ],
+      ],
+      [
+        'drug/drugsfda',
+        'sponsor_name:(SMITH AND NEPHEW OR PFIZER)',
+        [
+          'sponsor_name:(SMITH AND (NEPHEW OR PFIZER))',
+          'sponsor_name:((SMITH AND NEPHEW) OR PFIZER)',
+          'sponsor_name:("SMITH AND NEPHEW" OR PFIZER)',
+        ],
+      ],
+      [
+        'drug/drugsfda',
+        'sponsor_name:(Smith and Nephew)',
+        ['sponsor_name:"Smith and Nephew"', 'sponsor_name:(Smith AND Nephew)'],
+      ],
+      [
+        'drug/drugsfda',
+        'sponsor_name:(smith and neph*)',
+        ['sponsor_name:(SMITH\\ AND\\ NEPH*)', 'sponsor_name:(SMITH AND NEPH*)'],
+      ],
+      [
+        'drug/drugsfda',
+        'products.brand_name.exact:(telmisartan and hydro*)',
+        [
+          'products.brand_name.exact:(TELMISARTAN\\ AND\\ HYDRO*)',
+          'products.brand_name.exact:(TELMISARTAN AND HYDRO*)',
+        ],
+      ],
+      [
+        'drug/drugsfda',
+        'sponsor_name:(smith and neph* OR pfizer)',
+        [
+          'sponsor_name:(SMITH\\ AND\\ NEPH* OR PFIZER)',
+          'sponsor_name:((SMITH AND NEPH*) OR PFIZER)',
+        ],
+      ],
+    ] as [string, string, string[]][])(
+      'offers the whole quoted name alongside AND splits on storesAnd field %s %s',
+      (endpoint, search, forms) => {
+        expect(formsOf(search, endpoint)).toEqual(forms);
+        for (const form of forms) {
+          const again = prepareSearch(endpoint, form, ctx);
+          expect(again.search).toBe(form);
+          expect(again.searchNotice).toBeUndefined();
+        }
+      },
+    );
+
+    it('suggests only queries that go out unchanged with no notice for whole-value field groups', () => {
+      const cases: [string, string][] = [
+        ['drug/drugsfda', 'sponsor_name:(NOVO NORDISK INC OR PFIZER)'],
+        ['drug/drugsfda', 'sponsor_name:(NOVO NORD* OR PFIZER)'],
+        ['drug/drugsfda', 'sponsor_name:(ELI LILLY AND CO)'],
+        ['drug/drugsfda', 'sponsor_name:(ELI LILLY AND CO OR PFIZER)'],
+        ['drug/drugsfda', 'sponsor_name:(SMITH AND NEPHEW OR PFIZER)'],
+        ['drug/drugsfda', 'sponsor_name:(Smith and Nephew)'],
+        ['drug/drugsfda', 'sponsor_name:(NOT NOVO NORDISK INC)'],
+        ['drug/drugsfda', 'sponsor_name:(eli lilly and co OR novo nordisk inc)'],
+        ['device/510k', 'product_code:(DXN MNH OR LZG)'],
+        ['drug/event', 'patient.reaction.reactionmeddrapt.exact:(Liver injury OR Cardiac arrest)'],
+        ['device/510k', 'applicant.exact:(Smith & Nephew OR Stryker Corp.)'],
+        ['drug/shortages', 'status:(foo bar OR Current)'],
+      ];
+      for (const [endpoint, search] of cases) {
+        const forms = formsOf(search, endpoint);
+        expect(forms.length, `${endpoint} ${search}`).toBeGreaterThan(0);
+        for (const form of forms) {
+          const again = prepareSearch(endpoint, form, ctx);
+          expect(again.search, form).toBe(form);
+          expect(again.searchNotice, form).toBeUndefined();
+        }
+      }
+    });
   });
 
   it('suggests only queries that go out unchanged with no notice, on every cataloged field', () => {

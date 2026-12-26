@@ -9,7 +9,6 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   DEFAULT_OUTLINE_BUDGET_BYTES,
   OUTLINE_VARIANT,
@@ -52,6 +51,7 @@ import {
   pageMetaOutput,
   pageSizeNotice,
   paginationLimitReachedError,
+  queryError,
   queryTooLongError,
   rateLimitedError,
   resolvePageSize,
@@ -410,14 +410,7 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
     upstreamError,
     queryTooLongError,
     malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases).',
-      thrownBy: 'service',
-    },
+    queryError,
     paginationLimitReachedError,
     invalidCursorError,
     notSortableError,

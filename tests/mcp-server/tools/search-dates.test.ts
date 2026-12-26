@@ -124,7 +124,7 @@ describe('slash dates on cataloged fields (#143)', () => {
     ['uncataloged_date_field:1/2/2024', 'uncataloged_date_field:"1/2/2024"'],
     ['receivedate:2024-1-2', 'receivedate:"2024-1-2"'],
   ])('sends %j as %j', (search, expected) => {
-    expect(normalizeSearch('drug/event', search)).toBe(expected);
+    expect(normalizeSearch('drug/event', search).search).toBe(expected);
   });
 
   it.each([
@@ -141,7 +141,7 @@ describe('slash dates on cataloged fields (#143)', () => {
     ['device/event', 'receivedate:"1/2/2024"'],
     ['other/unknown', 'receivedate:"1/2/2024"'],
   ])('leaves %s %j alone', (endpoint, search) => {
-    expect(normalizeSearch(endpoint, search)).toBe(search);
+    expect(normalizeSearch(endpoint, search).search).toBe(search);
   });
 });
 
@@ -262,7 +262,7 @@ describe('rewriteSearchDates', () => {
     ['inside a range on a date field', 'update_date:[20260101 TO 2026~1231]'],
     ['outside ASCII', 'update_date:20261120 AND generic_name:café'],
   ])('leaves a query holding a character openFDA refuses as written: %s', (_name, search) => {
-    expect(normalizeSearch('drug/shortages', search)).toBe(search);
+    expect(normalizeSearch('drug/shortages', search).search).toBe(search);
   });
 
   it('rewrites inside an unclosed phrase without throwing, for the delimiter guard to reject', () => {
@@ -654,8 +654,8 @@ describe('the date step as a whole (#155)', () => {
     (endpoint) => {
       const field = endpoint === 'drug/event' ? 'receivedate' : 'update_date';
       for (const search of searches) {
-        const once = normalizeSearch(endpoint, search.replaceAll('d:', `${field}:`));
-        expect(normalizeSearch(endpoint, once), search).toBe(once);
+        const once = normalizeSearch(endpoint, search.replaceAll('d:', `${field}:`)).search;
+        expect(normalizeSearch(endpoint, once).search, search).toBe(once);
       }
     },
   );

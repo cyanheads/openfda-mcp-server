@@ -10,11 +10,9 @@
  * @module tests/mcp-server/tools/search-expression.test
  */
 
-import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
-import { nonBlankString } from '@/mcp-server/tools/schema-utils.js';
 import {
   assertSearchDelimitersBalanced,
   findSearchDelimiterFault,
@@ -25,12 +23,12 @@ import {
   prepareSearch,
   SEARCH_REFUSED_CHARACTER,
   SEARCH_WHITESPACE,
-  searchExpression,
+  searchInput,
   smartPunctuationNotice,
 } from '@/mcp-server/tools/search-expression.js';
 import { linearTiming } from '../../helpers/cpu-timing.js';
 
-const parse = (search: string) => normalizeSearch('drug/event', searchExpression().parse(search));
+const parse = (search: string) => normalizeSearch('drug/event', search).search;
 
 describe('slash terms and regular expressions (#142)', () => {
   it.each([
@@ -90,7 +88,7 @@ function guard(search: string): McpError | undefined {
   return;
 }
 
-describe('searchExpression reads a URL-form + as a space in separator positions', () => {
+describe('normalizeSearch reads a URL-form + as a space in separator positions', () => {
   it.each([
     // The three calls the issue reproduces: 0 → 435,387; parse_exception → 218,980;
     // 696,420 (occurcountry alone) → 1,404,130.
@@ -178,12 +176,56 @@ describe('searchExpression reads a URL-form + as a space in separator positions'
     });
   });
 
+  // A `+` after an expression is as much a separator as one after a phrase: on drug/enforcement
+  // `recalling_firm:/pfiz.*/+classification:"Class III"` answers 1,726, Class III alone, and spaced 1,847.
+  describe('right after a regular expression', () => {
+    it.each([
+      ['a:/x.*/+b:"y"', 'a:/x.*/ b:"y"'],
+      ['a:/x.*/+(b OR c)', 'a:/x.*/ (b OR c)'],
+      ['(a:/x\\/y/)+b:y', '(a:/x\\/y/) b:y'],
+      ['a:/x/+b:/y/+c:z', 'a:/x/ b:/y/ c:z'],
+    ])('%j → %j', (search, normalized) => {
+      expect(parse(search)).toBe(normalized);
+    });
+
+    it.each(['+a:/x/+b:y', 'a:[x/+y TO z]', 'a:/x+y/', 'a:x\\/+(b)'])(
+      'leaves %j as sent',
+      (search) => {
+        expect(parse(search)).toBe(search);
+      },
+    );
+  });
+
+  /*
+   * The slash of a month after a comparator opens no regular expression, so it hides no `+` after it.
+   * drug/enforcement answers `(report_date:>=20240101)+classification:"Class III"` with 1,726, Class III
+   * alone, and the union, spaced, with 3,824.
+   */
+  describe('after a slash date that follows a comparator', () => {
+    it.each([
+      ['receivedate:>=01/2024+AND+serious:1', 'receivedate:>=20240101 AND serious:1'],
+      ['receivedate:<2024/02+serious:1', 'receivedate:<20240201 serious:1'],
+      ['(receivedate:>=01/2024)+serious:1', '(receivedate:>=20240101) serious:1'],
+      ['receivedate:>=1/15/2024+AND+serious:1', 'receivedate:>=2024-01-15 AND serious:1'],
+      [
+        'receivedate:>=01/2024+AND+receiptdate:<=06/2024+AND+serious:1',
+        'receivedate:>=20240101 AND receiptdate:<=20240630 AND serious:1',
+      ],
+      [
+        "receivedate:>=01/2024+AND+companynumb:'a b'+serious:1",
+        'receivedate:>=20240101 AND companynumb:"a b" serious:1',
+      ],
+    ])('%j → %j', (search, normalized) => {
+      expect(parse(search)).toBe(normalized);
+    });
+  });
+
   it('rewrites every separator in one query', () => {
     expect(parse('a:"x"+AND+b:[1+TO+2]+c:y+OR+d:z')).toBe('a:"x" AND b:[1 TO 2] c:y OR d:z');
   });
 });
 
-describe('searchExpression leaves every other + as sent', () => {
+describe('normalizeSearch leaves every other + as sent', () => {
   it.each([
     // Phrase-internal: real data on device/udi (2,326 and 1,703 records as sent).
     'brand_name.exact:"Bausch + Lomb"',
@@ -266,7 +308,7 @@ describe('searchExpression leaves every other + as sent', () => {
  * the required operator, a `-` NOT after whitespace, backslash escapes, and a
  * hyphen anywhere a term is not whole letters and digits.
  */
-describe('searchExpression keeps every Lucene form openFDA accepts', () => {
+describe('normalizeSearch keeps every Lucene form openFDA accepts', () => {
   it.each([
     'brand_name:"tylenol extra"',
     'brand_name:"0003-0894"',
@@ -344,7 +386,7 @@ describe('the refused-character classes (#103)', () => {
   });
 });
 
-describe('searchExpression reads whitespace openFDA refuses as a space (#103)', () => {
+describe('normalizeSearch reads whitespace openFDA refuses as a space (#103)', () => {
   // Each refused as written; spaced, 49 on drug/ndc.
   it.each([
     ['a tab', '\t'],
@@ -382,7 +424,7 @@ describe('searchExpression reads whitespace openFDA refuses as a space (#103)', 
   });
 
   it('still rejects a value of only such whitespace as blank', () => {
-    expect(searchExpression().safeParse(`${cp(0xa0)}\t${cp(0x3000)}`).success).toBe(false);
+    expect(searchInput().safeParse(`${cp(0xa0)}\t${cp(0x3000)}`).success).toBe(false);
   });
 });
 
@@ -670,7 +712,7 @@ describe('smart punctuation folding and contextual refusal (#147)', () => {
  * operator kept outside the quotes. Totals are api.fda.gov's (2026-11-22), as
  * written → quoted.
  */
-describe('searchExpression quotes an unquoted hyphenated term (#101)', () => {
+describe('normalizeSearch quotes an unquoted hyphenated term (#101)', () => {
   it.each([
     ['0003-0894', '"0003-0894"'], // drug/ndc 259 → 1
     ['0003-0894-21', '"0003-0894-21"'], // drug/ndc 2,260 → 1
@@ -809,9 +851,34 @@ describe('letter case, after every other rewrite (#156)', () => {
     ['device/510k', 'product_code:(dxn OR not)', 'product_code:(DXN OR "NOT")'],
     // The rewrite quotes `or`, which settles the `and` after it as an operator.
     ['device/510k', 'product_code:or and catheter', 'product_code:"OR" AND catheter'],
+    // #172 — multi-word storedValues and storesAnd groups settle in one pass.
+    [
+      'drug/shortages',
+      'status:(To Be Discontinued OR Current)',
+      'status:("To Be Discontinued" OR Current)',
+    ],
+    ['drug/shortages', 'status:(to be discontinued)', 'status:("To Be Discontinued")'],
+    [
+      'device/event',
+      'patient.sequence_number_outcome:(death or not applicable)',
+      'patient.sequence_number_outcome:(Death OR "Not Applicable")',
+    ],
+    ['drug/drugsfda', 'sponsor_name:(smith and nephew)', 'sponsor_name:("SMITH AND NEPHEW")'],
+    ['drug/drugsfda', 'sponsor_name:(eli lilly and co)', 'sponsor_name:("ELI LILLY AND CO")'],
+    [
+      'drug/orangebook',
+      'products.brand_name.exact:(telmisartan and hydrochlorothiazide)',
+      'products.brand_name.exact:("TELMISARTAN AND HYDROCHLOROTHIAZIDE")',
+    ],
   ])('on %s sends %j as %j, and the same again', (endpoint, search, expected) => {
     expect(sent(endpoint, search)).toBe(expected);
     expect(sent(endpoint, expected)).toBe(expected);
+  });
+
+  it('keeps refused-character position exact ahead of group rewrites (#172)', () => {
+    const search = 'status:(to be discontinued) AND generic_name:a;b';
+    const { search: normalized } = normalizeSearch('drug/shortages', search);
+    expect(guard(normalized)?.message).toContain(`";" at position ${search.indexOf(';') + 1},`);
   });
 
   it.each([
@@ -824,18 +891,9 @@ describe('letter case, after every other rewrite (#156)', () => {
   });
 });
 
-describe('searchExpression keeps the nonBlankString contract', () => {
-  it('advertises the same JSON Schema as nonBlankString', () => {
-    expect(z.toJSONSchema(searchExpression())).toEqual(z.toJSONSchema(nonBlankString()));
-  });
-
-  it.each(['', '   ', '\t\n'])('rejects blank %j', (search) => {
-    expect(searchExpression().safeParse(search).success).toBe(false);
-  });
-
-  it('stays optional when chained, and passes undefined through', () => {
-    expect(searchExpression().optional().parse(undefined)).toBeUndefined();
-    expect(searchExpression().optional().parse('a:x+AND+b:y')).toBe('a:x AND b:y');
+describe('a blank search', () => {
+  it.each(['', '   ', '\t\n'])('is rejected as input: %j', (search) => {
+    expect(searchInput().safeParse(search).success).toBe(false);
   });
 
   it('never turns a non-blank value blank', () => {
@@ -927,6 +985,9 @@ describe('search scanner timing', { timeout: 0 }, () => {
     ['a slash run followed by a wildcard', (n) => `${'a/'.repeat(n / 2)}a*`],
     ['unclosed regexp with escaped slashes', (n) => `/${'\\/'.repeat(n / 2)}`],
     ['nested groups and slash dates', (n) => '(receivedate:1/1/2000 '.repeat(n / 22)],
+    ['slash dates after comparators in URL form', (n) => 'a:>=01/2024+'.repeat(n / 12)],
+    ['a comparator before a long space', (n) => `a:>${' '.repeat(n - 4)}1`],
+    ['regular expressions each followed by +', (n) => 'a:/b/+'.repeat(n / 6)],
     ['regexp delimiters with line breaks', (n) => '/"\n+(/ '.repeat(n / 7)],
     ['one + before a long field path with no colon', (n) => `a+${'b'.repeat(n - 2)}`],
     ['field prefixes after +', (n) => 'a+b:'.repeat(n / 4)],
@@ -960,13 +1021,7 @@ describe('search scanner timing', { timeout: 0 }, () => {
   ];
   const guardContext = createMockContext({ errors: [malformedSearchError] });
   const scanners: [string, (search: string) => unknown][] = [
-    [
-      'searchExpression',
-      (search) => {
-        const parsed = searchExpression().safeParse(search);
-        if (parsed.success) normalizeSearch('drug/event', parsed.data);
-      },
-    ],
+    ['normalizeSearch', (search) => normalizeSearch('drug/event', search)],
     [
       'assertSearchDelimitersBalanced',
       (search) => {
