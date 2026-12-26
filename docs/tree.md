@@ -1,6 +1,6 @@
 # openfda-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 23:24:57
+Generated on: 2026-12-25 22:55:50
 
 ```text
 openfda-mcp-server/
@@ -180,16 +180,23 @@ openfda-mcp-server/
 │   │       ├── default-sort.ts
 │   │       ├── device-codes.ts
 │   │       ├── drug-event-codes.ts
+│   │       ├── drug-profile-failures.ts
+│   │       ├── drug-profile-identity.ts
+│   │       ├── drug-profile-notices.ts
 │   │       ├── drug-profile-sections.ts
 │   │       ├── field-catalog.ts
 │   │       ├── format-utils.ts
 │   │       ├── pagination-cursor.ts
 │   │       ├── schema-utils.ts
+│   │       ├── search-array-filter.ts
+│   │       ├── search-array-ties.ts
 │   │       ├── search-clauses.ts
 │   │       ├── search-dates.ts
 │   │       ├── search-enrichment.ts
 │   │       ├── search-expression.ts
 │   │       ├── search-letter-case.ts
+│   │       ├── search-page.ts
+│   │       ├── search-plus.ts
 │   │       ├── search-reading.ts
 │   │       ├── search-rewrites.ts
 │   │       └── spl-table.ts
@@ -223,6 +230,7 @@ openfda-mcp-server/
 │   │   ├── content.ts
 │   │   ├── cpu-timing.ts
 │   │   ├── mock-setters.ts
+│   │   ├── search-shapes.ts
 │   │   ├── staging-canvas.ts
 │   │   ├── tool-registry.test.ts
 │   │   ├── tool-registry.ts
@@ -273,11 +281,13 @@ openfda-mcp-server/
 │   │       ├── format-utils.test.ts
 │   │       ├── pagination-cursor.test.ts
 │   │       ├── schema-utils.test.ts
+│   │       ├── search-array-ties.test.ts
 │   │       ├── search-clauses.test.ts
 │   │       ├── search-dates.test.ts
 │   │       ├── search-enrichment.test.ts
 │   │       ├── search-expression.test.ts
 │   │       ├── search-letter-case.test.ts
+│   │       ├── search-page.test.ts
 │   │       ├── search-reading.test.ts
 │   │       ├── search-rewrites.test.ts
 │   │       └── spl-table.test.ts

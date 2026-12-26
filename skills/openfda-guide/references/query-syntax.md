@@ -1,6 +1,6 @@
 # openFDA query syntax: observed behavior
 
-Each row below was checked against `api.fda.gov`. Field paths for a given endpoint come from `openfda_describe_fields`.
+How openFDA reads a query, and what the `openfda_*` tools change before they send one. Field paths for a given endpoint come from `openfda_describe_fields`.
 
 ## Operators and terms
 
@@ -8,12 +8,13 @@ Each row below was checked against `api.fda.gov`. Field paths for a given endpoi
 |:--|:--|
 | `a:"x" AND b:"y"` | Both clauses must match. Separate terms with spaces. A URL-style `+` between clauses (`+AND+`, `"x"+b:"y"`, `[a+TO+b]`) also reads as a space; a `+` inside a quoted phrase stays a literal plus. |
 | `and` / `or` / `not` in lowercase | openFDA reads them as search words. The tools capitalize one that can only be an operator; between two plain words it stays a word. Write operators in capitals. |
-| `a AND b OR c` | No precedence: openFDA reads it as `+a +b c`, so `c` is ignored. Parenthesize: `(a OR b) AND c`. |
+| `a AND b OR c` | No precedence: openFDA reads it as `+a +b c`, so a record needs `a` and `b`, and `c` is ignored. Parenthesize what you mean: `(a AND b) OR c`, or `a AND (b OR c)`. |
 | `a:"x" OR b:"y"` | Either clause. Use it to union a drug's name variants (`medicinalproduct:"atorvastatin" OR medicinalproduct:"lipitor"`). |
 | `AND NOT _exists_:serious` | Excludes records that carry the field. |
 | `_exists_:field` / `_missing_:field` | Tests whether a field is present. `_missing_:openfda` finds records whose harmonized block is empty. |
 | `field:"two words"` on a text field | Phrase match: the words in order, anywhere inside the value. Case-insensitive. |
 | `field.exact:"WHOLE VALUE"` | Matches the whole stored value only. Case did not matter on `reactionmeddrapt.exact`. |
+| `field:abc*` | Prefix match, outside quotes only: `product_code:OL*` matches 20 classification records, `product_code:"OL*"` none. |
 | Unquoted value with `-` or `/` | The tools quote whole terms of letters and digits joined by hyphens or slashes. Without quotes openFDA splits `recall_number:D-321-2016` into alternatives and can reject `nirmatrelvir/ritonavir` or read extra terms. Use `recall_number:"D-321-2016"` for the number and `"nirmatrelvir/ritonavir"` for the combination. |
 | `field:/…/` | The next unescaped slash closes the regular expression. A `+` inside it stays a `+`. For an unfinished expression, close it or quote the intended text. |
 | Smart punctuation: `“”`, mid-word `‘’`, or Unicode dashes inside joined terms | Folded to straight ASCII `"`, `'`, or `-` automatically before querying, with a notice naming what was folded. Standalone curly apostrophes, standalone dashes, and other non-ASCII characters stay refused. |
@@ -39,4 +40,4 @@ When a date-scoped search returns zero, read the field's note in `openfda_descri
 - openFDA takes about 8 KB of URL-encoded request (roughly 400 K-numbers in one group, `k_number:("K201189" OR "K050315")`, or 280 as separate `k_number:` clauses, and fewer longer identifiers); past it the call fails as `query_too_long`. Split a long `OR` list across calls.
 - `skip` stops at 25,000. To get past it, start at `skip` 0 and follow `next_cursor`: pass it as `cursor` with the same endpoint, `search`, and `sort` (`limit`, `fields`, `include`, and `sections` may change). A bad token, one from another query, or a `cursor` with `skip` above 0, `stage`, or `canvas_id` fails as `invalid_cursor`. The last page notes that the walk is complete. A page with matched records left but no `next_cursor` has reached the records lacking the sort field or a link that repeats the page, and its notice names the way on. Or narrow the search, for example by splitting the date range.
 - `openfda_count_values` returns at most 1,000 terms. For cataloged fields, bare and `.exact` both work in `count` and `sort` — the server sends the verified form automatically with a notice. On a non-date field, at exactly 1,000 it cannot tell whether more exist, so narrow the search and count again. A date field returns one bucket per date, ranked by count, and its truncation is exact. With `interval`, a date count returns calendar periods in order instead, an empty period as 0, and `limit` keeps the most recent periods; a period containing the dataset's `lastUpdated` date (or UTC today) that has not ended yet carries a partial-period notice.
-- A staged drain stops at about 16 MB, the end of the match, or the call's time budget. It stops at 25,000 rows only when openFDA can't continue the walk past it, most often a sorted walk reaching the records that lack the sort field. `staged_rows` reports how many rows it holds, and `truncated_by` says which bound stopped it.
+- A staged table stops at about 16 MB, the end of the match, or the call's 50-second budget. It stops at 25,000 rows only when openFDA can't continue the walk past it, most often a sorted walk reaching the records that lack the sort field. A page openFDA fails to serve also ends it, as `upstream_error`: the rows read so far stay, and repeating the call can complete the set. `staged_rows` reports how many rows it holds, and `truncated_by` says what stopped it.
