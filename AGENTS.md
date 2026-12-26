@@ -1,7 +1,7 @@
 # Agent Protocol
 
 **Server:** openfda-mcp-server
-**Version:** 0.12.2
+**Version:** 0.12.3
 **Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.5.0 (via the framework)
@@ -9,7 +9,7 @@
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
-> **Design doc:** `docs/design.md` is the source of truth for the tool surface, error handling, config, and implementation notes. Read it before adding or modifying tools.
+> **Design doc:** `docs/design.md` says what the server is for, which tool covers what, how the openFDA API behaves, and why each area is built the way it is. Read it before adding or changing a tool.
 
 ---
 
@@ -49,48 +49,73 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 ### Tool
 
 ```ts
+// Abridged from count-values.tool.ts: date fields, interval, truncation, and some error entries are left out.
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { pageLimit, resolvePageSize } from '@/mcp-server/tools/schema-utils.js';
+import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
+import { nonBlankString, pageLimit, queryError, queryTooLongError, rateLimitedError, resolvePageSize, upstreamError } from '@/mcp-server/tools/schema-utils.js';
+import { malformedSearchError, optionalSearchInput, prepareSearch } from '@/mcp-server/tools/search-expression.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
+
+const CountRowSchema = z.object({ term: z.union([z.string(), z.number(), z.boolean()]), count: z.number() });
 
 export const countValuesTool = tool('openfda_count_values', {
   description: 'Aggregate and tally unique values for any field across any openFDA endpoint.',
   annotations: { readOnlyHint: true },
   input: z.object({
-    endpoint: z.enum(['drug/event', 'drug/label', /* ... */]).describe('openFDA endpoint path'),
-    count: z.string().describe('Field to count. Append .exact for whole-phrase counting'),
-    search: z.string().optional().describe('Filter query to scope the count'),
-    limit: pageLimit('count', 'Top terms to return.'),
+    endpoint: z.enum(['drug/event', 'drug/label', /* ... */]).describe('Full openFDA endpoint path'),
+    count: nonBlankString().describe('Field to count'),
+    search: optionalSearchInput('openfda_count_values').describe('Filter query to scope the count'),
+    limit: pageLimit('count', 'Number of top terms to return.'),
   }),
   output: z.object({
-    meta: z.object({ lastUpdated: z.string().describe('Dataset last updated date') }),
+    meta: z.object({ lastUpdated: z.string().describe('Dataset last updated date') }).describe('Response metadata'),
     results: z.array(z.object({
       term: z.string().describe('Field value'),
       count: z.number().describe('Number of occurrences'),
-    })).describe('Term-count pairs sorted by count descending'),
+    }).describe('A single term-count pair')).describe('Term-count pairs sorted by count descending'),
   }),
+  enrichment: {
+    effectiveQuery: z.string().optional().describe('Search filter as submitted to openFDA'),
+    notice: z.string().optional().describe('What was changed in the search, or how openFDA reads it'),
+  },
+  errors: [malformedSearchError, queryError, queryTooLongError, rateLimitedError, upstreamError],
 
   async handler(input, ctx) {
+    // Every caller `search` goes through prepareSearch, never straight to the service.
+    const { search, searchNotice } = prepareSearch(input.endpoint, input.search, ctx);
     const { limit } = resolvePageSize(input.limit, 'count', ctx);
-    const svc = getOpenFdaService();
-    const response = await svc.query(input.endpoint, { search: input.search, count: input.count, limit }, ctx);
-    ctx.log.info('Count query completed', { endpoint: input.endpoint, terms: response.results.length });
-    return { meta: { lastUpdated: response.meta.lastUpdated }, results: response.results.map(r => ({ term: String(r.term), count: r.count as number })) };
+    const response = await getOpenFdaService().query(input.endpoint, { search, count: input.count, limit }, ctx);
+    const rows = z.array(CountRowSchema).parse(response.results);
+    ctx.log.info('Count query completed', { endpoint: input.endpoint, terms: rows.length });
+    if (search) ctx.enrich.echo(search);
+    if (searchNotice) ctx.enrich.notice(searchNotice);
+    return {
+      meta: { lastUpdated: response.meta.lastUpdated },
+      results: rows.map((row) => ({ term: String(row.term), count: row.count })),
+    };
   },
 
-  // format() populates content[] — the only field most LLM clients forward to
-  // the model. Render all data the LLM needs, not just a count or title.
+  // format() populates content[]. It carries the same data as structuredContent,
+  // with upstream text as a code literal so it can't render as Markdown.
   format: (result) => [{
     type: 'text',
-    text: result.results.map((r, i) => `${i + 1}. ${r.term}: ${r.count}`).join('\n'),
+    text: [
+      `Data as of ${result.meta.lastUpdated}`,
+      ...result.results.map((r, i) => `${i + 1}. ${codeLiteral(r.term)}: ${r.count}`),
+    ].join('\n'),
   }],
 });
 ```
 
+A tool that returns a page of records doesn't assemble these steps itself: its handler returns `runSearchPage(input, ctx, { … })` (`search-page.ts`), which runs the pipeline, paging, staging, and enrichment, and its `errors[]` spreads `searchPageErrors`. `search-tobacco-reports.tool.ts` is the smallest example.
+
+`prepareSearch` (`search-expression.ts`) fixes a slip with only one sensible reading, throws `malformed_search` on a search openFDA can't run, and returns a notice when openFDA will read the search differently from how it looks. A tool that sends `input.search` straight to the service skips all three.
+
 ### Server config
 
 ```ts
-// src/config/server-config.ts — lazy-parsed, separate from framework config
+// src/config/server-config.ts — lazy-parsed, separate from framework config.
+// Three of its options; the file holds the rest.
 import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
@@ -110,7 +135,7 @@ export function getServerConfig() {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`OPENFDA_CLAMP_LIMITS`) not the path (`clampLimits`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when the call runs in `setup()`; a call at import, such as a module-scope `disabledTool()` gate, exits on the raw stack instead.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`OPENFDA_CLAMP_LIMITS`) not the path (`clampLimits`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when the call runs in `setup()`; a call at import exits on the raw stack instead. The `openfda_dataframe_drop` gate has to read its variable at import, so `dataframeDropEnabled()` parses that one field with `.catch(false)`: a bad value reads as off there, and `getServerConfig()` in `setup()` reports it through the banner.
 
 For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
@@ -155,7 +180,7 @@ async handler(input, ctx) {
 }
 ```
 
-**Service-layer throws carry `data: { reason }`, and their contract entries carry `thrownBy: 'service'`.** The conformance lint scans handler source only — failures thrown from `openfda-service.ts` aren't visible to it. To make service throws carry the same wire-shape `error.data.reason` clients see from `ctx.fail`, the service passes `data: { reason: 'X' }` to the factory (used in `openfda-service.ts` for `rate_limited`, `upstream_error`, `pagination_limit_reached`, `query_error`, `query_too_long`, `not_aggregatable`, `not_sortable`). Every reason produced below the handler — by the service, by the shared guards (`malformed_search` in `search-expression.ts`; `invalid_cursor` in `pagination-cursor.ts`; `pagination_limit_reached` as `paginationLimitReachedError`, `limit_above_cap`, and the `not_sortable` entry `notSortableError` in `schema-utils.ts`), or by the canvas layer (`canvas_not_found` on `openfda_dataframe_describe`; `canvas_not_found` and `canvas_capacity_exhausted` on every staging search tool, via the shared entries in `canvas-spill.ts`) — is marked `thrownBy: 'service'` on every tool that declares it, so `error-contract-unthrown` keeps checking only the handler's own reasons. The marker is lint-only metadata; nothing at runtime reads it. `openfda_dataframe_query` and `openfda_dataframe_drop` catch the canvas layer's `canvas_not_found` and re-raise it through their own `ctx.fail`, so their entries stay unmarked.
+**Service-layer throws carry `data: { reason }`, and their contract entries carry `thrownBy: 'service'`.** The conformance lint scans handler source only — failures thrown from `openfda-service.ts` aren't visible to it. To make service throws carry the same wire-shape `error.data.reason` clients see from `ctx.fail`, the service passes `data: { reason: 'X' }` to the factory (used in `openfda-service.ts` for `rate_limited`, `upstream_error`, `pagination_limit_reached`, `query_error`, `query_too_long`, `not_aggregatable`, `not_sortable`). Every reason produced below the handler — by the service, by the shared guards (`malformed_search` in `search-expression.ts`; `invalid_cursor` in `pagination-cursor.ts`; `pagination_limit_reached` as `paginationLimitReachedError`, `limit_above_cap`, and the `not_sortable` entry `notSortableError` in `schema-utils.ts`), or by the canvas layer (`canvas_not_found` on `openfda_dataframe_describe`; `canvas_not_found` and `canvas_capacity_exhausted` on every staging search tool, via the shared entries in `canvas-spill.ts`), or by `runSearchPage` (`canvas_disabled`) — is marked `thrownBy: 'service'` on every tool that declares it, so `error-contract-unthrown` keeps checking only the handler's own reasons. The marker is lint-only metadata; nothing at runtime reads it. `openfda_dataframe_query` and `openfda_dataframe_drop` catch the canvas layer's `canvas_not_found` and re-raise it through their own `ctx.fail`, so their entries stay unmarked.
 
 **Fallback (no contract entry fits, ad-hoc throws):**
 
@@ -208,21 +233,29 @@ src/
       drug-event-codes.ts               # Code tables for coded drug/event fields (route, outcome, age group, onset-age unit, per-drug action, dechallenge, rechallenge, duration, interval, and dose units, report type, reporter, sender, receiver, and expedited codes) and `withCodeLabels`, shared by format() and the field catalog
       device-codes.ts                   # Code tables for device/classification `device_class` and `submission_type_id`, shared by format() and the field catalog
       field-catalog.ts                  # Searchable field paths per endpoint + live-verified count form per field
+      search-page.ts                    # `runSearchPage`: one search tool call from validated input to the inline or staged page, and `searchPageErrors`, what it can fail with
       default-sort.ts                   # Newest-first default sort for a bare search-tool browse
-      drug-profile-sections.ts          # openfda_drug_profile selection logic: Drugs@FDA application ranking, approval and shortage sections, the label-older-than-supplement rule, plus `originalPackager` (shared with the label tool)
+      drug-profile-identity.ts          # openfda_drug_profile: reads the typed name, picks the best-matching label, and settles the identity and fan-out key
+      drug-profile-sections.ts          # openfda_drug_profile: builds each section, with the Drugs@FDA application ranking and the shortage record choice, plus `originalPackager` (shared with the label tool)
+      drug-profile-failures.ts          # openfda_drug_profile: `settle`, which turns a failed sub-query into a degraded section, and the failures that end the call
+      drug-profile-notices.ts           # openfda_drug_profile: one function per notice sentence, joined by `profileNotice`
       format-utils.ts                   # Shared format() helpers, single-line record values and codeLiteral for caller text
       schema-utils.ts                   # Shared input schemas + handler guards (per-endpoint page sizes and the limit clamp, skip ceiling, `sort` and `fields` grammars)
-      search-expression.ts              # The pipeline every caller `search` runs: normalization, term quoting, refused characters and delimiter checks (`malformed_search`)
-      search-rewrites.ts                # Rewrites with one reading: single quotes, range `TO`, split comparators, lowercase `and`/`or`/`not`
+      search-expression.ts              # The pipeline every caller `search` runs, with the refused-character and delimiter checks (`malformed_search`)
+      search-rewrites.ts                # Rewrites with one reading: single quotes, range `TO`, split comparators, hyphenated and slashed terms, lowercase `and`/`or`/`not`
+      search-plus.ts                    # Which `+` in a search is openFDA's URL form for a space, and which is a value's or an operator
       search-reading.ts                 # Notice on how openFDA reads loose words and mixed `AND`/`OR`; rejects a text-field clause with no letter or digit to search for
       search-letter-case.ts             # Sends values in stored letter case where the field catalog settles it; empty-result letter-case hint
-      search-clauses.ts                 # Parses a `search` string; the cross-entry notice and per-entry SQL for AND-ed clauses under one array of objects
+      search-clauses.ts                 # Parses a `search` string into its clause tree; `closerOf` is the one place that decides where a phrase, range, or regular expression ends
+      search-array-ties.ts              # The notice for AND-ed clauses that different entries of one array of objects can meet
+      search-array-filter.ts            # The per-entry SQL condition that notice gives
       search-enrichment.ts              # `enrichSearchPage`: the notice list every search tool's inline or staged page carries, in one order
       search-dates.ts                   # Calendar dates on cataloged date fields: slash dates, year or month intervals, compact and unpadded dates on `drug/shortages`; rejects impossible dates
       pagination-cursor.ts              # `cursor` input, `next_cursor` output, and the token that continues a walk past the skip ceiling (`invalid_cursor`)
       adverse-event-canvas-schemas.ts   # Staged table columns per openfda_search_adverse_events category
       spl-table.ts                      # SPL *_table markup → GFM table, for openfda_get_drug_label content[]
     tools/definitions/
+      index.ts                          # allToolDefinitions: the barrel src/index.ts registers; add a new tool here
       count-values.tool.ts              # openfda_count_values
       dataframe-describe.tool.ts        # openfda_dataframe_describe
       dataframe-drop.tool.ts            # openfda_dataframe_drop (opt-in: OPENFDA_DATAFRAME_DROP_ENABLED)
@@ -238,6 +271,8 @@ src/
       search-drug-shortages.tool.ts     # openfda_search_drug_shortages
       search-recalls.tool.ts            # openfda_search_recalls
       search-tobacco-reports.tool.ts    # openfda_search_tobacco_reports
+skills/
+  openfda-guide/                        # Published agent skill (SKILL.md + references/query-syntax.md), served over MCP via createApp({ skills: 'skills' }), shipped in the package
 ```
 
 ---
@@ -264,7 +299,7 @@ Two skill trees live at the project root, written for different readers:
 
 Development skills are modular instructions. Read them directly when a task matches — e.g., `framework-skills/add-tool/SKILL.md` when adding a tool. `bun run list-skills` prints the full registry. Their directory is deliberately not `skills/`: Claude Code and Codex auto-load a plugin's root `skills/`, so a server that ships `.claude-plugin/` or `.codex-plugin/` would hand them to every agent that installs it.
 
-A published skill in root `skills/` reaches plugin installs and the `.mcpb` bundle as-is, ships in the npm package and the Docker image, and reaches MCP clients when the server opts in with `createApp({ skills: 'skills' })`. `lint:packaging` validates the tree.
+A published skill in root `skills/` reaches plugin installs and the `.mcpb` bundle as-is, ships in the npm package and the Docker image, and reaches MCP clients when the server opts in with `createApp({ skills: 'skills' })`. `lint:packaging` validates the tree. This server publishes one, `openfda-guide` (identifier sources, the checks to make before calling a record absent or comparing counts, and the workflows that span tools), and serves it over MCP. When a tool change alters behavior the skill describes, update the skill in the same change.
 
 **Agent skill directory:** Copy `framework-skills/` into the directory your agent discovers (Claude Code: `.claude/skills/`, others: equivalent). Skills then load as context without referencing `framework-skills/` paths. After framework updates, run the `maintenance` skill — Phase B re-syncs the agent directory.
 
@@ -350,7 +385,7 @@ Smoke-test path is `bun run rebuild && bun run start:stdio` (or `start:http`) �
 
 `bun run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, `data/` (the local mirror), agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. After the pack, `scripts/clean-mcpb.ts` prunes dev dependencies and strips what root-anchored patterns cannot reach inside `node_modules/`: dependency-shipped agent docs, platform-specific native bindings, node-gyp build output (which records the packing machine's paths), build-only package files, and dependency test suites (`test/`, `tests/`, `__tests__/` at a package root, and `*.test.*` / `*.spec.*` scripts). MCPB is stdio-only — HTTP deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
 
-**Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
+**Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). The exception is an option the bundle can't honor: don't offer it in `user_config`; fix its value in `mcp_config.env` or leave it out of `manifest.json`. The bundle ships neither the DuckDB nor the SQLite native module, so its manifest sets `CANVAS_PROVIDER_TYPE` to `none` and `OPENFDA_DATAFRAME_DROP_ENABLED` and `OPENFDA_MIRROR_ENABLED` to `false`, and names no other mirror variable. `lint:packaging` (run by `devcheck`) verifies that every variable `user_config` feeds is in `server.json`, that every option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries a `default` (`""` when it has none).
 
 ---
 

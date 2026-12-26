@@ -131,7 +131,7 @@ ENV NODE_ENV=production
 # OCI image metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md)
 ARG APP_VERSION
 LABEL org.opencontainers.image.title="openfda-mcp-server"
-LABEL org.opencontainers.image.description="Query FDA data on drugs, food, devices, and recalls via openFDA. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.description="Search FDA adverse events, recalls, drug labels, approvals, shortages, NDCs, and device clearances."
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/openfda-mcp-server"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.version="${APP_VERSION}"
@@ -164,9 +164,9 @@ RUN mkdir -p /var/log/openfda-mcp-server && chown -R bun:bun /var/log/openfda-mc
 # Writable data dir for the opt-in bulk mirror's SQLite files (OPENFDA_MIRROR_PATH,
 # default ./data/openfda-mirror), owned by the runtime user — the app runs as
 # `bun` and cannot create it under a root-owned WORKDIR. Mount a volume over it
-# in production so a harvest survives a container replacement. Running the mirror
-# in-container also needs `better-sqlite3` (and `node-cron` for the refresh cron)
-# installed into this image; both are optional peers, absent by default.
+# in production so a harvest survives a container replacement. The mirror opens
+# its files with Bun's own `bun:sqlite`; only the refresh cron needs an extra
+# install, `node-cron`, an optional peer this image leaves out.
 RUN mkdir -p /usr/src/app/data/openfda-mirror \
   && chown -R bun:bun /usr/src/app/data
 

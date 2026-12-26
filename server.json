@@ -1,12 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/openfda-mcp-server",
-  "description": "Query FDA data on drugs, food, devices, and recalls via openFDA. STDIO or Streamable HTTP.",
+  "description": "Search FDA adverse events, recalls, drug labels, approvals, shortages, NDCs, and device clearances.",
   "repository": {
     "url": "https://github.com/cyanheads/openfda-mcp-server",
     "source": "github"
   },
-  "version": "0.12.2",
+  "version": "0.12.3",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/openfda-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.12.2",
+      "version": "0.12.3",
       "environmentVariables": [
         {
           "name": "OPENFDA_API_KEY",
@@ -84,7 +84,7 @@
         },
         {
           "name": "OPENFDA_MIRROR_REFRESH_TIMEOUT_MS",
-          "description": "Wall-clock budget for one scheduled refresh before it is aborted. Raise it for drug/label, the only multi-partition dataset.",
+          "description": "Time allowed to harvest one dataset, scheduled or from the CLI, before it is aborted, in ms. Raise it for drug/label, the only multi-partition dataset.",
           "format": "string",
           "isRequired": false,
           "default": "21600000"
@@ -113,7 +113,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/openfda-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.12.2",
+      "version": "0.12.3",
       "environmentVariables": [
         {
           "name": "OPENFDA_API_KEY",
@@ -212,7 +212,7 @@
         },
         {
           "name": "OPENFDA_MIRROR_REFRESH_TIMEOUT_MS",
-          "description": "Wall-clock budget for one scheduled refresh before it is aborted. Raise it for drug/label, the only multi-partition dataset.",
+          "description": "Time allowed to harvest one dataset, scheduled or from the CLI, before it is aborted, in ms. Raise it for drug/label, the only multi-partition dataset.",
           "format": "string",
           "isRequired": false,
           "default": "21600000"

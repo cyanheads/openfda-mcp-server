@@ -1,8 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "openfda-mcp-server",
-  "version": "0.12.2",
-  "description": "Query FDA data on drugs, food, devices, and recalls via openFDA. STDIO or Streamable HTTP.",
+  "version": "0.12.3",
+  "description": "Search FDA adverse events, recalls, drug labels, approvals, shortages, NDCs, and device clearances.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -11,7 +11,22 @@
   "homepage": "https://github.com/cyanheads/openfda-mcp-server#readme",
   "repository": "https://github.com/cyanheads/openfda-mcp-server",
   "license": "Apache-2.0",
-  "keywords": ["mcp", "mcp-server", "model-context-protocol", "openfda", "fda", "drug-safety", "adverse-events"],
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "openfda",
+    "fda",
+    "adverse-events",
+    "drug-safety",
+    "pharmacovigilance",
+    "faers",
+    "drug-labels",
+    "drug-shortages",
+    "ndc",
+    "medical-devices",
+    "recalls"
+  ],
   "userConfig": {
     "openfda_api_key": {
       "type": "string",
