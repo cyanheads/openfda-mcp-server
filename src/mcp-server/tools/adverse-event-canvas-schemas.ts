@@ -16,8 +16,7 @@ import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
  * returns most values as strings; CAST in SQL for math); nested objects/arrays
  * are JSON columns. All nullable — openFDA records are sparse. A device report
  * sends most of its fields on every record, as `''` when unset, so those
- * columns read `''` rather than NULL. The drug and device lists keep their
- * 0.10.0 columns in their 0.10.0 relative order, grouped by subject, JSON last.
+ * columns read `''` rather than NULL. Columns are grouped by subject, JSON last.
  */
 export const ADVERSE_EVENT_SCHEMAS = {
   drug: [

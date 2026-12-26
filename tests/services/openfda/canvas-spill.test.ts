@@ -855,8 +855,10 @@ describe('spillSearch — staging past the 25,000-row skip ceiling (#110)', () =
   });
 
   /**
-   * Upstream failures that outlast the service's retries: a rate limit, a 5xx
-   * with no query marker, and a 200 that is not openFDA JSON (#112).
+   * Upstream failures that outlast the service's retries, each with the reason a
+   * cut drain names: a rate limit, a 5xx with no query marker, a 200 that is not
+   * openFDA JSON (#112), and a dropped connection, whose error carries no
+   * `reason`, so its code is named instead.
    */
   const UPSTREAM_FAILURES = [
     [
@@ -877,6 +879,13 @@ describe('spillSearch — staging past the 25,000-row skip ceiling (#110)', () =
       'upstream_error',
       () => respondText(200, '<html><head><title>Gateway maintenance</title></head></html>'),
     ],
+    [
+      'with a dropped connection',
+      'ServiceUnavailable',
+      () => {
+        throw new TypeError('fetch failed');
+      },
+    ],
   ] as const;
 
   /** Settles a staged call whose retries wait on fake timers, a second at a time. */
@@ -887,8 +896,8 @@ describe('spillSearch — staging past the 25,000-row skip ceiling (#110)', () =
   }
 
   it.each(UPSTREAM_FAILURES)(
-    'keeps the rows it walked past 25,000 when a later continuation answers %s (%s) through its retries',
-    async (_answer, _reason, failure) => {
+    'keeps the rows it walked past 25,000, naming the failure, when a later continuation answers %s (%s) through its retries',
+    async (_answer, reason, failure) => {
       vi.useFakeTimers();
       const records = match(40_000, 380);
       const failing = '0=r30099';
@@ -906,7 +915,8 @@ describe('spillSearch — staging past the 25,000-row skip ceiling (#110)', () =
       // More than v0.11.0 staged for the same call (25,000), and every one once, in match order.
       expect(spill.stagedRows).toBe(30_100);
       expect(ids).toEqual(records.slice(0, 30_100).map((r) => r.id));
-      expect(spill.truncatedBy).toBe('row_ceiling');
+      expect(spill.truncatedBy).toBe('upstream_error');
+      expect(spill.failedPageReason).toBe(reason);
     },
   );
 
@@ -937,7 +947,7 @@ describe('spillSearch — staging past the 25,000-row skip ceiling (#110)', () =
   );
 
   it.each(UPSTREAM_FAILURES)(
-    'fails the call when the skip page at the failed continuation’s position answers %s too (%s), as v0.11.0 did',
+    'ends the drain, keeping its rows, when the skip page at the failed continuation’s position answers %s too (%s)',
     async (_answer, reason, failure) => {
       vi.useFakeTimers();
       const records = match(40_000, 380);
@@ -948,33 +958,42 @@ describe('spillSearch — staging past the 25,000-row skip ceiling (#110)', () =
             ? failure()
             : undefined,
       });
-      const { pending } = stage();
-      const outcome = pending.catch((e: unknown) => e);
-      await settle(outcome);
-      const error = await outcome;
+      const { ids, pending } = stage();
+      await settle(pending);
+      const spill = await pending;
 
-      expect(error).toBeInstanceOf(McpError);
-      expect((error as McpError).data).toMatchObject({ reason });
+      expect(ids).toEqual(records.slice(0, 12_100).map((r) => r.id));
+      expect(spill.truncatedBy).toBe('upstream_error');
+      expect(stagingNotice(spill)).toContain(`a page request that failed (${reason})`);
     },
   );
 
   it.each(UPSTREAM_FAILURES)(
-    'fails the call when a skip drain page answers %s (%s) through its retries, as v0.11.0 did',
+    'ends the drain, keeping its rows and the inline page, when a skip page answers %s (%s) through its retries',
     async (_answer, reason, failure) => {
       vi.useFakeTimers();
-      // meta.total at the ceiling: the drain pages by skip, request for request as v0.11.0.
+      // meta.total at the ceiling: the drain pages by skip alone.
       const records = match(25_000, 380);
       const urls = fakeOpenFda(records, {
         answer: (url) => (url.searchParams.get('skip') === '12100' ? failure() : undefined),
       });
-      const { pending } = stage();
-      const outcome = pending.catch((e: unknown) => e);
-      await settle(outcome);
-      const error = await outcome;
+      const { ids, pending } = stage();
+      await settle(pending);
+      const spill = await pending;
+      const requests = urls.map(requestOf);
 
-      expect(urls.some((url) => url.searchParams.has('search_after'))).toBe(false);
-      expect(error).toBeInstanceOf(McpError);
-      expect((error as McpError).data).toMatchObject({ reason });
+      expect(requests.some((r) => r.startsWith('after'))).toBe(false);
+      // Every attempt the service makes at the page, then nothing.
+      expect(requests.filter((r) => r === 'skip 12100')).toHaveLength(4);
+      expect(requests.at(-1)).toBe('skip 12100');
+      expect(ids).toEqual(records.slice(0, 12_100).map((r) => r.id));
+      expect(spill.preview.map((r) => r.id)).toEqual(records.slice(0, 10).map((r) => r.id));
+      expect(canvasResult(spill)).toMatchObject({
+        staged_rows: 12_100,
+        truncated: true,
+        truncated_by: 'upstream_error',
+      });
+      expect(stagingNotice(spill)).toContain(`a page request that failed (${reason})`);
     },
   );
 
@@ -1008,48 +1027,62 @@ describe('spillSearch — staging past the 25,000-row skip ceiling (#110)', () =
     },
   );
 
-  it('rethrows the caller’s cancel while a failing continuation retries, sending no skip page', async () => {
-    vi.useFakeTimers();
-    const records = match(40_000, 380);
-    const failing = '0=r30099';
-    const urls = fakeOpenFda(records, {
-      answer: (url) =>
-        url.searchParams.get('search_after') === failing
-          ? respond(503, { error: { code: 'SERVER_ERROR', message: 'Check your request' } })
-          : undefined,
-    });
-    const controller = new AbortController();
-    const { pending } = stage({ signal: controller.signal });
-    const outcome = pending.catch((e: unknown) => e);
+  it.each([
+    ['continuation', 40_000, 'after 0=r30099'],
+    ['skip page', 25_000, 'skip 12100'],
+  ])(
+    'rethrows the caller’s cancel while a failing %s retries, sending nothing after it',
+    async (_page, total, failing) => {
+      vi.useFakeTimers();
+      const records = match(total, 380);
+      const urls = fakeOpenFda(records, {
+        answer: (url) =>
+          requestOf(url) === failing
+            ? respond(503, { error: { code: 'SERVER_ERROR', message: 'Check your request' } })
+            : undefined,
+      });
+      const controller = new AbortController();
+      const { pending } = stage({ signal: controller.signal });
+      const outcome = pending.catch((e: unknown) => e);
 
-    // Let the walk reach the failing continuation; its first attempt fails and a retry backoff begins.
-    const reached = () => urls.some((url) => url.searchParams.get('search_after') === failing);
-    for (let i = 0; i < 1_000 && !reached(); i++) await vi.advanceTimersByTimeAsync(0);
-    expect(urls.map(requestOf).at(-1)).toBe(`after ${failing}`);
-    controller.abort();
-    await settle(outcome);
+      // Let the walk reach the failing page; its first attempt fails and a retry backoff begins.
+      const reached = () => urls.some((url) => requestOf(url) === failing);
+      for (let i = 0; i < 1_000 && !reached(); i++) await vi.advanceTimersByTimeAsync(0);
+      const sent = urls.map(requestOf);
+      expect(sent.at(-1)).toBe(failing);
+      controller.abort();
+      await settle(outcome);
 
-    // The caller's own abort reason, as the service rethrows it from a retry backoff — no staged result.
-    expect(await outcome).toBe(controller.signal.reason);
-    // Only the probe went out by skip: no fallback after the cancel.
-    expect(urls.map(requestOf).filter((r) => r.startsWith('skip'))).toEqual(['skip 0']);
-  });
+      // The caller's own abort reason, as the service rethrows it from a retry backoff — no staged result.
+      expect(await outcome).toBe(controller.signal.reason);
+      expect(urls.map(requestOf)).toEqual(sent);
+    },
+  );
 
-  it('crashes on a continuation that throws anything but a typed upstream error, sending no skip page', async () => {
-    const records = match(40_000, 380);
-    const urls = fakeOpenFda(records);
-    const { pending, query } = stage();
-    const bug = new TypeError('a bug, not an upstream failure');
-    const throughService: Service['query'] = Object.getPrototypeOf(makeService()).query;
-    query.mockImplementation(function (this: Service, endpoint, params, ...rest) {
-      if (params.searchAfter?.value === '0=r12099') return Promise.reject(bug);
-      return throughService.call(this, endpoint, params, ...rest);
-    });
-    const error = await pending.catch((e: unknown) => e);
+  it.each([
+    ['continuation', 40_000, 'after 0=r12099', 'after 0=r11099'],
+    ['skip page', 25_000, 'skip 12100', 'skip 11100'],
+  ])(
+    'crashes on a %s that throws anything but a typed upstream error, sending nothing after it',
+    async (_page, total, failing, before) => {
+      const records = match(total, 380);
+      const urls = fakeOpenFda(records);
+      const { pending, query } = stage();
+      const bug = new TypeError('a bug, not an upstream failure');
+      const throughService: Service['query'] = Object.getPrototypeOf(makeService()).query;
+      query.mockImplementation(function (this: Service, endpoint, params, ...rest) {
+        const page = params.searchAfter
+          ? `after ${params.searchAfter.value}`
+          : `skip ${params.skip}`;
+        if (page === failing) return Promise.reject(bug);
+        return throughService.call(this, endpoint, params, ...rest);
+      });
+      const error = await pending.catch((e: unknown) => e);
 
-    expect(error).toBe(bug);
-    expect(urls.map(requestOf).filter((r) => r.startsWith('skip'))).toEqual(['skip 0']);
-  });
+      expect(error).toBe(bug);
+      expect(urls.map(requestOf).at(-1)).toBe(before);
+    },
+  );
 });
 
 /*
@@ -1243,6 +1276,7 @@ describe('stagingNotice', () => {
     ['row_ceiling', 30_100, "Staging stopped at openFDA's 25000-row pagination ceiling,"],
     ['time_budget', 15_100, 'Staging stopped at its time budget,'],
     ['upstream_end', 3, 'Staging stopped at the last record openFDA served,'],
+    ['upstream_error', 12_100, 'Staging stopped at a page request that failed,'],
   ] as const)(
     'names %s as the cause, whatever the staged row count',
     (truncatedBy, rows, cause) => {
@@ -1252,6 +1286,21 @@ describe('stagingNotice', () => {
       expect(notice.match(/Staging stopped at/g)).toHaveLength(1);
     },
   );
+
+  it('names why a page request failed, and a repeat of the call as the first way on', () => {
+    const notice = stagingNotice({
+      ...base,
+      stagedRows: 12_100,
+      truncatedBy: 'upstream_error',
+      failedPageReason: 'rate_limited',
+    });
+    expect(notice).toContain(
+      ' Staging stopped at a page request that failed (rate_limited), so the table holds the first 12100 records — repeat the call to retry, or narrow the query (filters, date range), for a complete set.',
+    );
+    // The table's SQL pointer and the aggregate route are the ones every cut carries.
+    expect(notice).toContain('"spilled_ab12cd34"');
+    expect(notice.endsWith(AGGREGATE_ROUTE)).toBe(true);
+  });
 
   it('omits the aggregate route when the whole match was staged (#36)', () => {
     const notice = stagingNotice({ ...base, stagedRows: 609_468 });
@@ -1297,7 +1346,7 @@ describe('canvasResult truncation fields (#110)', () => {
     total: 609_468,
   };
 
-  it.each(['size_budget', 'row_ceiling', 'time_budget', 'upstream_end'] as const)(
+  it.each(['size_budget', 'row_ceiling', 'time_budget', 'upstream_end', 'upstream_error'] as const)(
     'carries truncated_by %s beside truncated, leaving the other staged fields as they were',
     (truncatedBy) => {
       expect(canvasResult({ ...base, truncatedBy })).toEqual({
@@ -1328,6 +1377,7 @@ describe('canvasOutputShape', () => {
       'row_ceiling',
       'time_budget',
       'upstream_end',
+      'upstream_error',
     ]);
     expect(canvasOutputShape.truncated_by.description).toBe(
       'Why staging stopped short of meta.total (upstream_end: openFDA served no more records). Only when truncated is.',

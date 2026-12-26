@@ -10,7 +10,6 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { sortOrNewest } from '@/mcp-server/tools/default-sort.js';
 import { formatFieldHint } from '@/mcp-server/tools/field-catalog.js';
 import {
   codeLiteral,
@@ -20,63 +19,34 @@ import {
   recordLine,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
-import {
-  type CursorQuery,
-  cursorInput,
-  cursorOutputShape,
-  invalidCursorError,
-  nextCursorField,
-  resolveCursor,
-} from '@/mcp-server/tools/pagination-cursor.js';
+import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
   assertSkipWithinCeiling,
   blankAsUnset,
   fieldSelection,
   fieldsDescription,
-  hasBlankSearch,
   limitAboveCapError,
-  notSortableError,
   optionalSortExpression,
   pageLimitBy,
   pageMetaOutput,
-  paginationLimitReachedError,
-  queryTooLongError,
-  rateLimitedError,
-  resolvePageSize,
   searchNoticeField,
   skipInput,
   sortDescription,
-  upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
-import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
-import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
+import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
-  malformedSearchError,
-  optionalSearchInput,
-  prepareSearch,
-  SEARCH_SYNTAX_NOTE,
-} from '@/mcp-server/tools/search-expression.js';
-import { getCanvas } from '@/services/canvas/canvas-accessor.js';
-import {
-  CANVAS_DISABLED_MESSAGE,
-  canvasCapacityExhaustedError,
-  canvasDisabledError,
   canvasIdInput,
-  canvasNotFoundError,
   canvasOutputShape,
-  canvasResult,
   STAGING_WORKFLOW,
-  spillSearch,
   stageInput,
   varcharColumns,
 } from '@/services/openfda/canvas-spill.js';
-import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { inlinePage, oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
+import { oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
 import {
   includeDescription,
   LEFT_OUT_NOTICE_TOPIC,
   omissionOutputShape,
-  pageProjection,
   projectionOutputShape,
 } from '@/services/openfda/record-projection.js';
 
@@ -256,34 +226,14 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
       recovery: 'Set endpoint=enforcement for drug and food categories; recall is device-only.',
     },
     limitAboveCapError,
-    canvasDisabledError,
-    canvasNotFoundError,
-    canvasCapacityExhaustedError,
-    rateLimitedError,
-    upstreamError,
-    queryTooLongError,
-    malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases).',
-      thrownBy: 'service',
-    },
-    paginationLimitReachedError,
-    invalidCursorError,
-    notSortableError,
+    ...searchPageErrors,
   ],
 
   async handler(input, ctx) {
+    // runSearchPage checks this first too; it runs here so an over-ceiling skip answers before the guard below.
     assertSkipWithinCeiling(input.skip, ctx);
 
     const endpointValue = input.endpoint ?? 'enforcement';
-    const resolvedEndpoint =
-      endpointValue === 'recall' ? 'device/recall' : (`${input.category}/enforcement` as const);
-    const { search, searchNotice } = prepareSearch(resolvedEndpoint, input.search, ctx);
-
     if (endpointValue === 'recall' && input.category !== 'device') {
       throw ctx.fail(
         'recall_endpoint_non_device',
@@ -291,97 +241,20 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
       );
     }
 
-    const size = resolvePageSize(input.limit, resolvedEndpoint, ctx);
-    const query: CursorQuery = {
-      endpoint: resolvedEndpoint,
-      search,
-      sort: sortOrNewest(
-        input,
-        endpointValue === 'recall' ? NEWEST_DEVICE_RECALL : NEWEST_ENFORCEMENT,
-      ),
-    };
-    const searchAfter = resolveCursor(input, query, ctx);
+    const resolvedEndpoint =
+      endpointValue === 'recall' ? 'device/recall' : (`${input.category}/enforcement` as const);
     // A device/recall record carries no `classification`; its class is `openfda.device_class`.
     const classField = endpointValue === 'recall' ? 'openfda.device_class' : 'classification';
-    const noMatch = () =>
-      `No recall/enforcement records matched${search ? ` search: ${codeLiteral(search)}` : ''} in ${resolvedEndpoint}. Try broadening filters or check field names (e.g. ${classField}, recalling_firm, reason_for_recall). ${formatFieldHint(resolvedEndpoint)}`;
-
-    const projection = pageProjection(resolvedEndpoint, IDENTITY_KEYS, {
-      fields: input.fields,
-      include: input.include,
-      searched: search ? fieldPathsNamed(search) : undefined,
+    return await runSearchPage(input, ctx, {
+      endpoint: resolvedEndpoint,
+      identityKeys: IDENTITY_KEYS,
+      newest: endpointValue === 'recall' ? NEWEST_DEVICE_RECALL : NEWEST_ENFORCEMENT,
+      schema: endpointValue === 'recall' ? DEVICE_RECALL_CANVAS_SCHEMA : ENFORCEMENT_CANVAS_SCHEMA,
+      noMatch: (search) =>
+        `No recall/enforcement records matched${search ? ` search: ${codeLiteral(search)}` : ''} in ${resolvedEndpoint}. Try broadening filters or check field names (e.g. ${classField}, recalling_firm, reason_for_recall). ${formatFieldHint(resolvedEndpoint)}`,
+      completed: 'Recall search completed',
+      logFields: () => ({ category: input.category, endpoint: endpointValue }),
     });
-    const blankSearch = hasBlankSearch(input);
-    const canvas = getCanvas();
-    const staging = input.stage || input.canvas_id !== undefined;
-    if (staging && !canvas) {
-      throw ctx.fail('canvas_disabled', CANVAS_DISABLED_MESSAGE);
-    }
-
-    if (canvas && staging) {
-      const spill = await spillSearch({
-        endpoint: query.endpoint,
-        search: query.search,
-        sort: query.sort,
-        canvasId: input.canvas_id,
-        schema:
-          endpointValue === 'recall' ? DEVICE_RECALL_CANVAS_SCHEMA : ENFORCEMENT_CANVAS_SCHEMA,
-        limit: size.limit,
-        skip: input.skip,
-        projection,
-        ctx,
-      });
-      const staged = canvasResult(spill);
-      enrichSearchPage(ctx, {
-        query,
-        page: staged,
-        size,
-        noMatch,
-        spill,
-        blankSearch,
-        include: input.include,
-        searchNotice,
-      });
-      return staged;
-    }
-
-    const service = getOpenFdaService();
-    const response = await service.query(
-      query.endpoint,
-      {
-        search: query.search,
-        sort: query.sort,
-        limit: size.limit,
-        skip: input.skip,
-        searchAfter,
-      },
-      ctx,
-    );
-
-    const page = {
-      ...inlinePage(response, size.limit, projection),
-      ...nextCursorField(response, query),
-    };
-
-    ctx.log.info('Recall search completed', {
-      category: input.category,
-      endpoint: endpointValue,
-      total: response.meta.total,
-      returned: page.results.length,
-    });
-
-    enrichSearchPage(ctx, {
-      query,
-      page,
-      size,
-      noMatch,
-      response,
-      searchAfter,
-      blankSearch,
-      include: input.include,
-      searchNotice,
-    });
-    return page;
   },
 
   format: (result) => {

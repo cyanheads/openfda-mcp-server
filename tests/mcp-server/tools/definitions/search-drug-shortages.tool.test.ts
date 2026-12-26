@@ -959,6 +959,43 @@ describe('openfda_search_drug_shortages', () => {
       expect((second.structuredContent as { meta: { skip: number } }).meta.skip).toBe(1);
     });
 
+    it('tells two records of one package apart on a fields-projected page', async () => {
+      const records = [
+        {
+          package_ndc: '0009-0775-26',
+          initial_posting_date: '03/21/2023',
+          presentation:
+            'Cleocin Phosphate, Injection, Cleocin Phosphate 600 mg/4 mL (150 mg/mL) (NDC 0009-0775-26)',
+          status: 'Current',
+          company_name: 'Pfizer Inc.',
+        },
+        {
+          package_ndc: '0009-0775-26',
+          initial_posting_date: '06/01/2026',
+          presentation:
+            'Cleocin Phosphate, Injection, 600 mg/4 mL (150 mg/mL); 4 mL Vial (NDC 0009-0775-26)',
+          status: 'To Be Discontinued',
+          company_name: 'Pfizer Inc.',
+        },
+      ];
+      mockQuery.mockResolvedValueOnce({
+        meta: { total: 2, skip: 0, limit: 25, lastUpdated: '2026-12-25' },
+        results: records,
+      });
+
+      const result = await runToolContract(searchDrugShortagesTool, {
+        search: 'package_ndc:"0009-0775-26"',
+        fields: ['company_name'],
+      });
+
+      expect((result.structuredContent as { results: unknown[] }).results).toEqual(
+        records.map(({ status: _status, ...identified }) => identified),
+      );
+      for (const { initial_posting_date } of records) {
+        expect(resultText(result)).toContain(initial_posting_date);
+      }
+    });
+
     it('joins the end of a cursor walk to the fields projection notice when both fire', async () => {
       mockQuery.mockResolvedValueOnce({
         meta: { total: 2, skip: 0, limit: 1, lastUpdated: '2026-11-20' },
@@ -985,7 +1022,13 @@ describe('openfda_search_drug_shortages', () => {
         results: Record<string, unknown>[];
       };
       expect(structured.next_cursor).toBeUndefined();
-      expect(structured.results).toEqual([{ package_ndc: '43547-408-10', status: 'Resolved' }]);
+      expect(structured.results).toEqual([
+        {
+          package_ndc: '43547-408-10',
+          initial_posting_date: '03/10/2023',
+          status: 'Resolved',
+        },
+      ]);
       const notice = String(structured.notice);
       const end =
         'This page holds the last 1 of the 2 matched records, so the cursor walk is complete.';

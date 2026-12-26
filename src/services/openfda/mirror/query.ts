@@ -127,8 +127,8 @@ export async function runMirrorLookup(
 }
 
 /**
- * The dump's `meta.last_updated` — the same value the live API reports for the
- * endpoint. Every row carries it, so a zero-match lookup reads it from any row.
+ * The dump's own `meta.last_updated`, which the live API can since have moved
+ * past. Every row carries it, so a zero-match lookup reads it from any row.
  */
 async function datasetStamp(mirror: Mirror, dataset: DatasetSpec): Promise<string> {
   const handle = await mirror.raw();

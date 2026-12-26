@@ -32,7 +32,7 @@ export type MirroredEndpoint = (typeof MIRRORED_ENDPOINTS)[number];
 export interface DumpStamp {
   /** `export_date` from `download.json` — the tombstone generation marker. */
   exportDate: string;
-  /** `meta.last_updated` from the dump body — the value the live API reports. */
+  /** `meta.last_updated` from the dump body: the date of the data it holds. */
   lastUpdated: string;
 }
 

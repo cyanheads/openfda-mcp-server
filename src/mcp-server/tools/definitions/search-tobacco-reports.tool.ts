@@ -7,8 +7,6 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { sortOrNewest } from '@/mcp-server/tools/default-sort.js';
 import { formatFieldHint } from '@/mcp-server/tools/field-catalog.js';
 import {
   codeLiteral,
@@ -19,56 +17,28 @@ import {
   recordLine,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
+import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
-  type CursorQuery,
-  cursorInput,
-  cursorOutputShape,
-  invalidCursorError,
-  nextCursorField,
-  resolveCursor,
-} from '@/mcp-server/tools/pagination-cursor.js';
-import {
-  assertSkipWithinCeiling,
   fieldSelection,
   fieldsDescription,
-  hasBlankSearch,
-  notSortableError,
   optionalSortExpression,
   pageLimit,
   pageMetaOutput,
-  paginationLimitReachedError,
-  queryTooLongError,
-  rateLimitedError,
-  resolvePageSize,
   searchNoticeField,
   skipInput,
   sortDescription,
-  upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
-import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
+import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
-  malformedSearchError,
-  optionalSearchInput,
-  prepareSearch,
-  SEARCH_SYNTAX_NOTE,
-} from '@/mcp-server/tools/search-expression.js';
-import { getCanvas } from '@/services/canvas/canvas-accessor.js';
-import {
-  CANVAS_DISABLED_MESSAGE,
-  canvasCapacityExhaustedError,
-  canvasDisabledError,
   canvasIdInput,
-  canvasNotFoundError,
   canvasOutputShape,
-  canvasResult,
   STAGING_WORKFLOW,
-  spillSearch,
   stageInput,
   varcharColumns,
 } from '@/services/openfda/canvas-spill.js';
-import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { inlinePage, oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
-import { projectionOutputShape, recordProjection } from '@/services/openfda/record-projection.js';
+import { oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
+import { projectionOutputShape } from '@/services/openfda/record-projection.js';
 
 /**
  * Keys that tell one record apart, kept on every `fields`-projected record:
@@ -141,107 +111,18 @@ export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
     notice: searchNoticeField(),
   },
 
-  errors: [
-    canvasDisabledError,
-    canvasNotFoundError,
-    canvasCapacityExhaustedError,
-    rateLimitedError,
-    upstreamError,
-    queryTooLongError,
-    malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases).',
-      thrownBy: 'service',
-    },
-    paginationLimitReachedError,
-    invalidCursorError,
-    notSortableError,
-  ],
+  errors: searchPageErrors,
 
-  async handler(input, ctx) {
-    assertSkipWithinCeiling(input.skip, ctx);
-    const { search, searchNotice } = prepareSearch('tobacco/problem', input.search, ctx);
-    const size = resolvePageSize(input.limit, 'tobacco/problem', ctx);
-    const query: CursorQuery = {
+  handler(input, ctx) {
+    return runSearchPage(input, ctx, {
       endpoint: 'tobacco/problem',
-      search,
-      sort: sortOrNewest(input, NEWEST_FIRST),
-    };
-    const searchAfter = resolveCursor(input, query, ctx);
-
-    const noMatch = () =>
-      `No tobacco problem reports matched${search ? ` search: ${codeLiteral(search)}` : ''}. Try broader filters — use tobacco_products, reported_health_problems, or nonuser_affected fields. ${formatFieldHint('tobacco/problem')}`;
-
-    const projection = recordProjection(input.fields, IDENTITY_KEYS);
-    const canvas = getCanvas();
-    const staging = input.stage || input.canvas_id !== undefined;
-    if (staging && !canvas) {
-      throw ctx.fail('canvas_disabled', CANVAS_DISABLED_MESSAGE);
-    }
-
-    if (canvas && staging) {
-      const spill = await spillSearch({
-        endpoint: query.endpoint,
-        search: query.search,
-        sort: query.sort,
-        canvasId: input.canvas_id,
-        schema: TOBACCO_REPORTS_CANVAS_SCHEMA,
-        limit: size.limit,
-        skip: input.skip,
-        projection,
-        ctx,
-      });
-      const staged = canvasResult(spill);
-      enrichSearchPage(ctx, {
-        blankSearch: hasBlankSearch(input),
-        searchNotice,
-        query,
-        page: staged,
-        size,
-        noMatch,
-        spill,
-      });
-      return staged;
-    }
-
-    const svc = getOpenFdaService();
-    const response = await svc.query(
-      query.endpoint,
-      {
-        search: query.search,
-        sort: query.sort,
-        limit: size.limit,
-        skip: input.skip,
-        searchAfter,
-      },
-      ctx,
-    );
-
-    const page = {
-      ...inlinePage(response, size.limit, projection),
-      ...nextCursorField(response, query),
-    };
-
-    ctx.log.info('Tobacco problem report search completed', {
-      total: response.meta.total,
-      returned: page.results.length,
+      identityKeys: IDENTITY_KEYS,
+      newest: NEWEST_FIRST,
+      schema: TOBACCO_REPORTS_CANVAS_SCHEMA,
+      noMatch: (search) =>
+        `No tobacco problem reports matched${search ? ` search: ${codeLiteral(search)}` : ''}. Try broader filters — use tobacco_products, reported_health_problems, or nonuser_affected fields. ${formatFieldHint('tobacco/problem')}`,
+      completed: 'Tobacco problem report search completed',
     });
-
-    enrichSearchPage(ctx, {
-      blankSearch: hasBlankSearch(input),
-      searchNotice,
-      query,
-      page,
-      size,
-      noMatch,
-      response,
-      searchAfter,
-    });
-    return page;
   },
 
   format: (result) => {

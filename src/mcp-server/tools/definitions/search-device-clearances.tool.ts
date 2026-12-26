@@ -11,8 +11,6 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { sortOrNewest } from '@/mcp-server/tools/default-sort.js';
 import { DEVICE_CLASSES, SUBMISSION_TYPES } from '@/mcp-server/tools/device-codes.js';
 import { codeLabel } from '@/mcp-server/tools/drug-event-codes.js';
 import { formatFieldHint } from '@/mcp-server/tools/field-catalog.js';
@@ -23,63 +21,33 @@ import {
   recordLine,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
+import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
-  type CursorQuery,
-  cursorInput,
-  cursorOutputShape,
-  invalidCursorError,
-  nextCursorField,
-  resolveCursor,
-} from '@/mcp-server/tools/pagination-cursor.js';
-import {
-  assertSkipWithinCeiling,
   fieldSelection,
   fieldsDescription,
-  hasBlankSearch,
   limitAboveCapError,
-  notSortableError,
   optionalSortExpression,
   type PageKind,
   pageLimitBy,
   pageMetaOutput,
-  paginationLimitReachedError,
-  queryTooLongError,
-  rateLimitedError,
-  resolvePageSize,
   searchNoticeField,
   skipInput,
   sortDescription,
-  upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
-import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
-import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
+import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
-  malformedSearchError,
-  optionalSearchInput,
-  prepareSearch,
-  SEARCH_SYNTAX_NOTE,
-} from '@/mcp-server/tools/search-expression.js';
-import { getCanvas } from '@/services/canvas/canvas-accessor.js';
-import {
-  CANVAS_DISABLED_MESSAGE,
-  canvasCapacityExhaustedError,
-  canvasDisabledError,
   canvasIdInput,
-  canvasNotFoundError,
   canvasOutputShape,
-  canvasResult,
   STAGING_WORKFLOW,
-  spillSearch,
   stageInput,
   varcharColumns,
 } from '@/services/openfda/canvas-spill.js';
-import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { inlinePage, oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
+import { oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
 import {
   includeDescription,
   LEFT_OUT_NOTICE_TOPIC,
   omissionOutputShape,
-  pageProjection,
   projectionOutputShape,
 } from '@/services/openfda/record-projection.js';
 
@@ -302,117 +270,19 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
     notice: searchNoticeField([LEFT_OUT_NOTICE_TOPIC]),
   },
 
-  errors: [
-    limitAboveCapError,
-    canvasDisabledError,
-    canvasNotFoundError,
-    canvasCapacityExhaustedError,
-    rateLimitedError,
-    upstreamError,
-    queryTooLongError,
-    malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases).',
-      thrownBy: 'service',
-    },
-    paginationLimitReachedError,
-    invalidCursorError,
-    notSortableError,
-  ],
+  errors: [limitAboveCapError, ...searchPageErrors],
 
-  async handler(input, ctx) {
-    assertSkipWithinCeiling(input.skip, ctx);
-
-    const pathway = PATHWAYS[input.pathway];
-    const { search, searchNotice } = prepareSearch(pathway.endpoint, input.search, ctx);
-    const size = resolvePageSize(input.limit, pathway.endpoint, ctx);
-    const query: CursorQuery = {
-      endpoint: pathway.endpoint,
-      search,
-      sort:
-        pathway.newestFirst === undefined ? input.sort : sortOrNewest(input, pathway.newestFirst),
-    };
-    const searchAfter = resolveCursor(input, query, ctx);
-
-    const noMatch = () => `${pathway.emptyHint} ${formatFieldHint(pathway.endpoint)}`;
-
-    const projection = pageProjection(pathway.endpoint, pathway.identityKeys, {
-      fields: input.fields,
-      include: input.include,
-      searched: search ? fieldPathsNamed(search) : undefined,
+  handler(input, ctx) {
+    const { emptyHint, endpoint, identityKeys, newestFirst, schema } = PATHWAYS[input.pathway];
+    return runSearchPage(input, ctx, {
+      endpoint,
+      identityKeys,
+      newest: newestFirst,
+      schema,
+      noMatch: () => `${emptyHint} ${formatFieldHint(endpoint)}`,
+      completed: 'Device clearance search completed',
+      logFields: () => ({ pathway: input.pathway }),
     });
-    const canvas = getCanvas();
-    const staging = input.stage || input.canvas_id !== undefined;
-    if (staging && !canvas) {
-      throw ctx.fail('canvas_disabled', CANVAS_DISABLED_MESSAGE);
-    }
-
-    if (canvas && staging) {
-      const spill = await spillSearch({
-        endpoint: query.endpoint,
-        search: query.search,
-        sort: query.sort,
-        canvasId: input.canvas_id,
-        schema: pathway.schema,
-        limit: size.limit,
-        skip: input.skip,
-        projection,
-        ctx,
-      });
-      const staged = canvasResult(spill);
-      enrichSearchPage(ctx, {
-        blankSearch: hasBlankSearch(input),
-        include: input.include,
-        searchNotice,
-        query,
-        page: staged,
-        size,
-        noMatch,
-        spill,
-      });
-      return staged;
-    }
-
-    const service = getOpenFdaService();
-    const response = await service.query(
-      query.endpoint,
-      {
-        search: query.search,
-        sort: query.sort,
-        limit: size.limit,
-        skip: input.skip,
-        searchAfter,
-      },
-      ctx,
-    );
-
-    const page = {
-      ...inlinePage(response, size.limit, projection),
-      ...nextCursorField(response, query),
-    };
-
-    ctx.log.info('Device clearance search completed', {
-      pathway: input.pathway,
-      total: response.meta.total,
-      returned: page.results.length,
-    });
-
-    enrichSearchPage(ctx, {
-      blankSearch: hasBlankSearch(input),
-      include: input.include,
-      searchNotice,
-      query,
-      page,
-      size,
-      noMatch,
-      response,
-      searchAfter,
-    });
-    return page;
   },
 
   format: (result) => {

@@ -625,7 +625,36 @@ describe('openfda_lookup_ndc', () => {
       );
     });
 
-    it('leaves drug/ndc fields-projected output unchanged with only product_ndc as identity (#126)', async () => {
+    it('tells two listings of one product NDC apart on a fields-projected page', async () => {
+      const listings = [
+        '41701-013_00a228cb-fa46-4baf-9784-f59bcbf8ae4d',
+        '41701-013_16b7bd6b-3958-49c0-bbef-90d390fc470a',
+      ];
+      mockQuery.mockResolvedValue({
+        meta: { total: 2, skip: 0, limit: 25, lastUpdated: '2026-12-25' },
+        results: listings.map((product_id) => ({
+          product_ndc: '41701-013',
+          product_id,
+          labeler_name: 'Piramal Pharma Limited',
+        })),
+      });
+
+      const result = await runToolContract(lookupNdcTool, {
+        search: 'product_ndc:"41701-013"',
+        fields: ['labeler_name'],
+      });
+
+      expect((result.structuredContent as { results: unknown[] }).results).toEqual(
+        listings.map((product_id) => ({
+          product_ndc: '41701-013',
+          product_id,
+          labeler_name: 'Piramal Pharma Limited',
+        })),
+      );
+      for (const id of listings) expect(textOfCall(result)).toContain(id);
+    });
+
+    it('heads a fields-projected drug/ndc record by product_ndc and keeps its product_id (#126)', async () => {
       mockQuery.mockResolvedValue({
         meta: { total: 1, skip: 0, limit: 25, lastUpdated: '2026-12-04' },
         results: [{ ...ELIQUIS }],
@@ -637,9 +666,16 @@ describe('openfda_lookup_ndc', () => {
       });
 
       expect((result.structuredContent as { results: unknown[] }).results).toEqual([
-        { product_ndc: '50090-1436', brand_name: 'ELIQUIS' },
+        {
+          product_ndc: '50090-1436',
+          product_id: '50090-1436_76e8efee-ea1e-460e-8027-443facf02ee9',
+          brand_name: 'ELIQUIS',
+        },
       ]);
-      expect(textOfCall(result)).toContain('### product_ndc: 50090-1436\n**Brand name:** ELIQUIS');
+      const text = textOfCall(result);
+      expect(text).toContain('### product_ndc: 50090-1436\n');
+      expect(text).toContain('**Brand name:** ELIQUIS');
+      expect(text).toContain('**Product id:** 50090-1436_76e8efee-ea1e-460e-8027-443facf02ee9');
     });
 
     it('names the spelling each NSDE field takes on an empty NSDE page, never the drug/ndc route', async () => {

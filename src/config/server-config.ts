@@ -52,7 +52,9 @@ const ServerConfigSchema = z.object({
     .number()
     .min(0)
     .default(21_600_000)
-    .describe('Wall-clock budget for one scheduled refresh subprocess before it is aborted'),
+    .describe(
+      'Time allowed to harvest one mirrored dataset, scheduled or from the CLI, before it is aborted',
+    ),
   mirrorBaseUrl: z
     .string()
     .default('https://api.fda.gov')

@@ -6,71 +6,42 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { sortOrNewest } from '@/mcp-server/tools/default-sort.js';
 import { formatFieldHint } from '@/mcp-server/tools/field-catalog.js';
 import {
   codeLiteral,
   emptyPageBody,
   formatRemainingFields,
+  listBlock,
   projectedRecordLines,
   recordItem,
   recordLine,
   renderValue,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
+import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
-  type CursorQuery,
-  cursorInput,
-  cursorOutputShape,
-  invalidCursorError,
-  nextCursorField,
-  resolveCursor,
-} from '@/mcp-server/tools/pagination-cursor.js';
-import {
-  assertSkipWithinCeiling,
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
-  hasBlankSearch,
-  notSortableError,
   optionalSortExpression,
   pageLimit,
   pageMetaOutput,
-  paginationLimitReachedError,
-  queryTooLongError,
-  rateLimitedError,
-  resolvePageSize,
   searchNoticeField,
   skipInput,
   sortDescription,
-  upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
-import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
+import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
-  malformedSearchError,
-  optionalSearchInput,
-  prepareSearch,
-  SEARCH_SYNTAX_NOTE,
-} from '@/mcp-server/tools/search-expression.js';
-import { getCanvas } from '@/services/canvas/canvas-accessor.js';
-import {
-  CANVAS_DISABLED_MESSAGE,
-  canvasCapacityExhaustedError,
-  canvasDisabledError,
   canvasIdInput,
-  canvasNotFoundError,
   canvasOutputShape,
-  canvasResult,
   STAGING_WORKFLOW,
-  spillSearch,
   stageInput,
   varcharColumns,
 } from '@/services/openfda/canvas-spill.js';
-import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { inlinePage, oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
-import { projectionOutputShape, recordProjection } from '@/services/openfda/record-projection.js';
+import { oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
+import { projectionOutputShape } from '@/services/openfda/record-projection.js';
 
 /**
  * Keys that tell one record apart, kept on every `fields`-projected record:
@@ -96,8 +67,8 @@ const MASKED_FIELD_GUIDANCE = `drug.brand_name and drug.manufacturer.name hold o
  * Canvas table projection for veterinary adverse event records: one column per
  * top-level field the endpoint returns (verified live), fixed so every staging
  * of this endpoint unions with another. Scalars are VARCHAR (CAST in SQL for
- * math); objects and arrays are JSON columns. All nullable. The 0.10.0 columns
- * keep their positions and the later ones follow them.
+ * math); objects and arrays are JSON columns. All nullable. A new
+ * column goes at the end of its group, so the ones before it keep their order.
  */
 const ANIMAL_EVENTS_CANVAS_SCHEMA: ColumnSchema[] = [
   ...varcharColumns([
@@ -169,111 +140,23 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
     notice: searchNoticeField([CONJOINED_ARRAY_NOTICE_TOPIC]),
   },
 
-  errors: [
-    canvasDisabledError,
-    canvasNotFoundError,
-    canvasCapacityExhaustedError,
-    rateLimitedError,
-    upstreamError,
-    queryTooLongError,
-    malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases).',
-      thrownBy: 'service',
-    },
-    paginationLimitReachedError,
-    invalidCursorError,
-    notSortableError,
-  ],
+  errors: searchPageErrors,
 
-  async handler(input, ctx) {
-    assertSkipWithinCeiling(input.skip, ctx);
-    const { search, searchNotice } = prepareSearch('animalandveterinary/event', input.search, ctx);
-    const size = resolvePageSize(input.limit, 'animalandveterinary/event', ctx);
-    const query: CursorQuery = {
+  handler(input, ctx) {
+    return runSearchPage(input, ctx, {
       endpoint: 'animalandveterinary/event',
-      search,
-      sort: sortOrNewest(input, NEWEST_FIRST),
-    };
-    const searchAfter = resolveCursor(input, query, ctx);
-
-    const named = search ? fieldPathsNamed(search) : [];
-    const maskedFieldNote = MASKED_FIELDS.some((field) => named.includes(field))
-      ? ` ${MASKED_FIELD_GUIDANCE}`
-      : '';
-    const noMatch = () =>
-      `No animal adverse event reports matched${search ? ` search: ${codeLiteral(search)}` : ''}. Try broader filters — use animal.species, drug.active_ingredients.name, or reaction.veddra_term_name fields.${maskedFieldNote} ${formatFieldHint('animalandveterinary/event')}`;
-
-    const projection = recordProjection(input.fields, IDENTITY_KEYS);
-    const canvas = getCanvas();
-    const staging = input.stage || input.canvas_id !== undefined;
-    if (staging && !canvas) {
-      throw ctx.fail('canvas_disabled', CANVAS_DISABLED_MESSAGE);
-    }
-
-    if (canvas && staging) {
-      const spill = await spillSearch({
-        endpoint: query.endpoint,
-        search: query.search,
-        sort: query.sort,
-        canvasId: input.canvas_id,
-        schema: ANIMAL_EVENTS_CANVAS_SCHEMA,
-        limit: size.limit,
-        skip: input.skip,
-        projection,
-        ctx,
-      });
-      const staged = canvasResult(spill);
-      enrichSearchPage(ctx, {
-        blankSearch: hasBlankSearch(input),
-        searchNotice,
-        query,
-        page: staged,
-        size,
-        noMatch,
-        spill,
-      });
-      return staged;
-    }
-
-    const svc = getOpenFdaService();
-    const response = await svc.query(
-      query.endpoint,
-      {
-        search: query.search,
-        sort: query.sort,
-        limit: size.limit,
-        skip: input.skip,
-        searchAfter,
+      identityKeys: IDENTITY_KEYS,
+      newest: NEWEST_FIRST,
+      schema: ANIMAL_EVENTS_CANVAS_SCHEMA,
+      noMatch: (search) => {
+        const named = search ? fieldPathsNamed(search) : [];
+        const maskedFieldNote = MASKED_FIELDS.some((field) => named.includes(field))
+          ? ` ${MASKED_FIELD_GUIDANCE}`
+          : '';
+        return `No animal adverse event reports matched${search ? ` search: ${codeLiteral(search)}` : ''}. Try broader filters — use animal.species, drug.active_ingredients.name, or reaction.veddra_term_name fields.${maskedFieldNote} ${formatFieldHint('animalandveterinary/event')}`;
       },
-      ctx,
-    );
-
-    const page = {
-      ...inlinePage(response, size.limit, projection),
-      ...nextCursorField(response, query),
-    };
-
-    ctx.log.info('Animal adverse event search completed', {
-      total: response.meta.total,
-      returned: page.results.length,
+      completed: 'Animal adverse event search completed',
     });
-
-    enrichSearchPage(ctx, {
-      blankSearch: hasBlankSearch(input),
-      searchNotice,
-      query,
-      page,
-      size,
-      noMatch,
-      response,
-      searchAfter,
-    });
-    return page;
   },
 
   format: (result) => {
@@ -325,18 +208,15 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
         lines.push(...formatRemainingFields(animal, new Set(['species', 'gender'])));
       }
 
-      // Reactions
-      const reactions = (r.reaction as Record<string, unknown>[] | undefined) ?? [];
-      if (reactions.length > 0) {
-        const reactionNames = reactions
-          .map((rx) => rx.veddra_term_name)
-          .filter(Boolean)
-          .join(', ');
-        if (reactionNames) lines.push(recordLine`**Reactions:** ${reactionNames}`);
-        for (const rx of reactions) {
-          lines.push(...formatRemainingFields(rx, new Set(['veddra_term_name'])));
-        }
-      }
+      // Each reaction's animal count, accuracy, and VeDDRA code and version follow its own item.
+      lines.push(
+        ...listBlock(
+          'Reactions',
+          (r.reaction as Record<string, unknown>[] | undefined) ?? [],
+          (rx) => [rx.veddra_term_name || 'Unknown'],
+          ['veddra_term_name'],
+        ),
+      );
 
       // Drugs
       const drugs = (r.drug as Record<string, unknown>[] | undefined) ?? [];
@@ -388,18 +268,15 @@ export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
         lines.push('');
       }
 
-      // Outcomes
-      const outcomes = (r.outcome as Record<string, unknown>[] | undefined) ?? [];
-      if (outcomes.length > 0) {
-        const outcomeStatuses = outcomes
-          .map((o) => o.medical_status)
-          .filter(Boolean)
-          .join(', ');
-        if (outcomeStatuses) lines.push(recordLine`**Outcome:** ${outcomeStatuses}`);
-        for (const o of outcomes) {
-          lines.push(...formatRemainingFields(o, new Set(['medical_status'])));
-        }
-      }
+      // One status per group of animals, so each keeps its own count.
+      lines.push(
+        ...listBlock(
+          'Outcomes',
+          (r.outcome as Record<string, unknown>[] | undefined) ?? [],
+          (o) => [o.medical_status || 'Unknown'],
+          ['medical_status'],
+        ),
+      );
 
       // Reporter and type
       if (r.primary_reporter) lines.push(recordLine`**Reporter:** ${r.primary_reporter}`);

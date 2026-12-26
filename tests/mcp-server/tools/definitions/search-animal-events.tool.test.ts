@@ -333,10 +333,12 @@ describe('openfda_search_animal_events', () => {
     );
 
     const items = [...renderCommonMark(text).matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => m[1]);
-    expect(items).toHaveLength(2);
+    expect(items).toHaveLength(3);
     expect(items[0]).toContain('Lot number:</strong> L1');
     expect(items[1]).toContain('Lot number:</strong> L2');
-    for (const label of ['Outcome', 'Reporter', 'Type', 'Origin', 'Animals', 'Receiver']) {
+    expect(items[2]).toContain('Recovered/Normal');
+    expect(items[2]).toContain('Number of animals affected:</strong> 1');
+    for (const label of ['Outcomes', 'Reporter', 'Type', 'Origin', 'Animals', 'Receiver']) {
       expect(items.join('\n')).not.toContain(`${label}:</strong>`);
       expect(text).toContain(`**${label}:**`);
     }
@@ -369,9 +371,10 @@ describe('openfda_search_animal_events', () => {
     expect(lines).toContain('**Animal:** Dog - forged, Beagle > forged');
     expect(lines).toContain('  \\# forged | Intact - item');
     expect(lines).toContain('**Reproductive status:** Intact - item');
-    expect(lines).toContain('**Reactions:** Vomiting ### forged, Lethargy');
     expect(lines.filter((line) => /^(?:#|>|- )/.test(line.trimStart()))).toEqual([
       '### Report AER-LINES',
+      '- Vomiting ### forged',
+      '- Lethargy',
     ]);
   });
 
@@ -402,7 +405,46 @@ describe('openfda_search_animal_events', () => {
     expect(lines).toContain('**Animal:** Cat, Domestic Shorthair');
     expect(lines).toContain('  Female | Neutered | age 4 Year');
     expect(lines).toContain('**Reproductive status:** Neutered');
-    expect(lines).toContain('**Reactions:** Emesis, Anorexia');
+    expect(lines).toContain('- Emesis');
+    expect(lines).toContain('- Anorexia');
+  });
+
+  // Counts belong to one reaction or outcome: USA-USFDACVM-2012-US-013160 has 3 recovered and 4 died.
+  it('keeps each reaction and outcome with its own fields', async () => {
+    mockQuery.mockResolvedValue({
+      meta: { total: 1, skip: 0, limit: 1, lastUpdated: '2026-10-05' },
+      results: [
+        {
+          unique_aer_id_number: 'AER-COUNTS',
+          reaction: [
+            { veddra_term_name: 'Bradycardia' },
+            { veddra_term_name: 'Myoclonus', number_of_animals_affected: '2' },
+          ],
+          outcome: [
+            { medical_status: 'Recovered/Normal', number_of_animals_affected: '3' },
+            { medical_status: 'Died', number_of_animals_affected: '4' },
+          ],
+        },
+      ],
+    });
+
+    const result = await runToolContract(searchAnimalEventsTool, { limit: 1 });
+
+    expect(textOf(result.content as never)).toContain(
+      [
+        '**Reactions:**',
+        '- Bradycardia',
+        '- Myoclonus',
+        '**Number of animals affected:** 2',
+        '',
+        '**Outcomes:**',
+        '- Recovered/Normal',
+        '**Number of animals affected:** 3',
+        '- Died',
+        '**Number of animals affected:** 4',
+        '',
+      ].join('\n'),
+    );
   });
 
   // #65 — openFDA masks every veterinary brand and manufacturer name as `MSK`
@@ -735,7 +777,7 @@ describe('openfda_search_animal_events', () => {
       };
     };
     const RECORD_LINES =
-      '### Report AER-100\n**Received:** 20260115 | **Serious:** Yes\n**Reactions:** Vomiting\n**Drugs:**\n- Fluralaner (via Oral)\n**Dosage form:** Tablet\n**Active ingredients:** [{"name":"Fluralaner"}]\n\n**Serious ae:** true\n';
+      '### Report AER-100\n**Received:** 20260115 | **Serious:** Yes\n**Reactions:**\n- Vomiting\n\n**Drugs:**\n- Fluralaner (via Oral)\n**Dosage form:** Tablet\n**Active ingredients:** [{"name":"Fluralaner"}]\n\n**Serious ae:** true\n';
     const HEADER =
       '**2 total results** (returned: 1, skip: 0, limit: 5) | Data updated: 2026-11-20\n\n';
     const STAGED_NOTICE =

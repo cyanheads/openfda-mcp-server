@@ -9,7 +9,6 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatFieldHint } from '@/mcp-server/tools/field-catalog.js';
 import {
   codeLiteral,
@@ -20,64 +19,39 @@ import {
   recordLine,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
+import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
-  type CursorQuery,
-  cursorInput,
-  cursorOutputShape,
-  invalidCursorError,
-  nextCursorField,
-  resolveCursor,
-} from '@/mcp-server/tools/pagination-cursor.js';
-import {
-  assertSkipWithinCeiling,
   blankAsUnset,
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
-  notSortableError,
   optionalSortExpression,
   pageLimit,
   pageMetaOutput,
-  paginationLimitReachedError,
-  queryTooLongError,
-  rateLimitedError,
-  resolvePageSize,
   searchNoticeField,
   skipInput,
   sortDescription,
-  upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
-import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
+import { SEARCH_SYNTAX_NOTE, searchInput } from '@/mcp-server/tools/search-expression.js';
+import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
-  malformedSearchError,
-  prepareSearch,
-  SEARCH_SYNTAX_NOTE,
-  searchInput,
-} from '@/mcp-server/tools/search-expression.js';
-import { getCanvas } from '@/services/canvas/canvas-accessor.js';
-import {
-  CANVAS_DISABLED_MESSAGE,
-  canvasCapacityExhaustedError,
-  canvasDisabledError,
   canvasIdInput,
-  canvasNotFoundError,
   canvasOutputShape,
-  canvasResult,
   STAGING_WORKFLOW,
-  spillSearch,
   stageInput,
   varcharColumns,
 } from '@/services/openfda/canvas-spill.js';
-import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { inlinePage, oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
-import { projectionOutputShape, recordProjection } from '@/services/openfda/record-projection.js';
+import { oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
+import { projectionOutputShape } from '@/services/openfda/record-projection.js';
 
 /**
  * Keys that tell one record apart, kept on every `fields`-projected record:
- * `product_ndc` on an NDC Directory record, `package_ndc11` and `package_ndc`
- * on an NSDE row (rare BLA rows carry `package_ndc` without `package_ndc11`).
+ * `product_ndc` and `product_id` on an NDC Directory record, since one product
+ * NDC can be listed many times (`41701-013` in 35 records, 2026-12-25), and
+ * `package_ndc11` and `package_ndc` on an NSDE row (rare BLA rows carry
+ * `package_ndc` without `package_ndc11`).
  */
-const IDENTITY_KEYS = ['product_ndc', 'package_ndc11', 'package_ndc'] as const;
+const IDENTITY_KEYS = ['product_ndc', 'product_id', 'package_ndc11', 'package_ndc'] as const;
 
 /**
  * Canvas table projection for NDC directory records: every top-level field
@@ -206,7 +180,7 @@ function nsdeRecordLines(r: Record<string, unknown>): string[] {
 }
 
 export const lookupNdcTool = tool('openfda_lookup_ndc', {
-  description: `Look up drugs in the NDC (National Drug Code) Directory. Identify drug products by NDC code, find active ingredients, packaging details, or manufacturer info. Set dataset to nsde to resolve an 11-digit NDC or a package whose marketing ended. Pair with openfda_get_drug_label using the returned brand_name or set_id to read the package insert.${STAGING_WORKFLOW}`,
+  description: `Look up drugs in the NDC (National Drug Code) Directory. Identify drug products by NDC code, find active ingredients, packaging details, or manufacturer info. Set dataset to nsde to resolve an 11-digit NDC or a package whose marketing ended. Pair with openfda_get_drug_label using the returned openfda.spl_set_id (as set_id) or brand_name to read the package insert.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
 
   input: z.object({
@@ -256,90 +230,22 @@ export const lookupNdcTool = tool('openfda_lookup_ndc', {
     ]),
   },
 
-  errors: [
-    canvasDisabledError,
-    canvasNotFoundError,
-    canvasCapacityExhaustedError,
-    rateLimitedError,
-    upstreamError,
-    queryTooLongError,
-    malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases).',
-      thrownBy: 'service',
-    },
-    paginationLimitReachedError,
-    invalidCursorError,
-    notSortableError,
-  ],
+  errors: searchPageErrors,
 
-  async handler(input, ctx) {
-    assertSkipWithinCeiling(input.skip, ctx);
+  handler(input, ctx) {
     const { endpoint, schema } = DATASETS[input.dataset];
-    const { search, searchNotice } = prepareSearch(endpoint, input.search, ctx);
-    const size = resolvePageSize(input.limit, endpoint, ctx);
-    const query: CursorQuery = { endpoint, search, sort: input.sort };
-    const searchAfter = resolveCursor(input, query, ctx);
-    const noMatch = () =>
-      input.dataset === 'nsde'
-        ? NSDE_MISS
-        : `No NDC records matched the query. ${nsdeRoute(search) ?? 'Try broadening the search — use brand_name, generic_name, or active_ingredients.name fields.'} ${formatFieldHint('drug/ndc')}`;
-
-    const projection = recordProjection(input.fields, IDENTITY_KEYS);
-    const canvas = getCanvas();
-    const staging = input.stage || input.canvas_id !== undefined;
-    if (staging && !canvas) {
-      throw ctx.fail('canvas_disabled', CANVAS_DISABLED_MESSAGE);
-    }
-
-    if (canvas && staging) {
-      const spill = await spillSearch({
-        endpoint: query.endpoint,
-        search: query.search,
-        sort: query.sort,
-        canvasId: input.canvas_id,
-        schema,
-        limit: size.limit,
-        skip: input.skip,
-        projection,
-        ctx,
-      });
-      const staged = canvasResult(spill);
-      enrichSearchPage(ctx, { searchNotice, query, page: staged, size, noMatch, spill });
-      return staged;
-    }
-
-    const service = getOpenFdaService();
-    const response = await service.query(
-      query.endpoint,
-      {
-        search: query.search,
-        sort: query.sort,
-        limit: size.limit,
-        skip: input.skip,
-        searchAfter,
-      },
-      ctx,
-    );
-
-    const page = {
-      ...inlinePage(response, size.limit, projection),
-      ...nextCursorField(response, query),
-    };
-
-    ctx.log.info('NDC lookup completed', {
+    return runSearchPage(input, ctx, {
       endpoint,
-      search,
-      total: response.meta.total,
-      returned: page.results.length,
+      identityKeys: IDENTITY_KEYS,
+      schema,
+      // `search` is required here, so the default only narrows the type.
+      noMatch: (search = input.search) =>
+        input.dataset === 'nsde'
+          ? NSDE_MISS
+          : `No NDC records matched the query. ${nsdeRoute(search) ?? 'Try broadening the search — use brand_name, generic_name, or active_ingredients.name fields.'} ${formatFieldHint('drug/ndc')}`,
+      completed: 'NDC lookup completed',
+      logFields: (search) => ({ endpoint, search }),
     });
-
-    enrichSearchPage(ctx, { searchNotice, query, page, size, noMatch, response, searchAfter });
-    return page;
   },
 
   format: (result) => {

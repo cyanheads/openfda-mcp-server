@@ -6,8 +6,6 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { sortOrNewest } from '@/mcp-server/tools/default-sort.js';
 import { formatFieldHint } from '@/mcp-server/tools/field-catalog.js';
 import {
   codeLiteral,
@@ -17,62 +15,37 @@ import {
   recordLine,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
+import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
-  type CursorQuery,
-  cursorInput,
-  cursorOutputShape,
-  invalidCursorError,
-  nextCursorField,
-  resolveCursor,
-} from '@/mcp-server/tools/pagination-cursor.js';
-import {
-  assertSkipWithinCeiling,
   fieldSelection,
   fieldsDescription,
-  hasBlankSearch,
-  notSortableError,
   optionalSortExpression,
   pageLimit,
   pageMetaOutput,
-  paginationLimitReachedError,
-  queryTooLongError,
-  rateLimitedError,
-  resolvePageSize,
   searchNoticeField,
   skipInput,
   sortDescription,
-  upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
-import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
+import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
-  malformedSearchError,
-  optionalSearchInput,
-  prepareSearch,
-  SEARCH_SYNTAX_NOTE,
-} from '@/mcp-server/tools/search-expression.js';
-import { getCanvas } from '@/services/canvas/canvas-accessor.js';
-import {
-  CANVAS_DISABLED_MESSAGE,
-  canvasCapacityExhaustedError,
-  canvasDisabledError,
   canvasIdInput,
-  canvasNotFoundError,
   canvasOutputShape,
-  canvasResult,
   STAGING_WORKFLOW,
-  spillSearch,
   stageInput,
   varcharColumns,
 } from '@/services/openfda/canvas-spill.js';
-import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { inlinePage, oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
-import { projectionOutputShape, recordProjection } from '@/services/openfda/record-projection.js';
+import { oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
+import { projectionOutputShape } from '@/services/openfda/record-projection.js';
 
 /**
- * Keys that tell one record apart, kept on every `fields`-projected record:
- * `package_ndc`.
+ * Keys that tell one record apart, kept on every `fields`-projected record. A
+ * package can have two records, one per posting or per name it is sold under, so
+ * `package_ndc` alone would leave a `Current` and a `To Be Discontinued` record
+ * alike (29 of 1,579 packages; the three keys together separate all but one
+ * pair, 2026-12-25).
  */
-const IDENTITY_KEYS = ['package_ndc'] as const;
+const IDENTITY_KEYS = ['package_ndc', 'initial_posting_date', 'presentation'] as const;
 
 /**
  * The sort a bare browse sends: the most recently updated record first. Every
@@ -116,7 +89,7 @@ const DRUG_SHORTAGES_CANVAS_SCHEMA: ColumnSchema[] = [
 ];
 
 export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
-  description: `Search FDA drug shortage records. Returns per-product shortage status, availability, therapeutic category, dosage form, manufacturer, and dates. Use to check whether a drug is currently in shortage, find all oncology drugs with supply issues, or retrieve the openfda block (brand_name, product_ndc, rxcui) to chain into openfda_get_drug_label or openfda_lookup_ndc.${STAGING_WORKFLOW}`,
+  description: `Search FDA drug shortage records. Returns per-package shortage status, availability, therapeutic category, dosage form, manufacturer, and dates. Use to check whether a drug is currently in shortage, find all oncology drugs with supply issues, or retrieve the openfda block (brand_name, product_ndc, rxcui) to chain into openfda_get_drug_label or openfda_lookup_ndc.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
 
   input: z.object({
@@ -158,108 +131,19 @@ export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
     notice: searchNoticeField(),
   },
 
-  errors: [
-    canvasDisabledError,
-    canvasNotFoundError,
-    canvasCapacityExhaustedError,
-    rateLimitedError,
-    upstreamError,
-    queryTooLongError,
-    malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases). Call openfda_describe_fields({ endpoint: "drug/shortages" }) for valid field paths.',
-      thrownBy: 'service',
-    },
-    paginationLimitReachedError,
-    invalidCursorError,
-    notSortableError,
-  ],
+  errors: searchPageErrors,
 
-  async handler(input, ctx) {
-    assertSkipWithinCeiling(input.skip, ctx);
-    const { search, searchNotice } = prepareSearch('drug/shortages', input.search, ctx);
-    const size = resolvePageSize(input.limit, 'drug/shortages', ctx);
-    const query: CursorQuery = {
+  handler(input, ctx) {
+    return runSearchPage(input, ctx, {
       endpoint: 'drug/shortages',
-      search,
-      sort: sortOrNewest(input, NEWEST_FIRST),
-    };
-    const searchAfter = resolveCursor(input, query, ctx);
-
-    const noMatch = () =>
-      `No drug shortage records matched${search ? ` search: ${codeLiteral(search)}` : ''}. Try broader filters or check field names. ${formatFieldHint('drug/shortages')}`;
-
-    const projection = recordProjection(input.fields, IDENTITY_KEYS);
-    const canvas = getCanvas();
-    const staging = input.stage || input.canvas_id !== undefined;
-    if (staging && !canvas) {
-      throw ctx.fail('canvas_disabled', CANVAS_DISABLED_MESSAGE);
-    }
-
-    if (canvas && staging) {
-      const spill = await spillSearch({
-        endpoint: query.endpoint,
-        search: query.search,
-        sort: query.sort,
-        canvasId: input.canvas_id,
-        schema: DRUG_SHORTAGES_CANVAS_SCHEMA,
-        limit: size.limit,
-        skip: input.skip,
-        projection,
-        ctx,
-      });
-      const staged = canvasResult(spill);
-      enrichSearchPage(ctx, {
-        blankSearch: hasBlankSearch(input),
-        searchNotice,
-        query,
-        page: staged,
-        size,
-        noMatch,
-        spill,
-      });
-      return staged;
-    }
-
-    const svc = getOpenFdaService();
-    const response = await svc.query(
-      query.endpoint,
-      {
-        search: query.search,
-        sort: query.sort,
-        limit: size.limit,
-        skip: input.skip,
-        searchAfter,
-      },
-      ctx,
-    );
-
-    const page = {
-      ...inlinePage(response, size.limit, projection),
-      ...nextCursorField(response, query),
-    };
-
-    ctx.log.info('Drug shortage search completed', {
-      search,
-      total: response.meta.total,
-      returned: page.results.length,
+      identityKeys: IDENTITY_KEYS,
+      newest: NEWEST_FIRST,
+      schema: DRUG_SHORTAGES_CANVAS_SCHEMA,
+      noMatch: (search) =>
+        `No drug shortage records matched${search ? ` search: ${codeLiteral(search)}` : ''}. Try broader filters or check field names. ${formatFieldHint('drug/shortages')}`,
+      completed: 'Drug shortage search completed',
+      logFields: (search) => ({ search }),
     });
-
-    enrichSearchPage(ctx, {
-      blankSearch: hasBlankSearch(input),
-      searchNotice,
-      query,
-      page,
-      size,
-      noMatch,
-      response,
-      searchAfter,
-    });
-    return page;
   },
 
   format: (result) => {

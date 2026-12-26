@@ -11,9 +11,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { ADVERSE_EVENT_SCHEMAS } from '@/mcp-server/tools/adverse-event-canvas-schemas.js';
-import { sortOrNewest } from '@/mcp-server/tools/default-sort.js';
 import {
   ADMINISTRATION_ROUTES,
   type CodeLabelSpec,
@@ -45,62 +43,32 @@ import {
   renderValue,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
+import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
-  type CursorQuery,
-  cursorInput,
-  cursorOutputShape,
-  invalidCursorError,
-  nextCursorField,
-  resolveCursor,
-} from '@/mcp-server/tools/pagination-cursor.js';
-import {
-  assertSkipWithinCeiling,
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
-  hasBlankSearch,
   limitAboveCapError,
-  notSortableError,
   optionalSortExpression,
   pageLimitBy,
   pageMetaOutput,
-  paginationLimitReachedError,
-  queryTooLongError,
-  rateLimitedError,
-  resolvePageSize,
   searchNoticeField,
   skipInput,
   sortDescription,
-  upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
-import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
-import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
+import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
-  malformedSearchError,
-  optionalSearchInput,
-  prepareSearch,
-  SEARCH_SYNTAX_NOTE,
-} from '@/mcp-server/tools/search-expression.js';
-import { getCanvas } from '@/services/canvas/canvas-accessor.js';
-import {
-  CANVAS_DISABLED_MESSAGE,
-  canvasCapacityExhaustedError,
-  canvasDisabledError,
   canvasIdInput,
-  canvasNotFoundError,
   canvasOutputShape,
-  canvasResult,
   STAGING_WORKFLOW,
-  spillSearch,
   stageInput,
 } from '@/services/openfda/canvas-spill.js';
-import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { inlinePage, oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
+import { oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
 import {
   includeDescription,
   LEFT_OUT_NOTICE_TOPIC,
   omissionOutputShape,
-  pageProjection,
   projectionOutputShape,
 } from '@/services/openfda/record-projection.js';
 
@@ -327,116 +295,21 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
     notice: searchNoticeField([LEFT_OUT_NOTICE_TOPIC, CONJOINED_ARRAY_NOTICE_TOPIC]),
   },
 
-  errors: [
-    limitAboveCapError,
-    canvasDisabledError,
-    canvasNotFoundError,
-    canvasCapacityExhaustedError,
-    rateLimitedError,
-    upstreamError,
-    queryTooLongError,
-    malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases).',
-      thrownBy: 'service',
-    },
-    paginationLimitReachedError,
-    invalidCursorError,
-    notSortableError,
-  ],
+  errors: [limitAboveCapError, ...searchPageErrors],
 
-  async handler(input, ctx) {
-    assertSkipWithinCeiling(input.skip, ctx);
-
-    const endpoint = `${input.category}/event` as const;
-    const { search, searchNotice } = prepareSearch(endpoint, input.search, ctx);
-    const size = resolvePageSize(input.limit, endpoint, ctx);
-    const query: CursorQuery = {
+  handler(input, ctx) {
+    const { category } = input;
+    const endpoint = `${category}/event` as const;
+    return runSearchPage(input, ctx, {
       endpoint,
-      search,
-      sort: sortOrNewest(input, NEWEST_FIRST[input.category]),
-    };
-    const searchAfter = resolveCursor(input, query, ctx);
-    const noMatch = () =>
-      `No adverse event reports matched${search ? ` search: ${codeLiteral(search)}` : ''} in ${endpoint}. Try broadening filters or checking field names (for product searches use ${PRODUCT_FIELD_HINT[input.category]}). ${formatFieldHint(endpoint)}`;
-
-    const projection = pageProjection(endpoint, IDENTITY_KEYS, {
-      fields: input.fields,
-      include: input.include,
-      searched: search ? fieldPathsNamed(search) : undefined,
+      identityKeys: IDENTITY_KEYS,
+      newest: NEWEST_FIRST[category],
+      schema: ADVERSE_EVENT_SCHEMAS[category],
+      noMatch: (search) =>
+        `No adverse event reports matched${search ? ` search: ${codeLiteral(search)}` : ''} in ${endpoint}. Try broadening filters or checking field names (for product searches use ${PRODUCT_FIELD_HINT[category]}). ${formatFieldHint(endpoint)}`,
+      completed: 'Adverse event search completed',
+      logFields: () => ({ category }),
     });
-    const canvas = getCanvas();
-    const staging = input.stage || input.canvas_id !== undefined;
-    if (staging && !canvas) {
-      throw ctx.fail('canvas_disabled', CANVAS_DISABLED_MESSAGE);
-    }
-
-    if (canvas && staging) {
-      const spill = await spillSearch({
-        endpoint: query.endpoint,
-        search: query.search,
-        sort: query.sort,
-        canvasId: input.canvas_id,
-        schema: ADVERSE_EVENT_SCHEMAS[input.category],
-        limit: size.limit,
-        skip: input.skip,
-        projection,
-        ctx,
-      });
-      const staged = canvasResult(spill);
-      enrichSearchPage(ctx, {
-        blankSearch: hasBlankSearch(input),
-        include: input.include,
-        searchNotice,
-        query,
-        page: staged,
-        size,
-        noMatch,
-        spill,
-      });
-      return staged;
-    }
-
-    const svc = getOpenFdaService();
-    const response = await svc.query(
-      query.endpoint,
-      {
-        search: query.search,
-        sort: query.sort,
-        limit: size.limit,
-        skip: input.skip,
-        searchAfter,
-      },
-      ctx,
-    );
-
-    const page = {
-      ...inlinePage(response, size.limit, projection),
-      ...nextCursorField(response, query),
-    };
-
-    ctx.log.info('Adverse event search completed', {
-      category: input.category,
-      total: response.meta.total,
-      returned: page.results.length,
-    });
-
-    enrichSearchPage(ctx, {
-      blankSearch: hasBlankSearch(input),
-      include: input.include,
-      searchNotice,
-      query,
-      page,
-      size,
-      noMatch,
-      response,
-      searchAfter,
-    });
-    return page;
   },
 
   format: (result) => {

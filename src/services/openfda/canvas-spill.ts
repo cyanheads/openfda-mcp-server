@@ -14,6 +14,7 @@
  * `skip` ceiling, and a time budget, so a staged call on a large-record
  * endpoint cannot run for minutes. A match whose small records let the byte
  * budget reach past that ceiling is walked by `search_after` instead of `skip`.
+ * A page that fails ends the drain with the rows already read, never the call.
  * `stagedRows` vs `total` discloses how much of the match reached the canvas,
  * and `truncatedBy` names what stopped the drain short of it.
  * @module services/openfda/canvas-spill
@@ -69,9 +70,16 @@ const STAGE_DEADLINE_MS = 50_000;
  * What can stop a staged drain short of the matched set — `truncated_by` on a
  * staged response. `upstream_end` is openFDA serving an empty or short page
  * before the `meta.total` it counted, which none of the drain's own bounds
- * explains.
+ * explains; `upstream_error`, a page request that failed through the service's
+ * retries.
  */
-const STAGING_STOP_CAUSES = ['size_budget', 'row_ceiling', 'time_budget', 'upstream_end'] as const;
+const STAGING_STOP_CAUSES = [
+  'size_budget',
+  'row_ceiling',
+  'time_budget',
+  'upstream_end',
+  'upstream_error',
+] as const;
 export type StagingStopCause = (typeof STAGING_STOP_CAUSES)[number];
 
 const STOP_CAUSE_TEXT = {
@@ -79,6 +87,7 @@ const STOP_CAUSE_TEXT = {
   row_ceiling: `openFDA's ${OPENFDA_MAX_ROWS}-row pagination ceiling`,
   time_budget: 'its time budget',
   upstream_end: 'the last record openFDA served',
+  upstream_error: 'a page request that failed',
 } as const satisfies Record<StagingStopCause, string>;
 
 /** A stop cause as the staging notice and the `content[]` staging line name it, after "stopped at". */
@@ -130,8 +139,8 @@ export const STAGING_WORKFLOW =
 
 /**
  * `canvas_disabled` contract entry shared by every search tool that can stage.
- * Spread into each tool's `errors` array so the reason, code, and recovery stay
- * identical across the surface.
+ * Raised by `runSearchPage` (`search-page.ts`) through the handler's typed
+ * `ctx.fail`, below the handler body, hence `thrownBy: 'service'`.
  */
 export const canvasDisabledError = {
   reason: 'canvas_disabled',
@@ -139,11 +148,8 @@ export const canvasDisabledError = {
   when: 'Staging was requested (stage=true or a canvas_id) but DataCanvas is disabled.',
   recovery:
     'Set CANVAS_PROVIDER_TYPE=duckdb to enable staging, or drop stage/canvas_id to get the inline page.',
+  thrownBy: 'service',
 } as const;
-
-/** Message each handler passes to `ctx.fail('canvas_disabled', …)`, so it reads the same on every staging tool. */
-export const CANVAS_DISABLED_MESSAGE =
-  'Staging requires DataCanvas. Set CANVAS_PROVIDER_TYPE=duckdb, or drop stage/canvas_id for the inline page.';
 
 /** Nullable VARCHAR staged columns, one per name, in the order given. */
 export function varcharColumns(names: readonly string[]): ColumnSchema[] {
@@ -227,6 +233,8 @@ export const canvasOutputShape = {
 export interface OpenFdaSpillResult {
   /** Canvas session id — surface so the agent can query or accumulate. */
   canvasId: string;
+  /** Why the page request that ended the drain failed, set when `truncatedBy` is `upstream_error`. */
+  failedPageReason?: string | undefined;
   /** Dataset `last_updated` date from upstream metadata. */
   lastUpdated: string;
   /** Page size applied to the inline page, as the plain search path reports it. */
@@ -273,7 +281,7 @@ function newTableName(): string {
  * returns, under the same cut and oversized-record disclosure; the drain always
  * starts at offset 0, stages whole records into the table's column projection —
  * left-out paths included — and runs until its byte budget, the row ceiling, its
- * time budget, or the end of the matched set.
+ * time budget, a failed page, or the end of the matched set.
  *
  * The walk is chosen at the probe, since openFDA links a page read at `skip > 0`
  * only by `skip`: when the byte budget and the match both reach past the row
@@ -282,7 +290,11 @@ function newTableName(): string {
  * sort key's missing-value marker (`searchAfterBlocked`), a continuation that
  * fails through the service's retries or answers the page it was linked from, or
  * a page with no link — goes on by `skip` from where it stands, up to the row
- * ceiling. A `skip` page that fails still fails the call, as it always has.
+ * ceiling. A page that fails with no `skip` page left to try ends the drain with
+ * the rows staged so far (`upstream_error`): the caller already has the inline page
+ * and those rows, and failing the call would discard both. The probe and the inline
+ * page, read before the drain starts, do fail the call, as does the caller's own
+ * cancellation.
  */
 export async function spillSearch(opts: {
   endpoint: string;
@@ -365,6 +377,7 @@ export async function spillSearch(opts: {
     sizeRows > OPENFDA_MAX_ROWS && total > OPENFDA_MAX_ROWS ? probe.nextSearchAfter : undefined;
   let rowCap = after === undefined ? Math.min(sizeRows, OPENFDA_MAX_ROWS) : sizeRows;
   let stoppedBy: StagingStopCause | undefined;
+  let failedPageReason: string | undefined;
 
   async function* drain(): AsyncGenerator<Record<string, unknown>> {
     yield* probe.results;
@@ -395,7 +408,8 @@ export async function spillSearch(opts: {
       } catch (error) {
         // The service raises every upstream failure typed; anything else is a bug and crashes.
         if (ctx.signal?.aborted || !(error instanceof McpError)) throw error;
-        const reason = error.data?.reason;
+        // A dropped connection carries no `reason`; its code still says what kind of failure it was.
+        const reason = String(error.data?.reason ?? JsonRpcErrorCode[error.code]);
         if (reason === 'retry_deadline_exceeded') {
           stoppedBy = 'time_budget';
           return;
@@ -403,16 +417,24 @@ export async function spillSearch(opts: {
         /*
          * A continuation that failed through the service's retries — a marker
          * shape the service does not recognize (`query_error`), a 5xx, a rate
-         * limit, a body that is not openFDA JSON — goes on by `skip`: under the
-         * ceiling with the very page a skip walk sends, which fails the call only
-         * where that page fails too; past it, ending the drain with every row
-         * walked, more than a skip walk reaches.
+         * limit, a body that is not openFDA JSON — goes on by `skip` with the very
+         * page a skip walk sends, which ends the drain only where that page fails
+         * too. Past the row ceiling no skip page is left to send, so the failure
+         * ends the drain, with more rows than a skip walk reaches.
          */
-        if (value !== undefined) {
-          pageBySkip(`continuation failed (${String(reason)})`);
+        if (value !== undefined && fetched < OPENFDA_MAX_ROWS) {
+          pageBySkip(`continuation failed (${reason})`);
           continue;
         }
-        throw error;
+        ctx.log.warning('Staging ended on a failed page', {
+          endpoint,
+          position: fetched,
+          reason,
+          error: error.message,
+        });
+        stoppedBy = 'upstream_error';
+        failedPageReason = reason;
+        return;
       }
       // openFDA answered the continuation with the page it was linked from: nothing new to stage.
       if (page.searchAfterBlocked === 'repeated_link') {
@@ -450,6 +472,7 @@ export async function spillSearch(opts: {
 
   return {
     canvasId: instance.canvasId,
+    failedPageReason,
     lastUpdated,
     limit,
     preview,
@@ -467,14 +490,17 @@ export async function spillSearch(opts: {
 
 /**
  * Enrichment notice for a staged search — the canvas pointer, how much of the
- * matched set reached the table, and on a cut, what stopped the drain.
+ * matched set reached the table, and on a cut, what stopped the drain: for a
+ * failed page, why it failed, and that repeating the call can complete the set.
  */
 export function stagingNotice(spill: OpenFdaSpillResult): string {
   if (!spill.spilled) {
     return `Nothing was staged on canvas "${spill.canvasId}" — ${spill.total} records matched.`;
   }
-  const cut = spill.truncatedBy
-    ? ` Staging stopped at ${stagingStopCause(spill.truncatedBy)}, so the table holds the first ${spill.stagedRows} records — narrow the query (filters, date range) for a complete set.${AGGREGATE_ROUTE}`
+  const { failedPageReason, truncatedBy } = spill;
+  const narrow = 'narrow the query (filters, date range)';
+  const cut = truncatedBy
+    ? ` Staging stopped at ${stagingStopCause(truncatedBy)}${failedPageReason ? ` (${failedPageReason})` : ''}, so the table holds the first ${spill.stagedRows} records — ${truncatedBy === 'upstream_error' ? `repeat the call to retry, or ${narrow},` : narrow} for a complete set.${AGGREGATE_ROUTE}`
     : '';
   return `Staged ${spill.stagedRows} of ${spill.total} matched records on canvas table "${spill.tableName}" (canvas_id "${spill.canvasId}"). Call openfda_dataframe_describe for the column names, then openfda_dataframe_query to run SQL over the staged set.${cut}`;
 }

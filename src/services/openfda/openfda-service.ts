@@ -362,84 +362,52 @@ function namesNextRel(params: string): boolean {
   });
 }
 
-/** Tracks which query forms were auto-substituted from the field catalog for a call. */
-interface SubstitutedForms {
-  count?: boolean;
-  sortKeys?: ReadonlySet<string>;
+/** The query forms a call had rewritten from the field catalog, as its response reports them. */
+type RewrittenForms = Pick<OpenFdaResponse, 'rewrittenCount' | 'rewrittenSort'>;
+
+/** A cataloged `wrong_form` `count` as the form openFDA aggregates, or `undefined` when it goes out as given. */
+function rewriteCount(endpoint: string, count: string): RewrittenForms['rewrittenCount'] {
+  const verdict = countVerdict(endpoint, count);
+  return verdict.kind === 'wrong_form' ? { from: count, to: verdict.use } : undefined;
+}
+
+/**
+ * A `sort` with each cataloged `wrong_form` key in the form openFDA sorts, key
+ * order and directions kept, or `undefined` when it goes out as given.
+ */
+function rewriteSort(endpoint: string, sort: string): RewrittenForms['rewrittenSort'] {
+  const rewrittenKeys = new Set<string>();
+  const segments = sort.split(',').map((segment) => {
+    const [field = '', direction] = segment.trim().split(':');
+    const verdict = sortVerdict(endpoint, field);
+    if (verdict.kind !== 'wrong_form') return segment.trim();
+    rewrittenKeys.add(verdict.use);
+    return direction === undefined ? verdict.use : `${verdict.use}:${direction}`;
+  });
+  if (rewrittenKeys.size === 0) return;
+  return { from: sort, to: segments.join(','), rewrittenKeys: [...rewrittenKeys] };
 }
 
 /**
  * Rewrite cataloged `wrong_form` `count` and `sort` expressions to their
- * verified bare or `.exact` form before sending any request, preserving sort
- * key order and `:asc`/`:desc` directions. Uncataloged, `both`, already-valid,
- * and `none` expressions pass through untouched.
+ * verified bare or `.exact` form before sending any request. Uncataloged,
+ * `both`, already-valid, and `none` expressions pass through untouched.
  */
 function rewriteQueryForms(
   endpoint: string,
   params: OpenFdaQueryParams,
-): {
-  params: OpenFdaQueryParams;
-  rewrittenCount?: { from: string; to: string } | undefined;
-  rewrittenSort?: { from: string; rewrittenKeys: readonly string[]; to: string } | undefined;
-  substituted: SubstitutedForms;
-} {
-  let nextCount = params.count;
-  let rewrittenCount: { from: string; to: string } | undefined;
-  let substitutedCount = false;
-
-  if (params.count) {
-    const verdict = countVerdict(endpoint, params.count);
-    if (verdict.kind === 'wrong_form') {
-      nextCount = verdict.use;
-      rewrittenCount = { from: params.count, to: verdict.use };
-      substitutedCount = true;
-    }
-  }
-
-  let nextSort = params.sort;
-  let rewrittenSort: { from: string; rewrittenKeys: readonly string[]; to: string } | undefined;
-  let substitutedSortKeys: Set<string> | undefined;
-
-  if (params.sort) {
-    const segments = params.sort.split(',');
-    let changed = false;
-    const keys = new Set<string>();
-    const rewrittenSegments = segments.map((segment) => {
-      const trimmed = segment.trim();
-      const colon = trimmed.indexOf(':');
-      const field = colon === -1 ? trimmed : trimmed.slice(0, colon);
-      const direction = colon === -1 ? '' : trimmed.slice(colon);
-      const verdict = sortVerdict(endpoint, field);
-      if (verdict.kind === 'wrong_form') {
-        changed = true;
-        keys.add(verdict.use);
-        return `${verdict.use}${direction}`;
-      }
-      return trimmed;
-    });
-    if (changed) {
-      nextSort = rewrittenSegments.join(',');
-      rewrittenSort = { from: params.sort, to: nextSort, rewrittenKeys: [...keys] };
-      substitutedSortKeys = keys;
-    }
-  }
-
-  const effectiveParams =
-    rewrittenCount || rewrittenSort
-      ? {
-          ...params,
-          ...(rewrittenCount ? { count: nextCount } : {}),
-          ...(rewrittenSort ? { sort: nextSort } : {}),
-        }
-      : params;
-
+): { params: OpenFdaQueryParams; rewritten: RewrittenForms } {
+  const rewrittenCount = params.count ? rewriteCount(endpoint, params.count) : undefined;
+  const rewrittenSort = params.sort ? rewriteSort(endpoint, params.sort) : undefined;
   return {
-    params: effectiveParams,
-    rewrittenCount,
-    rewrittenSort,
-    substituted: {
-      ...(substitutedCount ? { count: true } : {}),
-      ...(substitutedSortKeys ? { sortKeys: substitutedSortKeys } : {}),
+    params: {
+      ...params,
+      ...(rewrittenCount && { count: rewrittenCount.to }),
+      ...(rewrittenSort && { sort: rewrittenSort.to }),
+    },
+    rewritten: {
+      ...(rewrittenCount && { rewrittenCount }),
+      ...(rewrittenSort && { rewrittenSort }),
     },
   };
 }
@@ -480,29 +448,11 @@ export class OpenFdaService {
     options?: OpenFdaQueryOptions,
   ): Promise<OpenFdaResponse<T>> {
     const deadlineAtMs = options?.deadlineAtMs ?? Date.now() + OPENFDA_CALL_DEADLINE_MS;
-    const {
-      params: effectiveParams,
-      rewrittenCount,
-      rewrittenSort,
-      substituted,
-    } = rewriteQueryForms(endpoint, params);
-    const mirrored = await this.queryMirror<T>(endpoint, effectiveParams, ctx);
+    const { params: sent, rewritten } = rewriteQueryForms(endpoint, params);
     const response =
-      mirrored ??
-      (await this.queryLive<T>(
-        endpoint,
-        effectiveParams,
-        ctx,
-        deadlineAtMs,
-        undefined,
-        substituted,
-      ));
-    if (!rewrittenCount && !rewrittenSort) return response;
-    return {
-      ...response,
-      ...(rewrittenCount ? { rewrittenCount } : {}),
-      ...(rewrittenSort ? { rewrittenSort } : {}),
-    };
+      (await this.queryMirror<T>(endpoint, sent, ctx)) ??
+      (await this.queryLive<T>(endpoint, sent, ctx, deadlineAtMs, undefined, rewritten));
+    return { ...response, ...rewritten };
   }
 
   /**
@@ -586,7 +536,7 @@ export class OpenFdaService {
     ctx: Context,
     deadlineAtMs: number,
     retry?: Pick<RetryOptions, 'maxRetries'>,
-    substituted?: SubstitutedForms,
+    rewritten: RewrittenForms = {},
   ): Promise<OpenFdaResponse<T>> {
     // A cancelled caller keeps its cancellation; the request path below reports it.
     if (!ctx.signal?.aborted && Date.now() >= deadlineAtMs) {
@@ -621,14 +571,7 @@ export class OpenFdaService {
           );
           text = await response.text();
         } catch (error) {
-          return await this.classifyError<T>(
-            error,
-            endpoint,
-            params,
-            ctx,
-            deadlineAtMs,
-            substituted,
-          );
+          return await this.classifyError<T>(error, endpoint, params, ctx, deadlineAtMs, rewritten);
         }
         const envelope = parseEnvelope(text, endpoint);
         // Read with the body it came with, so a retried attempt keeps only its own link.
@@ -735,9 +678,11 @@ export class OpenFdaService {
     params: OpenFdaQueryParams,
     ctx: Context,
     deadlineAtMs: number,
-    substituted?: SubstitutedForms,
+    { rewrittenCount, rewrittenSort }: RewrittenForms,
   ): Promise<OpenFdaResponse<T>> {
     if (!(error instanceof McpError)) throw error;
+    const countRewritten = rewrittenCount !== undefined;
+    const sortKeyRewritten = (key: string) => rewrittenSort?.rewrittenKeys.includes(key);
 
     const data = error.data as { status?: number; body?: string; retryAfter?: string } | undefined;
     // No HTTP status → timeout / abort / network error / redirect refusal
@@ -758,12 +703,7 @@ export class OpenFdaService {
         // (`wrong_form` is rewritten by `rewriteQueryForms` before sending.)
         const verdict = countVerdict(endpoint, params.count);
         if (verdict.kind === 'none') {
-          throw this.notAggregatableError(
-            endpoint,
-            params.count,
-            'not_countable',
-            substituted?.count,
-          );
+          throw this.notAggregatableError(endpoint, params.count, 'not_countable', countRewritten);
         }
         // Only a count query can produce this marker; keyed on `params.count` so
         // the error can always name the expression it is telling the caller to fix.
@@ -775,7 +715,7 @@ export class OpenFdaService {
             verdict,
             ctx,
             deadlineAtMs,
-            substituted?.count,
+            countRewritten,
           );
         }
       } else if (params.searchAfter || (params.skip ?? 0) > 0) {
@@ -807,7 +747,9 @@ export class OpenFdaService {
 
     if (status === 403) {
       throw forbidden(
-        'Access to this openFDA endpoint is forbidden. Check that the API key has the required permissions.',
+        this.apiKey
+          ? 'openFDA refused the request (HTTP 403), which is how it answers an invalid API key. Correct OPENFDA_API_KEY, or unset it: openFDA works without a key at 1K requests a day.'
+          : 'openFDA refused the request (HTTP 403).',
         { reason: 'forbidden', endpoint },
       );
     }
@@ -822,12 +764,7 @@ export class OpenFdaService {
       }
       const refused = refusedSortKey(params.sort, OPENFDA_SORT_NON_ANALYZED.exec(message));
       if (refused) {
-        throw this.sortRefusalError(
-          endpoint,
-          refused,
-          'non_analyzed',
-          substituted?.sortKeys?.has(refused),
-        );
+        throw this.sortRefusalError(endpoint, refused, 'non_analyzed', sortKeyRewritten(refused));
       }
       throw validationError(
         `openFDA query error: ${message}. Check field names and query syntax — use AND/OR for boolean operators, quotes for exact match.`,
@@ -849,12 +786,7 @@ export class OpenFdaService {
       // can name the expression it is correcting; checked before the generic
       // marker set, which also matches this exception.
       if (params.count && OPENFDA_NOT_AGGREGATABLE_5XX.test(body)) {
-        throw this.notAggregatableError(
-          endpoint,
-          params.count,
-          'analyzed_text',
-          substituted?.count,
-        );
+        throw this.notAggregatableError(endpoint, params.count, 'analyzed_text', countRewritten);
       }
       // A sort key openFDA refused, ahead of the generic marker set, which matches
       // both exceptions too. Read off the raw capture rather than the parsed
@@ -862,12 +794,7 @@ export class OpenFdaService {
       // and the field sits in the tail.
       const unmapped = refusedSortKey(params.sort, OPENFDA_SORT_NO_MAPPING.exec(body));
       if (unmapped) {
-        throw this.sortRefusalError(
-          endpoint,
-          unmapped,
-          'no_mapping',
-          substituted?.sortKeys?.has(unmapped),
-        );
+        throw this.sortRefusalError(endpoint, unmapped, 'no_mapping', sortKeyRewritten(unmapped));
       }
       const analyzed = refusedSortKey(params.sort, OPENFDA_FIELDDATA_FIELD.exec(body));
       if (analyzed) {
@@ -875,7 +802,7 @@ export class OpenFdaService {
           endpoint,
           analyzed,
           'analyzed_text',
-          substituted?.sortKeys?.has(analyzed),
+          sortKeyRewritten(analyzed),
         );
       }
       // openFDA reports deterministic, user-fixable query failures (malformed

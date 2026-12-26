@@ -10,7 +10,7 @@
  * @module tests/mcp-server/tools/definitions/canvas-staging-parity.test
  */
 
-import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, rateLimited, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -98,8 +98,11 @@ describe.each(STAGING_TOOLS.map(([tool, input, miss]) => [tool.name, input, tool
       expect(parsed.stage).toBe(false);
     });
 
-    it('declares the canvas_disabled failure mode', () => {
-      expect(tool.errors?.map((e) => e.reason)).toContain('canvas_disabled');
+    it('declares the canvas_disabled failure mode, raised below the handler', () => {
+      expect(tool.errors?.find((e) => e.reason === 'canvas_disabled')).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        thrownBy: 'service',
+      });
     });
 
     it('declares both canvas.acquire() failures as service-raised (#54)', () => {
@@ -441,6 +444,38 @@ describe.each(STAGING_TOOLS.map(([tool, input]) => [tool.name, input, tool] as c
       });
       const text = staged.content.flatMap((block) => (block.type === 'text' ? [block.text] : []));
       expect(text.join('\n')).toContain('truncated_by=time_budget');
+    });
+
+    it('returns the inline page and the staged rows when a drain page fails, naming the failure on both surfaces', async () => {
+      // Drain pages carry the call's deadline; the probe answers, the page after it is rate limited.
+      const query = vi.fn(
+        async (_endpoint: string, params: { limit?: number }, _ctx: unknown, options?: object) => {
+          if (options) throw rateLimited('Rate limit exceeded.', { reason: 'rate_limited' });
+          const results = Array.from({ length: params.limit ?? 0 }, (_, i) => ({ id: `r${i}` }));
+          return { meta: { total: 900, skip: 0, limit: 100, lastUpdated: '2026-06-01' }, results };
+        },
+      );
+      await setMock('@/services/openfda/openfda-service.js', { query });
+      await setMock('@/services/canvas/canvas-accessor.js', makeCanvas());
+
+      const staged = await runToolContract(tool, { ...baseInput, limit: 1, stage: true } as never);
+
+      expect(staged.isError).toBeFalsy();
+      const structured = staged.structuredContent as { notice: string; results: unknown[] };
+      expect(structured).toMatchObject({
+        staged_rows: 100,
+        truncated: true,
+        truncated_by: 'upstream_error',
+      });
+      expect(structured.results).toHaveLength(1);
+      const text = staged.content
+        .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+        .join('\n');
+      // The staging line of format(), then the notice, which alone names the reason.
+      expect(text).toContain('truncated_by=upstream_error');
+      expect(text).toContain('Truncated: staging stopped at a page request that failed,');
+      expect(structured.notice).toContain('a page request that failed (rate_limited)');
+      expect(text).toContain(structured.notice);
     });
   },
 );

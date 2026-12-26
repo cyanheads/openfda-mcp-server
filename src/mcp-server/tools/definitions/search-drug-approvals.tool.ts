@@ -12,80 +12,47 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { sortOrNewest } from '@/mcp-server/tools/default-sort.js';
 import { formatFieldHint } from '@/mcp-server/tools/field-catalog.js';
 import {
   codeLiteral,
   emptyPageBody,
   formatRemainingFields,
   humanizeField,
+  listBlock,
   projectedRecordLines,
-  recordItem,
   recordLine,
-  recordText,
   renderValue,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
+import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
-  type CursorQuery,
-  cursorInput,
-  cursorOutputShape,
-  invalidCursorError,
-  nextCursorField,
-  resolveCursor,
-} from '@/mcp-server/tools/pagination-cursor.js';
-import {
-  assertSkipWithinCeiling,
   blankAsUnset,
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
-  hasBlankSearch,
   limitAboveCapError,
-  notSortableError,
   optionalSortExpression,
   type PageKind,
   pageLimitBy,
   pageMetaOutput,
-  paginationLimitReachedError,
-  queryTooLongError,
-  rateLimitedError,
-  resolvePageSize,
   searchNoticeField,
   skipInput,
   sortDescription,
-  upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
-import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
-import { enrichSearchPage } from '@/mcp-server/tools/search-enrichment.js';
+import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
-  malformedSearchError,
-  optionalSearchInput,
-  prepareSearch,
-  SEARCH_SYNTAX_NOTE,
-} from '@/mcp-server/tools/search-expression.js';
-import { getCanvas } from '@/services/canvas/canvas-accessor.js';
-import {
-  CANVAS_DISABLED_MESSAGE,
-  canvasCapacityExhaustedError,
-  canvasDisabledError,
   canvasIdInput,
-  canvasNotFoundError,
   canvasOutputShape,
-  canvasResult,
   STAGING_WORKFLOW,
-  spillSearch,
   stageInput,
   varcharColumns,
 } from '@/services/openfda/canvas-spill.js';
-import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { inlinePage, oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
+import { oversizedRecordOutputShape } from '@/services/openfda/page-budget.js';
 import {
   includeDescription,
   LEFT_OUT_NOTICE_TOPIC,
   omissionOutputShape,
-  pageProjection,
   projectionOutputShape,
 } from '@/services/openfda/record-projection.js';
 
@@ -202,35 +169,6 @@ const DATASETS = {
  */
 const UpstreamRecord = z.record(z.string(), z.any());
 type UpstreamRecord = z.infer<typeof UpstreamRecord>;
-
-/**
- * One labeled list in a record — a Drugs@FDA application's products and
- * submissions, an Orange Book product's products, patents, and exclusivities:
- * the label, then one item per entry carrying `lead`'s parts joined by ` | `,
- * then the entry's other fields as `**Label:** value` lines inside the item, and
- * a blank line ending the list — without it, the next line would continue the
- * last item. `rendered` names the keys `lead` renders verbatim whenever present.
- */
-function listBlock(
-  label: string,
-  entries: readonly UpstreamRecord[],
-  lead: (entry: UpstreamRecord) => unknown[],
-  rendered: readonly string[],
-): string[] {
-  if (entries.length === 0) return [];
-  const own = new Set(rendered);
-  return [
-    `**${label}:**`,
-    ...entries.flatMap((entry) => [
-      `- ${lead(entry)
-        .filter(Boolean)
-        .map((part, index) => (index === 0 ? recordItem(String(part)) : recordText(String(part))))
-        .join(' | ')}`,
-      ...formatRemainingFields(entry, own),
-    ]),
-    '',
-  ];
-}
 
 /**
  * The products list: brand, ingredients, dosage form, route, and marketing status
@@ -450,116 +388,19 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
     notice: searchNoticeField([LEFT_OUT_NOTICE_TOPIC, CONJOINED_ARRAY_NOTICE_TOPIC]),
   },
 
-  errors: [
-    limitAboveCapError,
-    canvasDisabledError,
-    canvasNotFoundError,
-    canvasCapacityExhaustedError,
-    rateLimitedError,
-    upstreamError,
-    queryTooLongError,
-    malformedSearchError,
-    {
-      reason: 'query_error',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'The search query was rejected by openFDA (malformed field name, invalid syntax).',
-      recovery:
-        'Verify field names using the openFDA field reference and correct boolean operators (AND/OR, quoted phrases).',
-      thrownBy: 'service',
-    },
-    paginationLimitReachedError,
-    invalidCursorError,
-    notSortableError,
-  ],
+  errors: [limitAboveCapError, ...searchPageErrors],
 
-  async handler(input, ctx) {
-    assertSkipWithinCeiling(input.skip, ctx);
+  handler(input, ctx) {
     const { endpoint, miss, newest, schema } = DATASETS[input.dataset];
-    const { search, searchNotice } = prepareSearch(endpoint, input.search, ctx);
-    const size = resolvePageSize(input.limit, endpoint, ctx);
-    const query: CursorQuery = {
+    return runSearchPage(input, ctx, {
       endpoint,
-      search,
-      sort: sortOrNewest(input, newest),
-    };
-    const searchAfter = resolveCursor(input, query, ctx);
-    const noMatch = () => `${miss} ${formatFieldHint(endpoint)}`;
-
-    const projection = pageProjection(endpoint, IDENTITY_KEYS, {
-      fields: input.fields,
-      include: input.include,
-      searched: search ? fieldPathsNamed(search) : undefined,
+      identityKeys: IDENTITY_KEYS,
+      newest,
+      schema,
+      noMatch: () => `${miss} ${formatFieldHint(endpoint)}`,
+      completed: 'Drug approval search completed',
+      logFields: (search) => ({ dataset: input.dataset, search }),
     });
-    const canvas = getCanvas();
-    const staging = input.stage || input.canvas_id !== undefined;
-    if (staging && !canvas) {
-      throw ctx.fail('canvas_disabled', CANVAS_DISABLED_MESSAGE);
-    }
-
-    if (canvas && staging) {
-      const spill = await spillSearch({
-        endpoint: query.endpoint,
-        search: query.search,
-        sort: query.sort,
-        canvasId: input.canvas_id,
-        schema,
-        limit: size.limit,
-        skip: input.skip,
-        projection,
-        ctx,
-      });
-      const staged = canvasResult(spill);
-      enrichSearchPage(ctx, {
-        blankSearch: hasBlankSearch(input),
-        include: input.include,
-        searchNotice,
-        query,
-        page: staged,
-        size,
-        noMatch,
-        spill,
-      });
-      return staged;
-    }
-
-    const service = getOpenFdaService();
-
-    const response = await service.query(
-      query.endpoint,
-      {
-        search: query.search,
-        sort: query.sort,
-        limit: size.limit,
-        skip: input.skip,
-        searchAfter,
-      },
-      ctx,
-    );
-
-    const page = {
-      ...inlinePage(response, size.limit, projection),
-      ...nextCursorField(response, query),
-    };
-
-    ctx.log.info('Drug approval search completed', {
-      dataset: input.dataset,
-      search,
-      total: response.meta.total,
-      returned: page.results.length,
-    });
-
-    enrichSearchPage(ctx, {
-      blankSearch: hasBlankSearch(input),
-      include: input.include,
-      searchNotice,
-      query,
-      page,
-      size,
-      noMatch,
-      response,
-      searchAfter,
-    });
-    return page;
   },
 
   format: (result) => {

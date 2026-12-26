@@ -473,7 +473,8 @@ describe('openfda_lookup_ndc staging — the inline window on both paths', DUCKD
       expect(CALLS.length).toBeGreaterThan(0);
       expect(CALLS.every((c) => c.endpoint === endpoint)).toBe(true);
       expect(staged.results).toEqual(plain.results);
-      const identity = dataset === 'nsde' ? ['package_ndc11', 'package_ndc'] : ['product_ndc'];
+      const identity =
+        dataset === 'nsde' ? ['package_ndc11', 'package_ndc'] : ['product_ndc', 'product_id'];
       expect(staged.results.map((r) => r[identity[0]!])).toEqual([rows[skip]?.[identity[0]!]]);
       const keys = fields
         ? ['dosage_form', ...identity].sort()

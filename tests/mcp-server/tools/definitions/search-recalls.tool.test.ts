@@ -54,6 +54,31 @@ describe('openfda_search_recalls', () => {
     expect(mockQuery.mock.calls[0]![0]).toBe('device/recall');
   });
 
+  // The search is read against the endpoint's fields, so it cannot be judged on one the category lacks.
+  it('rejects recall for a non-device category before it reads the search', async () => {
+    await expect(
+      searchRecallsTool.handler(
+        searchRecallsTool.input.parse({
+          category: 'drug',
+          endpoint: 'recall',
+          search: 'event_date_posted:20240231',
+        }),
+        ctx,
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'recall_endpoint_non_device' } });
+  });
+
+  // An over-ceiling skip answers first on every paged tool, a guard of the tool's own notwithstanding.
+  it('answers an over-ceiling skip before it rejects recall for a non-device category', async () => {
+    await expect(
+      searchRecallsTool.handler(
+        searchRecallsTool.input.parse({ category: 'drug', endpoint: 'recall', skip: 25_001 }),
+        ctx,
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'pagination_limit_reached' } });
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
   // #92 — category and endpoint pick the page size an omitted limit gets and the cap a larger one is clamped to.
   it.each([
     ['drug', 'enforcement', 'drug/enforcement', 25, 1000],
