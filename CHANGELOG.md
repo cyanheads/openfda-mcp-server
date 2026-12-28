@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.0](changelog/0.13.x/0.13.0.md) — 2026-12-28 · ⚠️ Breaking
+
+Adds FDA's Purple Book, REMS programs, AI-enabled device list, and device lookup by barcode or model number to the approval and clearance searches, accepts query as an alias of search, corrects the approval openfda_drug_profile picks, and finds records that list both names when a search joins them with a lowercase 'and'.
+
 ## [0.12.3](changelog/0.12.x/0.12.3.md) — 2026-12-25
 
 Field groups keep multi-word values and storesAnd names intact, cross-entry notices skip ignored clauses, drug profiles rank brand-prefix approvals above contains-only matches, and canvas staging preserves partial rows on mid-drain upstream errors.

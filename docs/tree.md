@@ -1,6 +1,6 @@
 # openfda-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 22:55:50
+Generated on: 2026-12-28 20:56:37
 
 ```text
 openfda-mcp-server/
@@ -28,6 +28,7 @@ openfda-mcp-server/
 │   ├── 0.10.x/
 │   ├── 0.11.x/
 │   ├── 0.12.x/
+│   ├── 0.13.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
@@ -145,7 +146,6 @@ openfda-mcp-server/
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
 │   ├── openfda-mirror.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -177,19 +177,24 @@ openfda-mcp-server/
 │   │       │   ├── search-recalls.tool.ts
 │   │       │   └── search-tobacco-reports.tool.ts
 │   │       ├── adverse-event-canvas-schemas.ts
+│   │       ├── calendar-date.ts
 │   │       ├── default-sort.ts
 │   │       ├── device-codes.ts
+│   │       ├── diacritics.ts
+│   │       ├── drug-approval-layouts.ts
 │   │       ├── drug-event-codes.ts
 │   │       ├── drug-profile-failures.ts
 │   │       ├── drug-profile-identity.ts
 │   │       ├── drug-profile-notices.ts
 │   │       ├── drug-profile-sections.ts
+│   │       ├── field-catalog-files.ts
 │   │       ├── field-catalog.ts
 │   │       ├── format-utils.ts
 │   │       ├── pagination-cursor.ts
 │   │       ├── schema-utils.ts
 │   │       ├── search-array-filter.ts
 │   │       ├── search-array-ties.ts
+│   │       ├── search-barcodes.ts
 │   │       ├── search-clauses.ts
 │   │       ├── search-dates.ts
 │   │       ├── search-enrichment.ts
@@ -203,6 +208,20 @@ openfda-mcp-server/
 │   ├── services/
 │   │   ├── canvas/
 │   │   │   └── canvas-accessor.ts
+│   │   ├── fda-files/
+│   │   │   ├── ai-enabled-devices.ts
+│   │   │   ├── cells.ts
+│   │   │   ├── csv-file.ts
+│   │   │   ├── datasets.ts
+│   │   │   ├── days.ts
+│   │   │   ├── file-datasets.ts
+│   │   │   ├── file-search.ts
+│   │   │   ├── file-table.ts
+│   │   │   ├── purple-book.ts
+│   │   │   ├── record-set.ts
+│   │   │   ├── rems.ts
+│   │   │   ├── types.ts
+│   │   │   └── words.ts
 │   │   └── openfda/
 │   │       ├── mirror/
 │   │       │   ├── bulk-stream.ts
@@ -213,6 +232,7 @@ openfda-mcp-server/
 │   │       │   ├── query.ts
 │   │       │   └── refresh-schedule.ts
 │   │       ├── canvas-spill.ts
+│   │       ├── gmdn-terms.ts
 │   │       ├── html-entities.ts
 │   │       ├── openfda-service.ts
 │   │       ├── page-budget.ts
@@ -223,13 +243,18 @@ openfda-mcp-server/
 │   ├── config/
 │   │   └── server-config.test.ts
 │   ├── fixtures/
+│   │   ├── ai-enabled-devices.ts
 │   │   ├── device-records.ts
+│   │   ├── purple-book.ts
+│   │   ├── rems.ts
 │   │   └── spl-tables.ts
 │   ├── helpers/
 │   │   ├── commonmark.ts
 │   │   ├── content.ts
 │   │   ├── cpu-timing.ts
+│   │   ├── fda-files.ts
 │   │   ├── mock-setters.ts
+│   │   ├── parsed-arguments.ts
 │   │   ├── search-shapes.ts
 │   │   ├── staging-canvas.ts
 │   │   ├── tool-registry.test.ts
@@ -261,10 +286,13 @@ openfda-mcp-server/
 │   │       │   ├── search-adverse-events-edge.test.ts
 │   │       │   ├── search-adverse-events-staging-columns.test.ts
 │   │       │   ├── search-adverse-events.tool.test.ts
+│   │       │   ├── search-aliases.test.ts
 │   │       │   ├── search-animal-events-staging-columns.test.ts
 │   │       │   ├── search-animal-events.tool.test.ts
 │   │       │   ├── search-device-clearances-staging-columns.test.ts
+│   │       │   ├── search-device-clearances-udi.test.ts
 │   │       │   ├── search-device-clearances.tool.test.ts
+│   │       │   ├── search-drug-approvals-fda-files.test.ts
 │   │       │   ├── search-drug-approvals-staging-columns.test.ts
 │   │       │   ├── search-drug-approvals.tool.test.ts
 │   │       │   ├── search-drug-shortages-staging-columns.test.ts
@@ -276,12 +304,14 @@ openfda-mcp-server/
 │   │       │   ├── tools-edge-cases.test.ts
 │   │       │   └── wire-contract.test.ts
 │   │       ├── default-sort.test.ts
+│   │       ├── drug-approval-layouts.test.ts
 │   │       ├── drug-event-codes.test.ts
 │   │       ├── field-catalog.test.ts
 │   │       ├── format-utils.test.ts
 │   │       ├── pagination-cursor.test.ts
 │   │       ├── schema-utils.test.ts
 │   │       ├── search-array-ties.test.ts
+│   │       ├── search-barcodes.test.ts
 │   │       ├── search-clauses.test.ts
 │   │       ├── search-dates.test.ts
 │   │       ├── search-enrichment.test.ts
@@ -292,6 +322,15 @@ openfda-mcp-server/
 │   │       ├── search-rewrites.test.ts
 │   │       └── spl-table.test.ts
 │   ├── services/
+│   │   ├── fda-files/
+│   │   │   ├── ai-enabled-devices.test.ts
+│   │   │   ├── cells.test.ts
+│   │   │   ├── csv-file.test.ts
+│   │   │   ├── days.test.ts
+│   │   │   ├── file-datasets.test.ts
+│   │   │   ├── file-search.test.ts
+│   │   │   ├── purple-book.test.ts
+│   │   │   └── rems.test.ts
 │   │   └── openfda/
 │   │       ├── mirror/
 │   │       │   ├── bulk-stream.test.ts
@@ -302,6 +341,7 @@ openfda-mcp-server/
 │   │       │   ├── refresh-schedule.test.ts
 │   │       │   └── routing.test.ts
 │   │       ├── canvas-spill.test.ts
+│   │       ├── gmdn-terms.test.ts
 │   │       ├── html-entities.test.ts
 │   │       ├── openfda-service-security.test.ts
 │   │       ├── openfda-service.side-requests.test.ts

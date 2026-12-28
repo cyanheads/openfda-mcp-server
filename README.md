@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.12.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/openfda-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/openfda-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/openfda-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.13.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/openfda-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/openfda-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/openfda-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products from the openFDA public API. Search adverse events, recalls, drug approvals (Drugs@FDA, the Orange Book, Complete Response Letters), drug shortages, device clearances and classifications, and tobacco problem reports; look up NDC codes and drug labels; count a field's values on any endpoint. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above. Ships the `openfda-guide` agent skill (`skill://openfda-guide/SKILL.md`), which MCP clients read for the checks to make before calling a record absent or comparing counts, where each identifier comes from, and how to join records across endpoints.
+FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products from the openFDA public API, plus the Purple Book, REMS programs, and FDA's list of AI-enabled devices, read from files FDA publishes. Search adverse events, recalls, drug approvals (Drugs@FDA, the Orange Book, Complete Response Letters, biologics with their biosimilar and interchangeable status, REMS programs), drug shortages, device clearances and classifications, AI-enabled devices, and tobacco problem reports; look up a device by its barcode (UDI) or model number; look up NDC codes and drug labels; count a field's values on any openFDA endpoint. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above. Ships the `openfda-guide` agent skill (`skill://openfda-guide/SKILL.md`), which MCP clients read for the checks to make before calling a record absent or comparing counts, where each identifier comes from, and how to join records across endpoints.
 
 ### Tools
 
@@ -42,10 +42,10 @@ FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products fr
 | `openfda_search_tobacco_reports` | Search problem reports for tobacco products, e-cigarettes, and vaping devices |
 | `openfda_search_recalls` | Search enforcement reports and recall actions across drugs, food, and devices |
 | `openfda_count_values` | Count a field's values on any openFDA endpoint, ranked, or by month, quarter, or year |
-| `openfda_describe_fields` | List the searchable field paths of an openFDA endpoint, grouped by category |
+| `openfda_describe_fields` | List the searchable field paths of an openFDA endpoint or FDA data file, grouped by category |
 | `openfda_get_drug_label` | Look up FDA drug labeling (package inserts / SPL documents) |
-| `openfda_search_drug_approvals` | Search Drugs@FDA applications (NDA, ANDA, BLA), Orange Book products with patents and exclusivities, and Complete Response Letters |
-| `openfda_search_device_clearances` | Search FDA device premarket records: 510(k) clearances, PMA approvals, and the product classification registry |
+| `openfda_search_drug_approvals` | Search Drugs@FDA applications (NDA, ANDA, BLA), Orange Book patents and exclusivities, Complete Response Letters, Purple Book biologics and biosimilars, and REMS programs |
+| `openfda_search_device_clearances` | Look up a device by barcode (UDI) or model number, or search 510(k) clearances, PMA approvals, product classifications, and FDA's AI-enabled devices |
 | `openfda_lookup_ndc` | Look up drugs in the NDC (National Drug Code) Directory or the NSDE package file |
 | `openfda_dataframe_describe` | List tables and column schemas staged on a DataCanvas |
 | `openfda_dataframe_query` | Run read-only SQL over a result set staged on a DataCanvas |
@@ -106,7 +106,8 @@ FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products fr
 
 ### `openfda_count_values` <sub>tool</sub>
 
-- `endpoint` (any of 24), the `count` field, and an optional `search` to narrow the records; returns the top `limit` terms, 100 by default (cap 1000), ranked by count. A field openFDA can't count fails as `not_aggregatable`
+- `endpoint` (any of the 24 openFDA endpoints), the `count` field, and an optional `search` to narrow the records; returns the top `limit` terms, 100 by default (cap 1000), ranked by count. A field openFDA can't count fails as `not_aggregatable`
+- On `device/udi`, a barcode on `identifiers.id` is sent in the form stored
 - `interval` (`month`, `quarter`, `year`) turns a date field into a series in time order, keeping the newest `limit` periods and flagging one still in progress. Without it, a date field returns its busiest days first; on any other field, `interval` fails as `interval_requires_date_field`
 - `truncated` says more terms exist past `limit`. At 1000 terms on a non-date field openFDA can't show whether more exist, and a notice says so
 
@@ -114,7 +115,7 @@ FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products fr
 
 ### `openfda_describe_fields` <sub>tool</sub>
 
-- `endpoint`: the same 24 that `openfda_count_values` accepts. Reads a built-in catalog, so it makes no openFDA request
+- `endpoint`: the 24 that `openfda_count_values` accepts, plus `drug/purplebook`, `drug/rems`, and `device/ai-enabled`. Reads a built-in catalog, so it makes no request
 - Each field has its `path`, `type`, a note, `countAs` and `sortAs` (the form openFDA counts or sorts on, `null` when it can't), and `letterCase` (the case a value matches in); `queryTips` covers search syntax
 
 ---
@@ -133,14 +134,18 @@ FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products fr
 - `dataset: "drugsfda"` (default) searches Drugs@FDA applications, each with its sponsor, products, and full submission history, on fields such as `products.brand_name` or `sponsor_name`; `limit` defaults to 10 (cap 375)
 - `dataset: "orangebook"` searches Orange Book products, one record per strength, with patents and exclusivities, on `products.brand_name`, `patents.patent_number`, or `exclusivity.exclusivity_code`; `limit` defaults to 25 (cap 1000)
 - `dataset: "crl"` searches the Complete Response Letters FDA has published, on `application_number`, `company_name`, or `text`; `limit` defaults to 5 (cap 75)
-- Each dataset spells an application number its own way: `NDA210274` in Drugs@FDA, `NDA 210274` in a letter, and `products.application_number:"210274"` with `products.application_type:"N"` in the Orange Book (`"A"` for an ANDA)
+- `dataset: "purplebook"` searches FDA's Purple Book of licensed biologics, one record per presentation, with biosimilar or interchangeable status, reference product, and exclusivity dates, on `proper_name`, `ref_product_proprietary_name`, or `license_type` (`"351(k)"` covers biosimilars and interchangeables); `limit` defaults to 25 (cap 1000). A missing exclusivity or first-licensure date does not mean there is none
+- `dataset: "rems"` searches REMS safety programs, ended ones included, with status, requirements, goals, and products, on `products.trade_name`, `products.established_name`, or `status`; `limit` defaults to 10 (cap 1000). A program moved to a shared system may have ended since, so search the drug again with `status:current`
+- Each dataset spells an application number its own way: `NDA210274` in Drugs@FDA, `NDA 210274` in a letter, `products.application_number:"210274"` with `products.application_type:"N"` in the Orange Book (`"A"` for an ANDA), and the Drugs@FDA form in `application_number` on `purplebook` (`BLA125057`) and `products.application_number` on `rems`
 - Drugs@FDA records leave out review-document links (`submissions.application_docs`), and letters leave out their `text`; `include` returns them
 
 ---
 
 ### `openfda_search_device_clearances` <sub>tool</sub>
 
-- `pathway` (`510k`, `pma`, or `classification`) and an optional `search` on `applicant`, `product_code`, `advisory_committee_description`, or `openfda.device_name`. `limit` defaults to 10 (cap 175) for 510(k), 25 (cap 575) for PMA, 25 (cap 600) for classification
+- `pathway` (`510k`, `pma`, `classification`, `ai_enabled`, or `udi`) and an optional `search`; the first three take `applicant`, `product_code`, `advisory_committee_description`, or `openfda.device_name`. `limit` defaults to 10 (cap 175) for 510(k), 25 (cap 575) for PMA, 25 (cap 600) for classification
+- `pathway: "udi"` searches the device identifier database, one record per device version with its barcode numbers, sizes, MRI safety, and submission numbers, on `identifiers.id`, `version_or_model_number`, or `catalog_number`; `limit` defaults to 25 (cap 575). `identifiers.id` takes a whole GS1, HIBCC, or ICCBBA scan, or the number typed without leading zeros, in printed parts, or in lowercase. GMDN terms are left off every record, since they are licensed from The GMDN Agency
+- `pathway: "ai_enabled"` searches FDA's list of AI-enabled devices on `device_name`, `company`, or `panel`; `limit` defaults to 25 (cap 1000). `submission_number` leads to the full record on `510k` or `pma`. The list is not complete, so a device missing from it may still use AI
 - 510(k) records carry `k_number`, `device_name`, and `decision_date`; PMA records carry `pma_number`, `supplement_number`, and `trade_name`
 - Classification has one record per product code: `product_code`, `device_name`, `device_class`, `regulation_number`, and `submission_type_id`, the submission the device type requires (`4` is 510(k) exempt)
 - 510(k) and PMA records leave out `openfda.registration_number` and `openfda.fei_number`; `include` returns them
@@ -151,14 +156,14 @@ FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products fr
 
 - `dataset: "ndc"` (default) is the NDC Directory: currently listed products with their ingredients and packaging. Search `product_ndc`, `brand_name`, `generic_name`, `labeler_name`, or `active_ingredients.name`
 - `dataset: "nsde"` is the NDC SPL Data Elements file: one row per package, ended packages included. Use it for an 11-digit NDC (`package_ndc11:"00093171201"`) or a package that has left the Directory
-- `search` is required; `limit` defaults to 25 (cap 1000)
+- `search` is required (`ndc` and `query` are accepted for it); `limit` defaults to 25 (cap 1000)
 
 ---
 
 ### `openfda_dataframe_describe` <sub>tool</sub>
 
 - Takes the `canvas_id` a staged search returned; lists each table's name, kind, row count, and columns with their DuckDB types
-- Fails as `canvas_disabled` when `CANVAS_PROVIDER_TYPE=none`, or `canvas_not_found` when the canvas has expired or never existed
+- Fails as `canvas_disabled` when `CANVAS_PROVIDER_TYPE=none`, or `canvas_not_found` when the canvas has expired or never existed. On an HTTP server with `MCP_AUTH_MODE=none`, a canvas idle for 10 minutes can also be replaced once the canvas cap is reached
 
 ---
 
@@ -166,7 +171,7 @@ FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products fr
 
 - `canvas_id` and one read-only `SELECT` in `query`; DDL, DML, `COPY`, file readers, and lateral `UNNEST` are rejected. Scalars are stored as text (`CAST` for math) and nested openFDA blocks as JSON columns
 - Rows stop at the canvas row limit; `truncated: true` means page on with `ORDER BY` plus `LIMIT` and `OFFSET`
-- Fails as `canvas_disabled`, `canvas_not_found`, `missing_table`, or `invalid_query`
+- Fails as `canvas_disabled`, `canvas_not_found`, `missing_table`, `invalid_query`, or `query_out_of_memory`
 
 ---
 
@@ -183,18 +188,19 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 openFDA-specific:
 
 - One client for all 24 openFDA endpoints. It retries rate limits, 5xx errors, and timeouts, and gives each request 50 seconds, retries included
-- `search` takes openFDA's own syntax, `field:value` clauses over the dotted paths `openfda_describe_fields` lists. openFDA gives `AND` and `OR` no precedence, so a query with both needs parentheses
-- Query repair: a slip with only one sensible reading is fixed before the search is sent (lowercase `and`, single or curly quotes, `1/20/2024`, a lowercase value where openFDA stores capitals). A search openFDA can't run, such as one with an unclosed quote or a refused character, fails as `malformed_search` and says what to write instead
+- The Purple Book, REMS, and the AI-enabled device list are in no openFDA endpoint. The server reads them from files FDA publishes, with its own `User-Agent` and no key, holds them in memory for six hours, and searches them itself
+- `search` takes openFDA's own syntax, `field:value` clauses over the dotted paths `openfda_describe_fields` lists (`query` is accepted for `search`). `AND` and `OR` have no precedence, so a query with both needs parentheses
+- Query repair: a slip with only one sensible reading is fixed before the search runs (lowercase `and` between two clauses, single or curly quotes, `1/20/2024`, a lowercase value where openFDA stores capitals). In `field:(a and b)` on five fields that list several values per record, `and` can be `AND` or part of one stored name: the search asks for both, and the notice gives each alone. A search that can't run, such as one with an unclosed quote or a refused character, fails as `malformed_search` and says what to write instead
 - Paging: `limit` above an endpoint's cap returns the cap with a notice, and `skip` runs to openFDA's 25,000-record ceiling. To read past it, start at `skip` 0 and pass each page's `next_cursor` as `cursor`
 - With neither `search` nor `sort`, a search tool returns its newest records first. Drugs@FDA goes by an application's latest submission, and device classifications have no date to sort on
 - `fields` cuts each record to the paths you name. Without it, the heaviest endpoints leave their largest fields out and name them in `omitted_fields`, and `include` returns them
-- openFDA tests each clause against a whole record, so two clauses on one array (a report's `patient.drug`, an application's `submissions`) can be met by different entries. A search or count that does this carries a notice with the SQL that requires one entry
+- Each clause is tested against a whole record, so two clauses on one array (a report's `patient.drug`, an application's `submissions`) can be met by different entries. A search or count that does this carries a notice with the SQL that requires one entry
 - `stage: true` on an `openfda_search_*` tool or `openfda_lookup_ndc` also loads the match into a DataCanvas table for SQL, and `canvas_id` adds a table to the same canvas so results can be joined
 - An optional [local bulk mirror](#local-bulk-mirror) answers exact-key lookups without spending API quota
 
 Agent-friendly output:
 
-- The query as sent: `effectiveQuery` echoes the search after any repair, and `notice` says what changed or how openFDA will read it
+- The query as sent: `effectiveQuery` echoes the search after any repair, and `notice` says what changed or how the query will be read
 - Disclosed cuts: `omitted_fields` lists what a record left out, and a staged table reports `staged_rows` against the match total, with `truncated_by` naming what stopped it (`size_budget` at about 16 MB, `time_budget`, `row_ceiling`, `upstream_end`, or `upstream_error`)
 - Typed failures: callers branch on `error.data.reason` (`rate_limited`, `query_error`, `query_too_long`, `not_aggregatable`) instead of parsing messages
 - Empty-result guidance: a search with no match suggests broader terms or the endpoint's own product-name field, and names a clause whose letter case may be the cause
@@ -233,9 +239,9 @@ No API key is needed. A free [openFDA API key](https://open.fda.gov/apis/authent
 | Variable | Description | Default |
 |:---|:---|:---|
 | `OPENFDA_API_KEY` | Free API key from [open.fda.gov](https://open.fda.gov/apis/authentication/); raises the daily limit from 1K to 120K requests. | none |
-| `OPENFDA_BASE_URL` | API base URL override, for a proxy or mock. | `https://api.fda.gov` |
+| `OPENFDA_BASE_URL` | openFDA API base URL override, for a proxy or mock. The FDA data files are not read through it. | `https://api.fda.gov` |
 | `OPENFDA_CLAMP_LIMITS` | Clamp a `limit` above its endpoint's cap to the cap, with a notice; `false` rejects it and advertises the cap as the schema `maximum`. | `true` |
-| `OPENFDA_BLANK_AS_UNSET` | Treat an empty string `""` on an optional string or enum input as omitted (with a notice when `search` is `""`; whitespace-only strings stay rejected); `false` rejects `""`. | `true` |
+| `OPENFDA_BLANK_AS_UNSET` | Treat an empty string `""` on an optional input as omitted (with a notice when `search` is `""`; whitespace-only strings stay rejected); `false` rejects `""`. | `true` |
 | `OPENFDA_MIRROR_ENABLED` | Answer exact-key lookups from the [local bulk mirror](#local-bulk-mirror). | `false` |
 | `OPENFDA_MIRROR_PATH` | Directory holding one SQLite file per mirrored dataset. | `./data/openfda-mirror` |
 | `OPENFDA_MIRROR_REFRESH_CRON` | Cron expression for the in-process mirror refresh (HTTP transport only). | none |
@@ -286,7 +292,7 @@ On Node, install the optional `better-sqlite3` peer dependency (Bun uses its bui
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install:**
 
@@ -333,6 +339,7 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 | `src/mcp-server/tools/definitions` | Tool definitions (`*.tool.ts`), fifteen in all. |
 | `src/mcp-server/tools` | Shared tool helpers: field catalog, input schemas and guards, the `search` pipeline, cursor tokens, formatters, SPL table rendering. |
 | `src/services/openfda` | openFDA API client (retry, deadline, error normalization), record projection, canvas staging. |
+| `src/services/fda-files` | Datasets read from files FDA publishes (Purple Book, REMS, AI-enabled devices): download, parsing, cache, search. |
 | `src/services/openfda/mirror` | Opt-in local bulk mirror: dataset registry, dump reader, harvester, mirror-or-live gate, refresh schedule. |
 | `src/services/canvas` | DataCanvas accessor for staging and SQL. |
 | `scripts/openfda-mirror.ts` | Mirror lifecycle CLI behind the `mirror:*` scripts. |
@@ -350,7 +357,7 @@ See [`CLAUDE.md`](./CLAUDE.md) for development guidelines and architectural rule
 
 ## Data attribution
 
-Data comes from [openFDA](https://open.fda.gov), a U.S. Food and Drug Administration service. Under the [openFDA license](https://open.fda.gov/license/) the data is dedicated to the public domain under CC0 1.0, with one exception: GMDN® device nomenclature terms (Term Code, Term Name, and Term Definition, carried by `device/udi` records) are licensed from The GMDN Agency, and redistributing them or using them to train AI requires a separate license from the Agency.
+Data comes from [openFDA](https://open.fda.gov), a U.S. Food and Drug Administration service, except three datasets read from files FDA publishes: the [Purple Book](https://purplebooksearch.fda.gov/) monthly data file and the [REMS@FDA](https://www.accessdata.fda.gov/scripts/cder/rems/index.cfm) data files, both on `accessdata.fda.gov`, and the list of AI-enabled devices on `fda.gov`. Under the [openFDA license](https://open.fda.gov/license/) openFDA data is dedicated to the public domain under CC0 1.0, with one exception: GMDN® device nomenclature terms (Term Code, Term Name, and Term Definition, carried by `device/udi` records) are licensed from The GMDN Agency, and redistributing them or using them to train AI requires a separate license from the Agency. `openfda_search_device_clearances` removes `gmdn_terms` from the `device/udi` records it returns.
 
 That is why the local mirror covers drug datasets only. `device/classification` and every other device endpoint are excluded from it, and the ingester rejects any record carrying a GMDN-bearing field rather than writing it to disk.
 

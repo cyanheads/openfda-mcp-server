@@ -6,7 +6,7 @@
     "url": "https://github.com/cyanheads/openfda-mcp-server",
     "source": "github"
   },
-  "version": "0.12.3",
+  "version": "0.13.0",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/openfda-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.12.3",
+      "version": "0.13.0",
       "environmentVariables": [
         {
           "name": "OPENFDA_API_KEY",
@@ -36,7 +36,7 @@
         },
         {
           "name": "OPENFDA_BLANK_AS_UNSET",
-          "description": "Treat an empty string \"\" on an optional string or enum input as omitted (with a notice when search is blank). On by default for form-based MCP clients; set to 'false' to reject empty strings as validation errors.",
+          "description": "Treat an empty string \"\" on an optional input as omitted (with a notice when search is blank). On by default for form-based MCP clients; set to 'false' to reject empty strings as validation errors.",
           "format": "string",
           "isRequired": false,
           "default": "true"
@@ -113,7 +113,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/openfda-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.12.3",
+      "version": "0.13.0",
       "environmentVariables": [
         {
           "name": "OPENFDA_API_KEY",
@@ -164,7 +164,7 @@
         },
         {
           "name": "OPENFDA_BLANK_AS_UNSET",
-          "description": "Treat an empty string \"\" on an optional string or enum input as omitted (with a notice when search is blank). On by default for form-based MCP clients; set to 'false' to reject empty strings as validation errors.",
+          "description": "Treat an empty string \"\" on an optional input as omitted (with a notice when search is blank). On by default for form-based MCP clients; set to 'false' to reject empty strings as validation errors.",
           "format": "string",
           "isRequired": false,
           "default": "true"

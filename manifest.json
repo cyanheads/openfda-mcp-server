@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "openfda-mcp-server",
-  "version": "0.12.3",
+  "version": "0.13.0",
   "description": "Search FDA adverse events, recalls, drug labels, approvals, shortages, NDCs, and device clearances.",
   "author": {
     "name": "cyanheads"
@@ -57,7 +57,7 @@
     "openfda_blank_as_unset": {
       "type": "string",
       "title": "Treat blank optional inputs as unset",
-      "description": "Leave true so an empty string on an optional string or enum input parses as omitted (with a notice for an empty search). Set to false to reject empty strings instead.",
+      "description": "Leave true so an empty string on an optional input parses as omitted (with a notice for an empty search). Set to false to reject empty strings instead.",
       "required": false,
       "default": "true"
     }
