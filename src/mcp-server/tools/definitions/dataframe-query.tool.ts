@@ -94,7 +94,7 @@ function engineMessage(err: unknown): string {
 
 export const dataframeQueryTool = tool('openfda_dataframe_query', {
   description:
-    "Run a read-only SQL SELECT against a DataCanvas table staged by an openFDA search tool (stage=true returns canvas_id + canvas_table). Supports GROUP BY, aggregates, time-series, and joins without re-paging. Call openfda_dataframe_describe first for exact table and column names. Results cap at the canvas row limit — when truncated is true, page with ORDER BY plus LIMIT/OFFSET. Scalars are text (CAST for math); nested objects/arrays are JSON — read with json_extract_string(openfda, '$.brand_name[0]'). Only SELECT is allowed — DDL, DML, COPY, and file readers are blocked.",
+    "Run a read-only SQL SELECT against a DataCanvas table staged by an openFDA search tool (stage=true returns canvas_id + canvas_table). Supports GROUP BY, aggregates, time-series, and joins without re-paging. Call openfda_dataframe_describe first for exact table and column names. Results cap at the canvas row limit — when truncated is true, page with ORDER BY plus LIMIT/OFFSET. Scalars are text (CAST for math), REMS flags BOOLEAN; nested objects/arrays are JSON — read with json_extract_string(openfda, '$.brand_name[0]'). Only SELECT is allowed — DDL, DML, COPY, and file readers are blocked.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { sql: 'query' },
   input: z.object({

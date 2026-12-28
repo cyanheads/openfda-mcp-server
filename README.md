@@ -169,7 +169,7 @@ FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products fr
 
 ### `openfda_dataframe_query` <sub>tool</sub>
 
-- `canvas_id` and one read-only `SELECT` in `query`; DDL, DML, `COPY`, file readers, and lateral `UNNEST` are rejected. Scalars are stored as text (`CAST` for math) and nested openFDA blocks as JSON columns
+- `canvas_id` and one read-only `SELECT` in `query`; DDL, DML, `COPY`, file readers, and lateral `UNNEST` are rejected. Scalars are stored as text (`CAST` for math), REMS true or false fields as `BOOLEAN`, and nested blocks as JSON columns
 - Rows stop at the canvas row limit; `truncated: true` means page on with `ORDER BY` plus `LIMIT` and `OFFSET`
 - Fails as `canvas_disabled`, `canvas_not_found`, `missing_table`, `invalid_query`, or `query_out_of_memory`
 
