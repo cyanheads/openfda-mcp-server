@@ -204,29 +204,26 @@ function deriveMarketingStatus(app: Record<string, unknown>): string | null {
 }
 
 /**
- * How `brand` matches `inputWords` for Drugs@FDA application ranking:
- * `2` when `brand`'s words equal `inputWords`,
- * `1` when `brand` opens (allowing leading whitespace, not punctuation) with
- * `inputWords` followed immediately by whitespace,
- * `0` otherwise.
- *
- * Requiring trailing whitespace for tier 1 keeps hyphenated compounds like
- * `CORTROPHIN-ZINC` below `PURIFIED CORTROPHIN GEL`, while promoting
- * space-qualified lines such as `LOESTRIN FE 1/20` and `OGESTREL 0.5/50-21`.
+ * How a brand sits against a typed name: its words exactly (`equal`), or opening with them
+ * and then a space (`spaced`, `ISOVUE READI`) or anything else (`joined`, `ISOVUE-250`).
  */
-function brandMatchTier(brand: string, inputWords: readonly string[]): 0 | 1 | 2 {
-  if (inputWords.length === 0) return 0;
-  const matches = [...brand.matchAll(WORD)];
-  if (matches.length < inputWords.length) return 0;
-  for (let i = 0; i < inputWords.length; i++) {
-    if (matches[i]?.[0].toLowerCase() !== inputWords[i]) return 0;
-  }
-  if (matches.length === inputWords.length) return 2;
-  const firstMatch = matches[0];
-  const lastMatch = matches[inputWords.length - 1];
-  if (!firstMatch || !lastMatch) return 0;
-  if (firstMatch.index > 0 && !/^\s+$/.test(brand.slice(0, firstMatch.index))) return 0;
-  return /^\s/.test(brand.slice(lastMatch.index + lastMatch[0].length)) ? 1 : 0;
+type BrandOpening = 'equal' | 'spaced' | 'joined';
+
+/**
+ * The {@link BrandOpening} of a product's brand for the typed `words`, or undefined when it
+ * has none. Punctuation ahead of a longer brand's first word rules it out.
+ */
+function brandOpening(
+  product: Record<string, unknown>,
+  words: readonly string[],
+): BrandOpening | undefined {
+  const brand = typeof product.brand_name === 'string' ? product.brand_name : '';
+  const found = [...brand.matchAll(WORD)];
+  const last = found[words.length - 1];
+  if (!last || !words.every((word, i) => found[i]?.[0].toLowerCase() === word)) return;
+  if (found.length === words.length) return 'equal';
+  if (/\S/.test(brand.slice(0, found[0]?.index))) return;
+  return /^\s/.test(brand.slice(last.index + last[0].length)) ? 'spaced' : 'joined';
 }
 
 /** True when `lead`'s words open `text`'s, in order. */
@@ -285,11 +282,41 @@ function compareRanks(a: number[], b: number[]): number {
   return 0;
 }
 
+/** True when each of `words` is a word of the product's ingredient names, or a connective. */
+function listsAsIngredient(product: Record<string, unknown>, words: readonly string[]): boolean {
+  const own = new Set(ingredientsOf(product).flatMap(wordsOf));
+  return words.every((word) => own.has(word) || CONNECTIVES.has(word));
+}
+
+/**
+ * Rates a product's brand against the typed name: 2 when equal to it, 1 when opening with
+ * it, else 0. Two facts about all of `applications` decide what counts:
+ *
+ * - Once any product lists the name as an ingredient, every brand rates 0. A product can be
+ *   named for an ingredient it does not list: `NDA020079` is `METHOTREXATE SODIUM`, and its
+ *   ingredients are salts and dextrose.
+ * - A brand that opens with the name rates 1 only when some brand is the name and then a
+ *   space. `ISOVUE-250` then ranks level with `ISOVUE READI`, while `CORTROPHIN-ZINC`, with
+ *   no such brand beside it, stays below `PURIFIED CORTROPHIN GEL`.
+ */
+function brandTierOf(
+  applications: readonly Record<string, unknown>[],
+  input: string,
+): (product: Record<string, unknown>) => 0 | 1 | 2 {
+  const words = wordsOf(input);
+  const products = applications.flatMap(productsOf);
+  if (products.some((product) => listsAsIngredient(product, words))) return () => 0;
+  const hasSpaced = products.some((product) => brandOpening(product, words) === 'spaced');
+  return (product) => {
+    const opening = brandOpening(product, words);
+    if (opening === 'equal') return 2;
+    return opening && hasSpaced ? 1 : 0;
+  };
+}
+
 /**
  * Rank of one Drugs@FDA product as the input drug's own, one number per tier,
- * highest first: a brand name equal to the input (2), else opening with the
- * input followed by whitespace (1) — neither when the input is made solely of
- * the product's ingredient names and connectives → one ingredient, or several
+ * highest first: `brandTier` (see {@link brandTierOf}) → one ingredient, or several
  * when `key` names a combination → ingredients without a biologic suffix, led
  * by the key's words for a single key → `reference_drug: "Yes"` → an NDA or
  * BLA → marketed over discontinued over tentative.
@@ -297,19 +324,11 @@ function compareRanks(a: number[], b: number[]): number {
 function productRank(
   product: Record<string, unknown>,
   applicationNumber: string,
-  input: string,
+  brandTier: number,
   key: string,
 ): number[] {
-  const brand = typeof product.brand_name === 'string' ? product.brand_name : '';
   const ingredients = ingredientsOf(product);
-  const ingredientWords = new Set(ingredients.flatMap(wordsOf));
-  const inputWords = wordsOf(input);
   const combination = COMBINATION.test(key);
-  const brandTier =
-    inputWords.length > 0 &&
-    !inputWords.every((word) => ingredientWords.has(word) || CONNECTIVES.has(word))
-      ? brandMatchTier(brand, inputWords)
-      : 0;
   const shape = combination ? ingredients.length > 1 : ingredients.length === 1;
   const plain =
     ingredients.length > 0 &&
@@ -379,11 +398,12 @@ export function pickApplication(
   let best: Record<string, unknown> | undefined;
   let bestRank: number[] = [];
   let bestOrdinal = Number.POSITIVE_INFINITY;
+  const brandTier = brandTierOf(applications, input);
   for (const app of applications) {
     const number = typeof app.application_number === 'string' ? app.application_number : '';
     const products = productsOf(app);
     const rank = (products.length > 0 ? products : [{}])
-      .map((product) => productRank(product, number, input, key))
+      .map((product) => productRank(product, number, brandTier(product), key))
       .reduce((a, b) => (compareRanks(a, b) >= 0 ? a : b));
     const appOrdinal = ordinal(number);
     const order = best === undefined ? 1 : compareRanks(rank, bestRank);

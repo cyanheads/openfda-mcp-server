@@ -588,6 +588,173 @@ const APPLICATION_ROWS = {
       ],
     ],
   ],
+  // #179 — from here down, as returned on 2026-12-28.
+  methotrexate: [
+    [
+      'NDA020079',
+      'EPIC PHARMA LLC',
+      [
+        [
+          'METHOTREXATE SODIUM',
+          'Discontinued',
+          'No',
+          [
+            'CALCIUM CHLORIDE',
+            'DEXTROSE',
+            'GLUTATHIONE DISULFIDE',
+            'MAGNESIUM CHLORIDE',
+            'POTASSIUM CHLORIDE',
+            'SODIUM BICARBONATE',
+            'SODIUM CHLORIDE',
+            'SODIUM PHOSPHATE',
+          ],
+        ],
+      ],
+    ],
+    [
+      'NDA008085',
+      'STRIDES PHARMA INTL',
+      [['METHOTREXATE SODIUM', 'Discontinued', 'Yes', ['METHOTREXATE SODIUM']]],
+    ],
+    [
+      'NDA011719',
+      'HOSPIRA',
+      [
+        ['METHOTREXATE PRESERVATIVE FREE', 'Discontinued', 'Yes', ['METHOTREXATE SODIUM']],
+        ['METHOTREXATE SODIUM', 'Prescription', 'Yes', ['METHOTREXATE SODIUM']],
+      ],
+    ],
+    ['NDA208400', 'AZURITY', [['XATMEP', 'Prescription', 'Yes', ['METHOTREXATE SODIUM']]]],
+    ['NDA214121', 'ACCORD HLTHCARE', [['METHOTREXATE', 'Discontinued', 'Yes', ['METHOTREXATE']]]],
+  ],
+  fluocinonide: [
+    ['NDA021758', 'BAUSCH', [['VANOS', 'Discontinued', 'Yes', ['FLUOCINONIDE']]]],
+    [
+      'NDA016908',
+      'ALVOGEN',
+      [
+        ['LIDEX', 'Discontinued', 'Yes', ['FLUOCINONIDE']],
+        ['LIDEX-E', 'Discontinued', 'Yes', ['FLUOCINONIDE']],
+      ],
+    ],
+    [
+      'ANDA210539',
+      'GLENMARK PHARMS LTD',
+      [['FLUOCINONIDE ACETONIDE', 'Discontinued', 'No', ['FLUOCINOLONE ACETONIDE']]],
+    ],
+  ],
+  dolutegravirSodium: [
+    [
+      'NDA204790',
+      'VIIV HLTHCARE',
+      [
+        ['TIVICAY', 'Discontinued', 'Yes', ['DOLUTEGRAVIR SODIUM']],
+        ['TIVICAY', 'Prescription', 'Yes', ['DOLUTEGRAVIR SODIUM']],
+      ],
+    ],
+    [
+      'NDA211994',
+      'VIIV HLTHCARE',
+      [['DOVATO', 'Prescription', 'Yes', ['DOLUTEGRAVIR SODIUM', 'LAMIVUDINE']]],
+    ],
+    [
+      'ANDA210811',
+      'CIPLA LIMITED',
+      [
+        [
+          'DOLUTEGRAVIR SODIUM AND ABACAVIR SULFATE AND LAMIVUDINE',
+          'None (Tentative Approval)',
+          'No',
+          ['ABACAVIR || DOLUTEGRAVIR || LAMIVUDINE'],
+        ],
+      ],
+    ],
+  ],
+  netarsudilMesylate: [
+    [
+      'NDA208254',
+      'ALCON LABS INC',
+      [['RHOPRESSA', 'Prescription', 'Yes', ['NETARSUDIL MESYLATE']]],
+    ],
+    [
+      'ANDA216855',
+      'GLAND PHARMA LTD',
+      [['NETARSUDIL MESYLATE', 'Prescription', 'No', ['NETARSUDIL']]],
+    ],
+  ],
+  fenofibricAcid: [
+    [
+      'ANDA200264',
+      'IMPAX LABS INC',
+      [['FENOFIBRIC ACID', 'Prescription', 'No', ['CHOLINE FENOFIBRATE']]],
+    ],
+    ['NDA022418', 'ROSEMONT', [['FIBRICOR', 'Discontinued', 'Yes', ['FENOFIBRIC ACID']]]],
+  ],
+  isovue: [
+    [
+      'NDA220583',
+      'BRACCO',
+      [
+        ['ISOVUE READI', 'Prescription', 'No', ['IOPAMIDOL']],
+        ['ISOVUE READI', 'Prescription', 'Yes', ['IOPAMIDOL']],
+      ],
+    ],
+    [
+      'NDA018735',
+      'BRACCO',
+      [
+        ['ISOVUE-250', 'Prescription', 'Yes', ['IOPAMIDOL']],
+        ['ISOVUE-128', 'Discontinued', 'No', ['IOPAMIDOL']],
+        ['ISOVUE-M 200', 'Prescription', 'Yes', ['IOPAMIDOL']],
+      ],
+    ],
+    ['NDA020327', 'BRACCO', [['ISOVUE-370', 'Prescription', 'Yes', ['IOPAMIDOL']]]],
+  ],
+  naphcon: [
+    [
+      'NDA020226',
+      'ALCON',
+      [
+        [
+          'NAPHCON-A',
+          'Over-the-counter',
+          'Yes',
+          ['NAPHAZOLINE HYDROCHLORIDE', 'PHENIRAMINE MALEATE'],
+        ],
+      ],
+    ],
+    [
+      'ANDA080229',
+      'ALCON',
+      [['NAPHCON FORTE', 'Discontinued', 'Yes', ['NAPHAZOLINE HYDROCHLORIDE']]],
+    ],
+  ],
+  inderide: [
+    [
+      'NDA019059',
+      'WYETH AYERST',
+      [
+        [
+          'INDERIDE LA 160/50',
+          'Discontinued',
+          'No',
+          ['HYDROCHLOROTHIAZIDE', 'PROPRANOLOL HYDROCHLORIDE'],
+        ],
+      ],
+    ],
+    [
+      'NDA018031',
+      'WYETH PHARMS INC',
+      [
+        [
+          'INDERIDE-40/25',
+          'Discontinued',
+          'Yes',
+          ['HYDROCHLOROTHIAZIDE', 'PROPRANOLOL HYDROCHLORIDE'],
+        ],
+      ],
+    ],
+  ],
 } satisfies Record<string, ApplicationRow[]>;
 
 /*
@@ -4973,6 +5140,70 @@ describe('openfda_drug_profile', () => {
       expect(mockQuery.mock.calls).toHaveLength(7);
     });
   });
+
+  it("shows the label of the application that lists a typed ingredient, not a same-named product's (#179)", async () => {
+    // Two of the original packager's labels openFDA holds for methotrexate, 2026-12-28.
+    const chartwell = labelRecord({
+      set: '2609da8f',
+      generic: 'METHOTREXATE',
+      brand: 'Methotrexate',
+      manufacturer: 'Chartwell RX, LLC',
+      ndc: '62135-772',
+      application: 'ANDA210454',
+      original: true,
+      effective: '20261217',
+    });
+    const hospira = labelRecord({
+      set: 'bd287e89',
+      generic: 'METHOTREXATE',
+      brand: 'Methotrexate',
+      manufacturer: 'Hospira, Inc.',
+      ndc: '61703-124',
+      application: 'NDA011719',
+      original: true,
+      effective: '20261029',
+    });
+    const base = serveProfile({
+      flagged: [chartwell],
+      selection: { results: applications(APPLICATION_ROWS.methotrexate) },
+    });
+    mockQuery.mockImplementation(async (endpoint, params) =>
+      endpoint === 'drug/label' && params.search === ownLabelSearch('NDA011719')
+        ? { meta: meta({ total: 1 }), results: [hospira] }
+        : base(endpoint, params),
+    );
+
+    const result = await runToolContract(drugProfileTool, { drug: 'methotrexate' });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      approval: { applicationNumber: string; sponsor: string } | null;
+      identity: { application_number: string | null; manufacturer: string | null };
+      label: { indications: string | null } | null;
+      meta: { fanOutKey: string };
+      notice?: string;
+    };
+    expect(structured.approval).toMatchObject({
+      applicationNumber: 'NDA011719',
+      sponsor: 'HOSPIRA',
+    });
+    expect(structured.identity).toMatchObject({
+      application_number: 'NDA011719',
+      manufacturer: 'Hospira, Inc.',
+    });
+    expect(structured.label?.indications).toBe('Indications from the Hospira, Inc. label.');
+    expect(structured.meta.fanOutKey).toBe('methotrexate');
+    expect(structured.notice).toBeUndefined();
+    const text = textOfResult(result);
+    expect(text).toContain('**Application number:** NDA011719 | **Sponsor:** HOSPIRA');
+    expect(text).toContain(
+      '**Manufacturer:** Hospira, Inc. | **Application number:** NDA011719 | **Original packager:** yes',
+    );
+    expect(text).toContain('Indications from the Hospira, Inc. label.');
+    expect(text).toContain('fan-out key: `methotrexate`');
+    expect(text).not.toContain('NDA020079');
+    expect(text).not.toContain('a different application');
+  });
 });
 
 /**
@@ -5714,6 +5945,30 @@ describe('pickApplication', () => {
       'NDA017354',
     ],
     ['Ogestrel', 'Ogestrel', APPLICATION_ROWS.ogestrel, 'ANDA075406'],
+    ['methotrexate', 'methotrexate', APPLICATION_ROWS.methotrexate, 'NDA011719'],
+    ['methotrexate sodium', 'methotrexate sodium', APPLICATION_ROWS.methotrexate, 'NDA011719'],
+    ['fluocinonide', 'fluocinonide', APPLICATION_ROWS.fluocinonide, 'NDA016908'],
+    [
+      'dolutegravir sodium',
+      'dolutegravir sodium',
+      APPLICATION_ROWS.dolutegravirSodium,
+      'NDA204790',
+    ],
+    [
+      'netarsudil mesylate',
+      'netarsudil mesylate',
+      APPLICATION_ROWS.netarsudilMesylate,
+      'NDA208254',
+    ],
+    ['fenofibric acid', 'fenofibric acid', APPLICATION_ROWS.fenofibricAcid, 'NDA022418'],
+    ['Isovue', 'IOPAMIDOL', APPLICATION_ROWS.isovue, 'NDA018735'],
+    [
+      'Naphcon',
+      'NAPHAZOLINE HYDROCHLORIDE AND PHENIRAMINE MALEATE',
+      APPLICATION_ROWS.naphcon,
+      'NDA020226',
+    ],
+    ['Inderide', 'Inderide', APPLICATION_ROWS.inderide, 'NDA018031'],
   ] as const)('%s (key %j) picks from its corpus', (input, key, rows, expected) => {
     expect(pick([...rows] as ApplicationRow[], input, key)).toBe(expected);
   });
@@ -5997,7 +6252,7 @@ describe('pickApplication', () => {
       'NDA022044',
     ],
     [
-      'a hyphen after the input does not make a brand prefix',
+      'a hyphen after the input makes no brand prefix when no matched brand has a space there',
       'Cortrophin',
       'CORTICOTROPIN',
       [
@@ -6015,7 +6270,7 @@ describe('pickApplication', () => {
       'NDA008975',
     ],
     [
-      'a slash after the input does not make a brand prefix',
+      'a slash after the input makes no brand prefix when no matched brand has a space there',
       'Alpha',
       'DRUGA',
       [
@@ -6025,7 +6280,7 @@ describe('pickApplication', () => {
       'NDA000002',
     ],
     [
-      'an apostrophe after the input does not make a brand prefix',
+      'an apostrophe after the input makes no brand prefix when no matched brand has a space there',
       'Alpha',
       'DRUGA',
       [
@@ -6033,6 +6288,134 @@ describe('pickApplication', () => {
         ['NDA000002', 'B', [['MY ALPHA', 'Prescription', 'Yes', ['DRUGA']]]],
       ],
       'NDA000002',
+    ],
+    [
+      'a hyphenated brand ranks level with a spaced one, so a later tier decides',
+      'Alpha',
+      'DRUGA',
+      [
+        ['NDA000001', 'A', [['ALPHA READI', 'Prescription', 'No', ['DRUGA']]]],
+        ['NDA000002', 'A', [['ALPHA-250', 'Discontinued', 'Yes', ['DRUGA']]]],
+      ],
+      'NDA000002',
+    ],
+    [
+      'an exact brand outranks both a hyphenated and a spaced one',
+      'Alpha',
+      'DRUGA',
+      [
+        ['NDA000001', 'A', [['ALPHA-250', 'Prescription', 'Yes', ['DRUGA']]]],
+        ['NDA000002', 'A', [['ALPHA READI', 'Prescription', 'Yes', ['DRUGA']]]],
+        ['ANDA000003', 'B', [['ALPHA', 'Discontinued', 'No', ['DRUGA', 'DRUGB']]]],
+      ],
+      'ANDA000003',
+    ],
+    [
+      'leading punctuation earns no prefix tier beside a spaced brand',
+      'Alpha',
+      'DRUGA',
+      [
+        ['NDA000001', 'A', [['-ALPHA ONE', 'Prescription', 'Yes', ['DRUGA']]]],
+        ['ANDA000002', 'B', [['ALPHA TWO', 'Discontinued', 'No', ['DRUGA']]]],
+      ],
+      'ANDA000002',
+    ],
+    [
+      'a spaced brand behind leading punctuation does not count for a hyphenated one',
+      'Alpha',
+      'DRUGA',
+      [
+        ['NDA000001', 'A', [['-ALPHA ONE', 'Discontinued', 'No', ['DRUGA']]]],
+        ['NDA000002', 'A', [['ALPHA-250', 'Discontinued', 'No', ['DRUGA']]]],
+        ['NDA000003', 'B', [['MY ALPHA', 'Prescription', 'Yes', ['DRUGA']]]],
+      ],
+      'NDA000003',
+    ],
+    [
+      'an exact brand is no brand when another application lists the input as an ingredient',
+      'druga',
+      'druga',
+      [
+        ['NDA000001', 'A', [['DRUGA', 'Prescription', 'Yes', ['DRUGB']]]],
+        ['ANDA000002', 'B', [['X', 'None (Tentative Approval)', 'No', ['DRUGA SODIUM']]]],
+      ],
+      'ANDA000002',
+    ],
+    [
+      'a brand prefix is no brand when another application lists the input as an ingredient',
+      'druga',
+      'druga',
+      [
+        ['NDA000001', 'A', [['DRUGA FORTE', 'Prescription', 'Yes', ['DRUGB']]]],
+        ['ANDA000002', 'B', [['X', 'None (Tentative Approval)', 'No', ['DRUGA SODIUM']]]],
+      ],
+      'ANDA000002',
+    ],
+    [
+      "words spread over one product's ingredients, one repeated and a connective between, are an ingredient name",
+      'sodium chloride and sodium bicarbonate',
+      'sodium chloride and sodium bicarbonate',
+      [
+        [
+          'NDA000001',
+          'A',
+          [
+            [
+              'SODIUM CHLORIDE AND SODIUM BICARBONATE',
+              'Prescription',
+              'No',
+              ['DEXTROSE', 'SODIUM CHLORIDE'],
+            ],
+          ],
+        ],
+        [
+          'ANDA000002',
+          'B',
+          [['X', 'Discontinued', 'Yes', ['SODIUM BICARBONATE', 'SODIUM CHLORIDE']]],
+        ],
+      ],
+      'ANDA000002',
+    ],
+    [
+      'words spread over two products are no ingredient name, so the brand counts',
+      'druga drugb',
+      'DRUGC',
+      [
+        [
+          'NDA000001',
+          'A',
+          [
+            ['X', 'Prescription', 'Yes', ['DRUGA']],
+            ['Y', 'Prescription', 'Yes', ['DRUGB']],
+          ],
+        ],
+        ['ANDA000002', 'B', [['DRUGA DRUGB', 'Discontinued', 'No', ['DRUGC', 'DRUGD']]]],
+      ],
+      'ANDA000002',
+    ],
+    [
+      'one word no ingredient holds keeps an ingredient-led name a brand',
+      'Druga Plus',
+      'DRUGB',
+      [
+        ['NDA000001', 'A', [['X', 'Prescription', 'Yes', ['DRUGA']]]],
+        ['ANDA000002', 'B', [['DRUGA PLUS', 'Discontinued', 'No', ['DRUGB', 'DRUGC']]]],
+      ],
+      'ANDA000002',
+    ],
+    [
+      'a brand holding a connective is still a brand',
+      'Kenalog in Orabase',
+      'TRIAMCINOLONE ACETONIDE',
+      [
+        ['NDA000001', 'A', [['KENALOG', 'Prescription', 'Yes', ['TRIAMCINOLONE ACETONIDE']]]],
+        [
+          'NDA012097',
+          'APOTHECON',
+          [['KENALOG IN ORABASE', 'Discontinued', 'No', ['TRIAMCINOLONE ACETONIDE']]],
+        ],
+      ],
+      'NDA012097',
     ],
     [
       'one ingredient outranks a combination for a single name',
@@ -6206,6 +6589,48 @@ describe('pickApplication', () => {
         'metformin',
       )?.application_number,
     ).toBe('ANDA076869');
+  });
+
+  it.each(['ALPHA-250', 'ALPHA/BETA', "ALPHA'S RELIEF"])(
+    '%s outranks a brand that only contains the input when a spaced brand is matched too',
+    (brand) => {
+      const contains: ApplicationRow = [
+        'NDA000001',
+        'A',
+        [['MY ALPHA', 'Prescription', 'Yes', ['DRUGA']]],
+      ];
+      const joined: ApplicationRow = [
+        'NDA000002',
+        'B',
+        [[brand, 'Discontinued', 'Yes', ['DRUGA']]],
+      ];
+      const spaced: ApplicationRow = [
+        'NDA000003',
+        'C',
+        [['ALPHA FORTE', 'Discontinued', 'No', ['DRUGA']]],
+      ];
+
+      expect(pick([contains, joined, spaced], 'Alpha', 'DRUGA')).toBe('NDA000002');
+      expect(pick([contains, joined], 'Alpha', 'DRUGA')).toBe('NDA000001');
+    },
+  );
+
+  it('ranks a brand past products that carry no brand or no ingredients', () => {
+    const [forte] = applications([
+      ['ANDA000003', 'C', [['ALPHA FORTE', 'Discontinued', 'No', ['DRUGA']]]],
+    ]);
+
+    expect(
+      pickApplication(
+        [
+          { application_number: 'NDA000001', products: [{ marketing_status: 'Prescription' }] },
+          { application_number: 'NDA000002', products: [{ brand_name: 'MY ALPHA' }] },
+          forte!,
+        ],
+        'Alpha',
+        'DRUGA',
+      )?.application_number,
+    ).toBe('ANDA000003');
   });
 
   it('picks nothing from no applications', () => {
@@ -6701,6 +7126,7 @@ describe('readDrugName', () => {
     ['阿司匹林', ''],
     [`a ${String.fromCodePoint(0x301)}b`, 'a b'],
     [String.fromCodePoint(0x301, 0x308), ''],
+    [`Ne${String.fromCodePoint(0x301, 0x316)}oral`, 'Neoral'],
     // A mark that overlays an ASCII symbol leaves the symbol, which a phrase reads as a word break too.
     ['a≠b', 'a=b'],
     // #147 — smart punctuation folds where unambiguous; other occurrences still read as spaces.
@@ -6773,6 +7199,10 @@ describe('readDrugName', () => {
       [
         'letters each followed by a combining mark',
         (n) => `e${String.fromCodePoint(0x301)}`.repeat(n / 2),
+      ],
+      [
+        'one letter and a run of combining marks',
+        (n) => `e${String.fromCodePoint(0x301, 0x316).repeat(n / 2)}`,
       ],
       ['one long line ending in a break', (n) => `${'a'.repeat(n - 1)}\n`],
       ['breaks throughout', (n) => '  \r\n'.repeat(n / 4)],

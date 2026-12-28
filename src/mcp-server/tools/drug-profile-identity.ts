@@ -7,6 +7,7 @@
  * @module mcp-server/tools/drug-profile-identity
  */
 
+import { foldDiacritics } from '@/mcp-server/tools/diacritics.js';
 import {
   agreeOnGeneric,
   applicationNames,
@@ -21,7 +22,6 @@ import {
   strings,
 } from '@/mcp-server/tools/drug-profile-sections.js';
 import {
-  foldDiacritics,
   foldSmartPunctuation,
   SEARCH_REFUSED_CHARACTER,
   SEARCH_WHITESPACE,
