@@ -1,19 +1,20 @@
 /**
  * @fileoverview The enrichment a multi-row search tool sets on the page it
  * returns, staged or inline: the matched total, the query echo, and one notice
- * joining what applies to the page, in order — the empty result, the letter-case
- * and phrase-plus hints, the limit clamp or else the end of a cursor walk, a walk openFDA cannot
- * continue, the `fields` projection, the `include` entries that brought nothing
- * back, the paths left out by default, the oversized record, the staging
- * pointer, and the AND-ed clauses one array entry may not meet together. A
- * notice that does not apply to the page or its endpoint returns nothing, so
- * every tool shares the one list.
+ * joining what applies to the page, in order — the empty result, what the dataset
+ * covers, the letter-case and phrase-plus hints, the limit clamp or else the end
+ * of a cursor walk, a walk openFDA cannot continue, the `fields` projection, the
+ * `include` entries that brought nothing back, the paths left out by default, the
+ * oversized record, the staging pointer, and the AND-ed clauses one array entry
+ * may not meet together. A notice that does not apply to the page or its endpoint
+ * returns nothing, so every tool shares the one list.
  * @module mcp-server/tools/search-enrichment
  */
 
 import type { Enrich } from '@cyanheads/mcp-ts-core';
 import {
   comparisonOf,
+  isFileEndpoint,
   OBJECT_ARRAY_PATHS,
   SINGLE_ENTRY_ARRAYS,
 } from '@/mcp-server/tools/field-catalog.js';
@@ -74,6 +75,8 @@ type PageSource =
 type SearchPageEnrichment = PageSource & {
   /** True when the caller supplied an empty `search: ""` that was treated as omitted. */
   blankSearch?: boolean | undefined;
+  /** What the dataset leaves out or ends at, said on every page. */
+  coverage?: string | undefined;
   /** The call's `include`, on a tool that takes one. */
   include?: readonly string[] | undefined;
   /** The notice `prepareSearch` returned with `search`. */
@@ -95,6 +98,7 @@ export function enrichSearchPage(
   ctx: { enrich: Enrich<{ totalResults: number }> },
   {
     blankSearch,
+    coverage,
     include,
     searchNotice,
     noMatch,
@@ -124,8 +128,10 @@ export function enrichSearchPage(
     page.results.length === 0
       ? emptyResultMessage(skip, total, noMatch(), totalUnverified, searchAfter !== undefined)
       : undefined,
+    coverage,
     letterCaseHint(query.endpoint, query.search, total),
-    phrasePlusHint(query.search, total),
+    // The search over an FDA data file reads such a plus as a space.
+    isFileEndpoint(query.endpoint) ? undefined : phrasePlusHint(query.search, total),
     uncatalogedSlashDateHint(query.endpoint, query.search, total),
     pageSizeNotice(size, { ...page, searchAfterBlocked: response?.searchAfterBlocked }) ??
       cursorEndNotice(page, searchAfter),

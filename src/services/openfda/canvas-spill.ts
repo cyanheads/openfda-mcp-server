@@ -23,7 +23,7 @@
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema, type ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { blankAsUnset } from '@/mcp-server/tools/schema-utils.js';
+import { FILE_FIELD_CATALOG, type FileEndpoint } from '@/mcp-server/tools/field-catalog-files.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 import {
@@ -106,7 +106,7 @@ export const stageInput = z
   .boolean()
   .default(false)
   .describe(
-    'Also stage the matched set on a DataCanvas for SQL: openfda_dataframe_describe lists its columns, then openfda_dataframe_query runs the SQL. Staging is bounded (staged_rows says how many rows landed); for a distribution over the whole match, use openfda_count_values.',
+    'Also stage the matched set on a DataCanvas for SQL: openfda_dataframe_describe lists its columns, then openfda_dataframe_query runs the SQL. Staging is bounded (staged_rows says how many rows landed); for a distribution over a whole openFDA match, use openfda_count_values.',
   );
 
 /**
@@ -115,9 +115,7 @@ export const stageInput = z
  * would. A malformed id fails `CanvasIdSchema` at argument validation; an
  * unknown one answers {@link canvasNotFoundError}.
  */
-export const canvasIdInput = blankAsUnset(CanvasIdSchema.optional(), {
-  field: 'canvas_id',
-}).describe(
+export const canvasIdInput = CanvasIdSchema.optional().describe(
   'canvas_id from an earlier staged call to openfda_search_* or openfda_lookup_ndc: stages this call onto that canvas too (as stage=true does), so its tables can be joined.',
 );
 
@@ -157,6 +155,20 @@ export function varcharColumns(names: readonly string[]): ColumnSchema[] {
 }
 
 /**
+ * Staged columns for a dataset read from an FDA file, whose records carry the
+ * cataloged fields and no others: a true or false field as BOOLEAN, a list as
+ * JSON, and the rest as text, dates included, since FDA writes `Date TBD` in some.
+ */
+export function fileCanvasSchema(endpoint: FileEndpoint): ColumnSchema[] {
+  const types = new Map<string, ColumnSchema['type']>();
+  for (const { path, type } of FILE_FIELD_CATALOG[endpoint].flatMap(({ fields }) => fields)) {
+    const [column = '', nested] = path.split('.');
+    types.set(column, nested ? 'JSON' : type === 'boolean' ? 'BOOLEAN' : 'VARCHAR');
+  }
+  return [...types].map(([name, type]) => ({ name, type, nullable: true }));
+}
+
+/**
  * `canvas_not_found` contract entry shared by every search tool that can stage.
  * Raised by the framework's `canvas.acquire()` inside `spillSearch`, below the
  * handler, hence `thrownBy: 'service'`. A malformed id never gets this far —
@@ -165,7 +177,7 @@ export function varcharColumns(names: readonly string[]): ColumnSchema[] {
 export const canvasNotFoundError = {
   reason: 'canvas_not_found',
   code: JsonRpcErrorCode.NotFound,
-  when: 'The canvas_id is well-formed but names no active canvas — expired or never minted.',
+  when: 'The canvas_id is well-formed but names no active canvas: it expired, was closed to make room for another, or never existed.',
   recovery:
     'Omit canvas_id to stage onto a fresh canvas, or pass a canvas_id copied from a recent response.',
   thrownBy: 'service',
@@ -182,7 +194,7 @@ export const canvasCapacityExhaustedError = {
   when: 'canvas_id was omitted and the active canvas cap is already reached.',
   retryable: true,
   recovery:
-    'Pass a canvas_id you already hold to stage onto it, or retry once idle canvases expire.',
+    'Pass a canvas_id you already hold to stage onto it, or retry in 10 minutes or more, once an idle canvas can be closed.',
   thrownBy: 'service',
 } as const;
 
@@ -225,7 +237,7 @@ export const canvasOutputShape = {
     .enum(STAGING_STOP_CAUSES)
     .optional()
     .describe(
-      'Why staging stopped short of meta.total (upstream_end: openFDA served no more records). Only when truncated is.',
+      'Why staging stopped short of meta.total (upstream_end: the source served no more). Only when truncated is.',
     ),
 };
 
@@ -262,6 +274,33 @@ export interface OpenFdaSpillResult {
   total: number;
   /** What stopped the drain short of `total`; absent when every matched record was staged. */
   truncatedBy?: StagingStopCause | undefined;
+}
+
+/** Whether `value` is a list whose every entry, nested lists included, is a scalar or `null`. */
+function isScalarList(value: unknown): value is unknown[] {
+  return (
+    Array.isArray(value) &&
+    value.every((entry) => entry === null || typeof entry !== 'object' || isScalarList(entry))
+  );
+}
+
+/**
+ * The row to stage for an openFDA `record`: each list in one of `textColumns`,
+ * the table's VARCHAR columns, as comma-joined text (`Rheumatology,Oncology`),
+ * so an equality test on the column finds it. Handed the array, the canvas would
+ * store JSON text. A list that holds an object is left to it, since joined it
+ * would read `[object Object]`. Returns a copy when it joins anything: the probe
+ * records are also the inline page, which keeps its arrays.
+ */
+function stagedRow(
+  record: Record<string, unknown>,
+  textColumns: readonly string[],
+): Record<string, unknown> {
+  const joined = textColumns.flatMap((name) => {
+    const value = record[name];
+    return isScalarList(value) ? [[name, value.join(',')] as const] : [];
+  });
+  return joined.length > 0 ? { ...record, ...Object.fromEntries(joined) } : record;
 }
 
 /** Canvas table handle — `spilled_<8 hex>`, matching the framework's spillover naming. */
@@ -378,9 +417,12 @@ export async function spillSearch(opts: {
   let rowCap = after === undefined ? Math.min(sizeRows, OPENFDA_MAX_ROWS) : sizeRows;
   let stoppedBy: StagingStopCause | undefined;
   let failedPageReason: string | undefined;
+  const textColumns = schema.filter(({ type }) => type === 'VARCHAR').map(({ name }) => name);
+  const staged = (records: Record<string, unknown>[]) =>
+    records.map((record) => stagedRow(record, textColumns));
 
   async function* drain(): AsyncGenerator<Record<string, unknown>> {
-    yield* probe.results;
+    yield* staged(probe.results);
     let fetched = probe.results.length;
     const pageBySkip = (why: string) => {
       ctx.log.debug('Staging walk goes on by skip', { endpoint, position: fetched, why });
@@ -442,7 +484,7 @@ export async function spillSearch(opts: {
         continue;
       }
       if (page.results.length === 0) break;
-      yield* page.results;
+      yield* staged(page.results);
       fetched += page.results.length;
       if (page.results.length < pageLimit) break;
       if (value !== undefined) {
@@ -461,7 +503,7 @@ export async function spillSearch(opts: {
   // A drain that ended on an empty or short page before `total` was served fewer records than openFDA counted.
   const truncatedBy = total > handle.rowCount ? (stoppedBy ?? 'upstream_end') : undefined;
 
-  ctx.log.info('Staged openFDA search on canvas', {
+  ctx.log.info('Staged search on canvas', {
     endpoint,
     canvasId: instance.canvasId,
     tableName: handle.tableName,

@@ -469,6 +469,48 @@ describe('device clearances staging — one column list per pathway (#105)', DUC
   });
 });
 
+describe('AI-enabled device list staging (#183)', DUCKDB_SUITE, () => {
+  const COLUMNS = [
+    'submission_number',
+    'decision_date',
+    'device_name',
+    'company',
+    'panel',
+    'product_code',
+  ];
+
+  it('stages the fields of the list, a blank cell as NULL, and unions with another staging', async () => {
+    DATASETS['device/ai-enabled'] = [
+      {
+        submission_number: 'K254302',
+        decision_date: '2026-09-30',
+        device_name: 'ECG Analysis Software (AiTiALVSD)',
+        company: 'Medical AI Co., Ltd.',
+        panel: 'Cardiovascular',
+        product_code: 'QYE',
+      },
+      { submission_number: 'P130020/S005', decision_date: '2025-11-21' },
+    ];
+    const first = await stage({ pathway: 'ai_enabled' });
+    const { columns, rowCount } = await columnsOf(first.canvas_id, first.canvas_table);
+    expect(columns.map((c) => c.name)).toEqual(COLUMNS);
+    expect(columns.every((c) => c.type === 'VARCHAR')).toBe(true);
+    expect(rowCount).toBe(2);
+
+    DATASETS['device/ai-enabled'] = [{ submission_number: 'DEN250057', panel: 'Cardiovascular' }];
+    const second = await stage({ pathway: 'ai_enabled', canvas_id: first.canvas_id });
+    const { rows } = await query(
+      first.canvas_id,
+      `SELECT * FROM ${first.canvas_table} UNION ALL SELECT * FROM ${second.canvas_table} ORDER BY submission_number`,
+    );
+    expect(rows.map((r) => [r.submission_number, r.panel, r.product_code])).toEqual([
+      ['DEN250057', 'Cardiovascular', null],
+      ['K254302', 'Cardiovascular', 'QYE'],
+      ['P130020/S005', null, null],
+    ]);
+  });
+});
+
 describe('device classification staging (#96)', DUCKDB_SUITE, () => {
   it('stages all 17 classification fields, openfda as JSON, with no sort on any request', async () => {
     const staged = await stage({ pathway: 'classification' });

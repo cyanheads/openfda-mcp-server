@@ -12,11 +12,12 @@ import {
   type Operand,
   type ParsedSearch,
   parseSearch,
+  type QueryNode,
   type SourceSpan,
   UPPERCASE_OPERATORS,
   unescaped,
 } from '@/mcp-server/tools/search-clauses.js';
-import { escapedTerm, splice } from '@/mcp-server/tools/search-rewrites.js';
+import { splice, wholeValue } from '@/mcp-server/tools/search-rewrites.js';
 
 /** `written` in the letter case of `stored`, which it equals otherwise; escapes stay. */
 function inCaseOf(written: string, stored: string): string {
@@ -110,7 +111,9 @@ function multiWordStoredIndex(field: FieldEntry): MultiWordStoredIndex | null {
  * Find every unquoted multi-word `storedValues` match inside `field:( … )`
  * groups, longest match first so `"No information provided"` wins over `"No"`.
  * Also handles stored values with parenthesized tails such as
- * `"None (Tentative Approval)"` and `"Expedited (15-Day)"`.
+ * `"None (Tentative Approval)"` and `"Expedited (15-Day)"`. `covered` is sorted
+ * by `start`, as {@link isCovered} needs: a group is read before the ones inside
+ * it, so a match can stand before one found earlier.
  */
 function collectGroupStoredValueEdits(
   endpoint: string,
@@ -119,10 +122,11 @@ function collectGroupStoredValueEdits(
 ): { edits: { span: SourceSpan; text: string }[]; covered: SourceSpan[] } {
   const edits: { span: SourceSpan; text: string }[] = [];
   const covered: SourceSpan[] = [];
-  let lastEditEnd = -1;
+  /** The groups a match took as its parenthesized tail. No stored value nests one inside another. */
+  const tails = new Set<QueryNode>();
 
   for (const group of parsed.groups) {
-    if (group.content.start < lastEditEnd) continue;
+    if (tails.has(group)) continue;
     const { field: path, operands } = group;
     if (path === undefined || operands.length < 2) continue;
     const field = caseSensitiveField(endpoint, path);
@@ -165,11 +169,11 @@ function collectGroupStoredValueEdits(
         const candidate = parts.slice(0, len).join(' ').toLowerCase();
         const canonical = index.byLower.get(candidate);
         if (canonical !== undefined) {
-          const end = (operands[i + len - 1] as Operand).span.end;
-          const span = { start: first.span.start, end };
+          const words = operands.slice(i, i + len);
+          const span = { start: first.span.start, end: (words[len - 1] as Operand).span.end };
           edits.push({ span, text: `"${canonical}"` });
           covered.push(span);
-          if (end > lastEditEnd) lastEditEnd = end;
+          for (const { node } of words) if (node.kind === 'group') tails.add(node);
           matched = len;
           break;
         }
@@ -177,7 +181,7 @@ function collectGroupStoredValueEdits(
       i += matched > 0 ? matched : 1;
     }
   }
-  return { edits, covered };
+  return { edits, covered: covered.toSorted((a, b) => a.start - b.start) };
 }
 
 /**
@@ -288,12 +292,9 @@ export function rewriteLetterCase(endpoint: string, search: string): string {
         if (!hasOperatorWord) continue;
         if (storedWords.every((word, idx) => word === writtenWords[idx])) continue;
         for (const op of run) handled.add(op.node);
-        const text = storedWords.some((word) => /[*\\]/.test(word))
-          ? escapedTerm(storedWords)
-          : `"${storedWords.join(' ')}"`;
         const start = (run[0] as Operand).span.start;
         const end = (run[run.length - 1] as Operand).span.end;
-        edits.push({ span: { start, end }, text });
+        edits.push({ span: { start, end }, text: wholeValue(storedWords) });
       }
     }
   }

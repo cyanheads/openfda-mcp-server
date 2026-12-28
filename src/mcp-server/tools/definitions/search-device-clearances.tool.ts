@@ -1,7 +1,8 @@
 /**
  * @fileoverview Tool for searching FDA device premarket records: 510(k)
- * clearances, PMA approvals, and the product classification registry. The
- * `pathway` picks the endpoint, and with it the identity key, the bare-browse
+ * clearances, PMA approvals, the product classification registry, and FDA's list
+ * of AI-enabled devices, which is a file and not an openFDA endpoint. The
+ * `pathway` picks the dataset, and with it the identity key, the bare-browse
  * sort, the page size, and the staged column list. 510(k) records carry a
  * summary narrative and run several kilobytes each, so `limit`'s default and cap
  * follow the pathway, and a page holding a record over 24,000 bytes names its
@@ -17,28 +18,35 @@ import { formatFieldHint } from '@/mcp-server/tools/field-catalog.js';
 import {
   emptyPageBody,
   formatRemainingFields,
+  listBlock,
   projectedRecordLines,
   recordLine,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
 import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
+  CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
   limitAboveCapError,
-  optionalSortExpression,
   type PageKind,
   pageLimitBy,
-  pageMetaOutput,
+  pageMetaWithFilesOutput,
   searchNoticeField,
   skipInput,
   sortDescription,
+  sortExpression,
 } from '@/mcp-server/tools/schema-utils.js';
-import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import {
+  optionalSearchInput,
+  SEARCH_ALIASES,
+  SEARCH_SYNTAX_NOTE,
+} from '@/mcp-server/tools/search-expression.js';
 import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
   canvasIdInput,
   canvasOutputShape,
+  fileCanvasSchema,
   STAGING_WORKFLOW,
   stageInput,
   varcharColumns,
@@ -141,6 +149,56 @@ const CLASSIFICATION_CANVAS_SCHEMA = stagedColumns([
 ]);
 
 /**
+ * Every top-level field `device/udi` returns but `gmdn_terms`, which the service
+ * leaves off each record; none is `openfda`, which sits inside `product_codes`.
+ * Read over 18,806 records on 2026-12-28.
+ */
+const UDI_CANVAS_SCHEMA: ColumnSchema[] = [
+  ...varcharColumns([
+    'public_device_record_key',
+    'brand_name',
+    'version_or_model_number',
+    'catalog_number',
+    'company_name',
+    'labeler_duns_number',
+    'device_description',
+    'mri_safety',
+    'commercial_distribution_status',
+    'commercial_distribution_end_date',
+    'record_status',
+    'device_count_in_base_package',
+    'is_rx',
+    'is_otc',
+    'is_single_use',
+    'is_kit',
+    'is_combination_product',
+    'is_hct_p',
+    'is_pm_exempt',
+    'is_direct_marking_exempt',
+    'is_labeled_as_nrl',
+    'is_labeled_as_no_nrl',
+    'has_lot_or_batch_number',
+    'has_serial_number',
+    'has_manufacturing_date',
+    'has_expiration_date',
+    'has_donation_id_number',
+    'publish_date',
+    'public_version_date',
+    'public_version_number',
+    'public_version_status',
+  ]),
+  ...[
+    'identifiers',
+    'device_sizes',
+    'product_codes',
+    'premarket_submissions',
+    'sterilization',
+    'storage',
+    'customer_contacts',
+  ].map((name): ColumnSchema => ({ name, type: 'JSON', nullable: true })),
+];
+
+/**
  * The 510(k) and PMA no-match hint: `device/510k` matches
  * `advisory_committee_description` only as its whole value, while `device/pma`
  * matches any word of it.
@@ -149,12 +207,22 @@ const CLEARANCES_EMPTY_HINT =
   'No matching device clearances found. Try broadening the search — use applicant, product_code, advisory_committee_description, or openfda.device_name fields. On 510(k), advisory_committee_description matches only the whole value, e.g. advisory_committee_description:"Cardiovascular".';
 
 /**
- * What each `pathway` reads: the endpoint; the keys that tell its records apart,
+ * What a `pathway` reads: the endpoint; the keys that tell its records apart,
  * kept on every `fields`-projected record (a PMA supplement shares its PMA's
  * number, so PMA keeps both); the sort a bare browse sends — none on
  * classification, whose records carry no date (`decision_date:desc` answers HTTP
- * 500 there); the staged column list; and the empty-result hint.
+ * 500 there); the staged column list; the empty-result hint; and, for the AI list,
+ * the limits every page states.
  */
+interface Pathway {
+  coverage?: (lastUpdated: string) => string;
+  emptyHint: string;
+  endpoint: PageKind;
+  identityKeys: readonly string[];
+  newestFirst: string | undefined;
+  schema: ColumnSchema[];
+}
+
 const PATHWAYS = {
   '510k': {
     endpoint: 'device/510k',
@@ -178,48 +246,170 @@ const PATHWAYS = {
     emptyHint:
       'No matching device classifications found. Try broadening the search — use product_code, device_name, regulation_number, device_class, or submission_type_id fields.',
   },
-} as const satisfies Record<
-  string,
-  {
-    emptyHint: string;
-    endpoint: PageKind;
-    identityKeys: readonly string[];
-    newestFirst: string | undefined;
-    schema: ColumnSchema[];
-  }
->;
+  ai_enabled: {
+    endpoint: 'device/ai-enabled',
+    identityKeys: ['submission_number'],
+    newestFirst: NEWEST_FIRST,
+    schema: fileCanvasSchema('device/ai-enabled'),
+    emptyHint: 'No matching AI-enabled devices found. Try one word of device_name or company.',
+    coverage: (lastUpdated: string) =>
+      `FDA calls this list not comprehensive, so a device missing from it may still use AI. It covers decisions through ${lastUpdated}.`,
+  },
+  udi: {
+    endpoint: 'device/udi',
+    identityKeys: ['public_device_record_key'],
+    newestFirst: 'publish_date:desc',
+    schema: UDI_CANVAS_SCHEMA,
+    emptyHint:
+      'No matching device found. A model number can be stored under catalog_number instead of version_or_model_number, so try both. identifiers.id matches a whole number, and a few are stored without their leading zeros. premarket_submissions.submission_number is on 31% of records, so finding none does not mean the device was never cleared.',
+  },
+} as const satisfies Record<string, Pathway>;
 
 /**
  * Every pathway's identity keys, in the order `format()` looks for a projected
- * record's heading: 510(k) and PMA records carry `product_code` too, so their
- * own keys come first.
+ * record's heading: 510(k), PMA, and AI-enabled records carry `product_code` too,
+ * so their own keys come first.
  */
-const HEADING_KEYS = ['k_number', 'pma_number', 'supplement_number', 'product_code'] as const;
+const HEADING_KEYS = [
+  'public_device_record_key',
+  'k_number',
+  'pma_number',
+  'supplement_number',
+  'submission_number',
+  'product_code',
+] as const;
+
+/** One entry of a list on a `device/udi` record. */
+type UdiEntry = Record<string, unknown>;
+
+/** What a list on a `device/udi` record is called, what leads each entry, and the keys that lead renders. */
+interface UdiList {
+  key: string;
+  label: string;
+  lead: (entry: UdiEntry) => unknown[];
+  rendered: readonly string[];
+}
+
+/** The lists that say what the device is, then the ones that say how to keep it and whom to ask. */
+const UDI_IDENTITY_LISTS: readonly UdiList[] = [
+  {
+    key: 'device_sizes',
+    label: 'Sizes',
+    // A value means nothing without its type and unit, so the three share one item.
+    lead: ({ type, text, value, unit }) => [type, text, [value, unit].filter(Boolean).join(' ')],
+    rendered: ['type', 'text', 'value', 'unit'],
+  },
+  {
+    key: 'identifiers',
+    label: 'Identifiers',
+    lead: ({ id, type, issuing_agency }) => [id, type, issuing_agency],
+    rendered: ['id', 'type', 'issuing_agency'],
+  },
+  {
+    key: 'product_codes',
+    label: 'Product codes',
+    lead: ({ code, name }) => [code, name],
+    rendered: ['code', 'name'],
+  },
+  {
+    key: 'premarket_submissions',
+    label: 'Premarket submissions',
+    lead: ({ submission_number, supplement_number }) => [
+      submission_number,
+      supplement_number && `supplement ${supplement_number}`,
+    ],
+    rendered: ['submission_number', 'supplement_number'],
+  },
+];
+const UDI_HANDLING_LISTS: readonly UdiList[] = [
+  {
+    key: 'storage',
+    label: 'Storage',
+    lead: ({ type }) => [type],
+    rendered: ['type'],
+  },
+  {
+    key: 'customer_contacts',
+    label: 'Customer contacts',
+    lead: ({ phone, email }) => [phone, email],
+    rendered: ['phone', 'email'],
+  },
+];
+
+/**
+ * A `device/udi` record: brand and model in the heading, what the device is, each
+ * list with its entries whole, then every other field. A missing field is left
+ * out, never filled in.
+ */
+function deviceLines(r: Record<string, unknown>): string[] {
+  const lists = (from: readonly UdiList[]) =>
+    from.flatMap(({ key, label, lead, rendered }) =>
+      Array.isArray(r[key]) ? listBlock(label, r[key] as UdiEntry[], lead, rendered) : [],
+    );
+  const title = [r.brand_name, r.version_or_model_number].filter(Boolean).join(': ');
+  const company = [
+    r.company_name && recordLine`**Company:** ${r.company_name}`,
+    r.catalog_number && recordLine`**Catalog number:** ${r.catalog_number}`,
+  ].filter(Boolean);
+  const listed = [...UDI_IDENTITY_LISTS, ...UDI_HANDLING_LISTS]
+    .map(({ key }) => key)
+    .filter((key) => Array.isArray(r[key]));
+  return [
+    recordLine`### ${title || r.public_device_record_key}`,
+    ...(r.device_description ? [recordLine`**Description:** ${r.device_description}`] : []),
+    ...(company.length > 0 ? [company.join(' | ')] : []),
+    ...(r.mri_safety ? [recordLine`**MRI safety:** ${r.mri_safety}`] : []),
+    ...(r.commercial_distribution_status
+      ? [recordLine`**Distribution:** ${r.commercial_distribution_status}`]
+      : []),
+    ...lists(UDI_IDENTITY_LISTS),
+    ...formatRemainingFields(
+      r,
+      new Set([
+        ...(title ? [] : ['public_device_record_key']),
+        'brand_name',
+        'version_or_model_number',
+        'device_description',
+        'company_name',
+        'catalog_number',
+        'mri_safety',
+        'commercial_distribution_status',
+        ...listed,
+      ]),
+    ),
+    ...lists(UDI_HANDLING_LISTS),
+  ];
+}
 
 export const searchDeviceClearancesTool = tool('openfda_search_device_clearances', {
-  description: `Search FDA device premarket records: 510(k) clearances, PMA approvals, and the product classification registry (class and required submission type per product code).${STAGING_WORKFLOW}`,
+  description: `Look up a medical device by the number in its barcode (UDI) or its model number, or search FDA device premarket records: 510(k) clearances, PMA approvals, the product classification registry (class and required submission type per product code), and FDA's list of AI-enabled devices.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
+  inputAliases: SEARCH_ALIASES,
 
   input: z.object({
     pathway: z
-      .enum(['510k', 'pma', 'classification'])
+      .enum(['510k', 'pma', 'classification', 'ai_enabled', 'udi'])
       .describe(
-        "Premarket pathway. 510(k) is the most common; PMA is for higher-risk devices; classification is the product-code registry: each device type's class and the submission it requires.",
+        "Premarket pathway. 510(k) is the most common; PMA is for higher-risk devices; classification is the product-code registry: each device type's class and the submission it requires; ai_enabled is FDA's list of AI-enabled devices (FDA now says super intelligence, SI), which is not complete: an unlisted device may still use AI; udi is the device identifier database: one record per device version, with its barcode numbers, sizes, MRI safety, and submission numbers.",
       ),
     search: optionalSearchInput('openfda_search_device_clearances').describe(
-      `openFDA search query, e.g. applicant:"medtronic", advisory_committee_description:"Cardiovascular", product_code:"DXN", openfda.device_name:"catheter"; on classification, device_class:"3" or submission_type_id:"4" (510(k) exempt). Omit to browse newest first (unsorted on classification). ${SEARCH_SYNTAX_NOTE}`,
+      `Search query, e.g. applicant:"medtronic", advisory_committee_description:"Cardiovascular", product_code:"DXN", openfda.device_name:"catheter"; on classification, device_class:"3" or submission_type_id:"4" (510(k) exempt); on ai_enabled, company:"viz" or panel:"Cardiovascular"; on udi, identifiers.id:"08717648227325" (a whole barcode scan works too) or version_or_model_number:"W1DR01". Omit to browse newest first (unsorted on classification). ${SEARCH_SYNTAX_NOTE}`,
     ),
-    sort: optionalSortExpression('openfda_search_device_clearances').describe(
-      sortDescription({
-        newest: `${NEWEST_FIRST} (classification records carry no date, so a classification browse is unsorted)`,
-      }),
-    ),
+    sort: sortExpression()
+      .optional()
+      .describe(
+        sortDescription({
+          newest: `${NEWEST_FIRST} (publish_date:desc on udi; classification records carry no date, so a classification browse is unsorted)`,
+        }),
+      ),
     limit: pageLimitBy(
       'pathway',
       [
         ['510k', 'device/510k'],
         ['pma', 'device/pma'],
         ['classification', 'device/classification'],
+        ['ai_enabled', 'device/ai-enabled'],
+        ['udi', 'device/udi'],
       ],
       'Records per page.',
     ),
@@ -230,7 +420,7 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
       .describe(
         fieldsDescription(
           [
-            'k_number on 510(k); pma_number and supplement_number on PMA; product_code on classification',
+            'k_number on 510(k); pma_number and supplement_number on PMA; product_code on classification; submission_number on ai_enabled; public_device_record_key on udi',
           ],
           ['decision_date', 'applicant'],
         ),
@@ -248,11 +438,11 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
   }),
 
   output: z.object({
-    meta: pageMetaOutput,
+    meta: pageMetaWithFilesOutput,
     results: z
       .array(z.record(z.string(), z.any()))
       .describe(
-        '510(k), PMA, or classification records — 510(k) carries k_number, device_name, applicant, product_code, decision_date, decision_description, advisory_committee_description; PMA carries pma_number, trade_name, generic_name, supplement_number plus shared applicant/product_code/decision_date and decision_code; classification carries product_code, device_name, device_class, regulation_number, submission_type_id, definition, and the *_flag fields.',
+        'Records of the pathway — 510(k) carries k_number, device_name, applicant, product_code, decision_date, decision_description, advisory_committee_description; PMA carries pma_number, trade_name, generic_name, supplement_number plus shared applicant/product_code/decision_date and decision_code; classification carries product_code, device_name, device_class, regulation_number, submission_type_id, definition, and the *_flag fields; ai_enabled carries decision_date, device_name, company, panel, product_code, and submission_number, which opens the full record as k_number on 510k (K, DEN) or pma_number on pma (P); udi carries brand_name, version_or_model_number, mri_safety, identifiers, device_sizes, product_codes, and premarket_submissions.',
       ),
     ...cursorOutputShape,
     ...oversizedRecordOutputShape,
@@ -266,15 +456,21 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
     effectiveQuery: z
       .string()
       .optional()
-      .describe('Search filter applied to the device query, as submitted to openFDA'),
-    notice: searchNoticeField([LEFT_OUT_NOTICE_TOPIC]),
+      .describe('Search filter applied to the device query, as run'),
+    notice: searchNoticeField([
+      LEFT_OUT_NOTICE_TOPIC,
+      'limits of the AI list',
+      CONJOINED_ARRAY_NOTICE_TOPIC,
+    ]),
   },
 
   errors: [limitAboveCapError, ...searchPageErrors],
 
   handler(input, ctx) {
-    const { emptyHint, endpoint, identityKeys, newestFirst, schema } = PATHWAYS[input.pathway];
+    const pathway: Pathway = PATHWAYS[input.pathway];
+    const { coverage, emptyHint, endpoint, identityKeys, newestFirst, schema } = pathway;
     return runSearchPage(input, ctx, {
+      coverage,
       endpoint,
       identityKeys,
       newest: newestFirst,
@@ -325,8 +521,10 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
         lines.push(...projectedRecordLines(r, HEADING_KEYS), '');
         continue;
       }
+      // Device identifier record
+      if (r.public_device_record_key) lines.push(...deviceLines(r));
       // 510(k)
-      if (r.k_number) {
+      else if (r.k_number) {
         lines.push(recordLine`### ${r.k_number}: ${r.device_name ?? 'Unknown device'}`);
         lines.push(
           recordLine`**Applicant:** ${r.applicant ?? 'N/A'} | **Product code:** ${r.product_code ?? 'N/A'}`,
@@ -360,6 +558,15 @@ export const searchDeviceClearancesTool = tool('openfda_search_device_clearances
           lines.push(recordLine`**Advisory committee:** ${r.advisory_committee_description}`);
         if (r.supplement_number) lines.push(recordLine`**Supplement:** ${r.supplement_number}`);
         lines.push(...formatRemainingFields(r, renderedPma));
+      }
+      // AI-enabled device list — the only shape with a top-level submission_number.
+      else if (r.submission_number) {
+        lines.push(
+          r.device_name
+            ? recordLine`### ${r.submission_number}: ${r.device_name}`
+            : recordLine`### ${r.submission_number}`,
+        );
+        lines.push(...formatRemainingFields(r, new Set(['submission_number', 'device_name'])));
       }
       // Classification — the only shape with a top-level device_class. The labels
       // keep the code beside them (`Class II (2)`), so the raw value still reaches content[].

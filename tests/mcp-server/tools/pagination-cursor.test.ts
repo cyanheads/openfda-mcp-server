@@ -13,6 +13,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
+import { searchTobaccoReportsTool } from '@/mcp-server/tools/definitions/search-tobacco-reports.tool.js';
 import {
   type CursorQuery,
   cursorBlockedNotice,
@@ -25,6 +26,7 @@ import {
 } from '@/mcp-server/tools/pagination-cursor.js';
 import type { OpenFdaQueryParams, OpenFdaResponse } from '@/services/openfda/types.js';
 import { linearTiming } from '../../helpers/cpu-timing.js';
+import { parsedArguments } from '../../helpers/parsed-arguments.js';
 
 const QUERY: CursorQuery = {
   endpoint: 'tobacco/problem',
@@ -90,10 +92,9 @@ describe('the cursor input', () => {
     expect(schema.required ?? []).not.toContain('cursor');
   });
 
-  it('treats an empty string as unset by default (#148)', () => {
-    const parsed = cursorInput.safeParse('');
-    expect(parsed.success).toBe(true);
-    if (parsed.success) expect(parsed.data).toBeUndefined();
+  it('treats an empty string as unset by default (#148)', async () => {
+    const parsed = await parsedArguments(searchTobaccoReportsTool, { cursor: '' });
+    expect(parsed.cursor).toBeUndefined();
   });
 
   it.each([
@@ -368,9 +369,9 @@ describe('cursorBlockedNotice', () => {
 });
 
 describe('the next_cursor output', () => {
-  it('says the cursor is present only while openFDA can continue the walk, in one sentence', () => {
+  it('says the cursor is present only while the walk can continue, in one sentence', () => {
     const description = cursorOutputShape.next_cursor.description ?? '';
-    expect(description).toContain('and openFDA can continue the walk');
+    expect(description).toContain('and the walk can continue');
     expect(description.match(/[.;]\s/g) ?? []).toHaveLength(1);
   });
 });

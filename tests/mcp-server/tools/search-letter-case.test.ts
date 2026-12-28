@@ -116,6 +116,106 @@ describe('rewriteLetterCase', () => {
     expect(rewriteLetterCase(endpoint, search)).toBe(expected);
   });
 
+  /*
+   * #177 — the walk reads an outer group before the ones inside it, so a match
+   * can come after a group it has not read yet.
+   */
+  it.each([
+    // An inner group before, between, and two levels below the outer matches.
+    [
+      'cosmetic/event',
+      'report_type:((non-expedited (periodic)) OR expedited (15-day))',
+      'report_type:(("Non-Expedited (Periodic)") OR "Expedited (15-Day)")',
+    ],
+    [
+      'cosmetic/event',
+      'report_type:((expedited (15-day)) OR expedited (15-day))',
+      'report_type:(("Expedited (15-Day)") OR "Expedited (15-Day)")',
+    ],
+    [
+      'cosmetic/event',
+      'report_type:(expedited (15-day) OR (non-expedited (periodic)) OR expedited (15-day))',
+      'report_type:("Expedited (15-Day)" OR ("Non-Expedited (Periodic)") OR "Expedited (15-Day)")',
+    ],
+    [
+      'drug/shortages',
+      'therapeutic_category:(((medical imaging) OR inborn errors) OR total parenteral nutrition)',
+      'therapeutic_category:((("Medical Imaging") OR "Inborn Errors") OR "Total Parenteral Nutrition")',
+    ],
+    // `No` is a stored value too: the word inside the inner match stays part of it.
+    [
+      'tobacco/problem',
+      'nonuser_affected:(no OR (no information provided) OR no information provided)',
+      'nonuser_affected:(No OR ("No information provided") OR "No information provided")',
+    ],
+    // The parentheses of `(15-day)` are the value's own, wherever the match stands.
+    [
+      'cosmetic/event',
+      'report_type:(expedited (15-day) OR (expedited (15-day)))',
+      'report_type:("Expedited (15-Day)" OR ("Expedited (15-Day)"))',
+    ],
+    [
+      'cosmetic/event',
+      'report_type:(expedited (15-day) OR direct)',
+      'report_type:("Expedited (15-Day)" OR Direct)',
+    ],
+    // Two field groups, the second one's match after both.
+    [
+      'drug/shortages',
+      'status:((to be discontinued) OR to be discontinued) AND status:((to be discontinued) OR to be discontinued)',
+      'status:(("To Be Discontinued") OR "To Be Discontinued") AND status:(("To Be Discontinued") OR "To Be Discontinued")',
+    ],
+  ])('%s quotes a listed value at any depth of %j', (endpoint, search, expected) => {
+    expect(rewriteLetterCase(endpoint, search)).toBe(expected);
+    expect(rewriteLetterCase(endpoint, expected)).toBe(expected);
+  });
+
+  /** Every nesting of up to three values, each alone or in a group before, between, or after the others. */
+  it('quotes every listed value of several words, whatever groups stand around it', () => {
+    const values: [string, string, string[]][] = [
+      [
+        'cosmetic/event',
+        'report_type',
+        ['Expedited (15-Day)', 'Non-Expedited (Periodic)', 'Direct'],
+      ],
+      ['tobacco/problem', 'nonuser_affected', ['No', 'No information provided', 'Yes']],
+      ['drug/shortages', 'status', ['To Be Discontinued', 'Current', 'Resolved']],
+    ];
+    /** Each way to put `parts`, joined by `OR`, in groups of one or more. */
+    const nestings = (parts: string[], depth: number): string[] => {
+      const flat = parts.join(' OR ');
+      if (depth === 0) return [flat];
+      const out = new Set([flat]);
+      for (let from = 0; from < parts.length; from += 1) {
+        for (let to = from + 1; to <= parts.length; to += 1) {
+          for (const inner of nestings(parts.slice(from, to), depth - 1)) {
+            out.add([...parts.slice(0, from), `(${inner})`, ...parts.slice(to)].join(' OR '));
+          }
+        }
+      }
+      return [...out];
+    };
+    let checked = 0;
+    for (const [endpoint, path, stored] of values) {
+      const quoted = (value: string) => (value.includes(' ') ? `"${value}"` : value);
+      for (const a of stored) {
+        for (const b of stored) {
+          for (const c of stored) {
+            const typed = nestings(['@0', '@1', '@2'], 3);
+            for (const shape of typed) {
+              const fill = (write: (value: string) => string) =>
+                `${path}:(${shape.replace(/@(\d)/g, (_match, i: string) => write([a, b, c][Number(i)] as string))})`;
+              checked += 1;
+              const search = fill((value) => value.toLowerCase());
+              expect(rewriteLetterCase(endpoint, search), search).toBe(fill(quoted));
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(1_000);
+  });
+
   // `product_code:NOT` is a parse error, and NOT is a stored product code.
   it.each([
     ['product_code:not', 'product_code:"NOT"'],
@@ -422,6 +522,17 @@ describe('timing', { timeout: 0 }, () => {
       'storesAnd lowercase and group',
       'drug/drugsfda',
       (n) => `sponsor_name:(${'a and '.repeat(n / 6)}b)`,
+    ],
+    // #177 matches in inner groups, which end up out of source order.
+    [
+      'an inner match before each outer one',
+      'cosmetic/event',
+      (n) => `report_type:(${'(expedited (15-day)) expedited (15-day) OR '.repeat(n / 43)}direct)`,
+    ],
+    [
+      'a match after each nested group',
+      'drug/shortages',
+      (n) => `status:${'('.repeat(n / 25)}current${' OR to be discontinued)'.repeat(n / 25)}`,
     ],
     ['one long line ending in a break', 'drug/drugsfda', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
     ['breaks throughout', 'drug/drugsfda', (n) => '  \r\n'.repeat(n / 4)],

@@ -11,6 +11,7 @@
 import type { Context, Enrich, TypedFail } from '@cyanheads/mcp-ts-core';
 import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { sortOrNewest } from '@/mcp-server/tools/default-sort.js';
+import { isFileEndpoint } from '@/mcp-server/tools/field-catalog.js';
 import {
   type CursorQuery,
   invalidCursorError,
@@ -87,6 +88,8 @@ interface SearchPageInput {
 interface SearchPageSpec {
   /** Message logged once an inline page is read; a staged one logs its own, in `spillSearch`. */
   completed: string;
+  /** What the dataset leaves out or ends at, said on every page. Gets the page's `meta.lastUpdated`. */
+  coverage?: ((lastUpdated: string) => string) | undefined;
   endpoint: PageKind;
   /** Keys that tell one record apart, kept on every `fields`-projected record. */
   identityKeys: readonly string[];
@@ -109,9 +112,19 @@ interface SearchPageSpec {
 export async function runSearchPage(
   input: SearchPageInput,
   ctx: SearchPageContext,
-  { completed, endpoint, identityKeys, logFields, newest, noMatch, schema }: SearchPageSpec,
+  {
+    completed,
+    coverage,
+    endpoint,
+    identityKeys,
+    logFields,
+    newest,
+    noMatch,
+    schema,
+  }: SearchPageSpec,
 ) {
-  assertSkipWithinCeiling(input.skip, ctx);
+  // The ceiling is openFDA's. Past the end of a file is an empty page that says so.
+  if (!isFileEndpoint(endpoint)) assertSkipWithinCeiling(input.skip, ctx);
   const { search, searchNotice } = prepareSearch(endpoint, input.search, ctx);
   const size = resolvePageSize(input.limit, endpoint, ctx);
   const query: CursorQuery = { endpoint, search, sort: sortOrNewest(input, newest) };
@@ -147,7 +160,7 @@ export async function runSearchPage(
       ctx,
     });
     const page = canvasResult(spill);
-    enrichSearchPage(ctx, { ...call, page, spill });
+    enrichSearchPage(ctx, { ...call, coverage: coverage?.(page.meta.lastUpdated), page, spill });
     return page;
   }
 
@@ -165,6 +178,12 @@ export async function runSearchPage(
     total: response.meta.total,
     returned: page.results.length,
   });
-  enrichSearchPage(ctx, { ...call, page, response, searchAfter });
+  enrichSearchPage(ctx, {
+    ...call,
+    coverage: coverage?.(page.meta.lastUpdated),
+    page,
+    response,
+    searchAfter,
+  });
   return page;
 }

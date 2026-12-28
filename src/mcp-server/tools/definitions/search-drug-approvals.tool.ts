@@ -1,49 +1,49 @@
 /**
- * @fileoverview Tool for searching FDA drug application records in one of three
- * openFDA datasets, picked by `dataset`: Drugs@FDA applications (NDAs, ANDAs,
- * BLAs), Orange Book product records with their patents and exclusivities, and
- * Complete Response Letters. `format()` never sees the input, so it routes on
- * record shape. A default page leaves out each submission's review-document
- * links and each letter's text (`include` returns them). A submission history
- * still makes record size vary widely, so a page holding a record over 24,000
- * bytes names its largest fields.
+ * @fileoverview Tool for searching FDA drug application records in one of five
+ * datasets, picked by `dataset`. Three are openFDA's: Drugs@FDA applications
+ * (NDAs, ANDAs, BLAs), Orange Book product records with their patents and
+ * exclusivities, and Complete Response Letters. Two are read from files FDA
+ * publishes: Purple Book biologics and REMS programs. A default page leaves out
+ * each submission's review-document links and each letter's text (`include`
+ * returns them). A submission history, or a REMS program's product list, still
+ * makes record size vary widely, so a page holding a record over 24,000 bytes
+ * names its largest fields.
  * @module mcp-server/tools/definitions/search-drug-approvals
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import type { ColumnSchema } from '@cyanheads/mcp-ts-core/canvas';
+import { ApprovalRecord, approvalRecordLines } from '@/mcp-server/tools/drug-approval-layouts.js';
 import { formatFieldHint } from '@/mcp-server/tools/field-catalog.js';
 import {
-  codeLiteral,
   emptyPageBody,
-  formatRemainingFields,
-  humanizeField,
-  listBlock,
   projectedRecordLines,
-  recordLine,
-  renderValue,
   searchLead,
 } from '@/mcp-server/tools/format-utils.js';
 import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
-  blankAsUnset,
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
   limitAboveCapError,
-  optionalSortExpression,
   type PageKind,
   pageLimitBy,
-  pageMetaOutput,
+  pageMetaWithFilesOutput,
   searchNoticeField,
   skipInput,
   sortDescription,
+  sortExpression,
 } from '@/mcp-server/tools/schema-utils.js';
-import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import {
+  optionalSearchInput,
+  SEARCH_ALIASES,
+  SEARCH_SYNTAX_NOTE,
+} from '@/mcp-server/tools/search-expression.js';
 import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
   canvasIdInput,
   canvasOutputShape,
+  fileCanvasSchema,
   STAGING_WORKFLOW,
   stageInput,
   varcharColumns,
@@ -55,25 +55,6 @@ import {
   omissionOutputShape,
   projectionOutputShape,
 } from '@/services/openfda/record-projection.js';
-
-/**
- * Keys that tell one record apart, kept on every `fields`-projected record. A
- * dataset's record carries only its own, so one list serves all three:
- * `application_number` on Drugs@FDA applications (the NDA, ANDA, or BLA
- * number); `products.application_number`, `products.application_type`, and
- * `product_number` on Orange Book products, one record per strength; and
- * `application_number`, `file_name`, and `letter_date` on letters, since one PDF
- * can hold several letters. Order decides the projected heading — the first key
- * a record carries — so an Orange Book product heads with its application number.
- */
-const IDENTITY_KEYS = [
-  'application_number',
-  'products.application_number',
-  'products.application_type',
-  'product_number',
-  'file_name',
-  'letter_date',
-] as const;
 
 /**
  * The sort a Drugs@FDA bare browse sends. A descending sort on the `submissions`
@@ -133,9 +114,17 @@ const LETTER_CANVAS_SCHEMA: ColumnSchema[] = [
   { name: 'text', type: 'VARCHAR', nullable: true },
 ];
 
-/** A `dataset` value: the endpoint it searches, its bare-browse sort, staged columns, and no-match line. */
+/**
+ * What a `dataset` reads: the endpoint; the keys that tell its records apart, kept
+ * on every `fields`-projected record (an Orange Book or Purple Book record is one
+ * strength or presentation, and one PDF can hold several letters); the sort a bare
+ * browse sends; the staged columns; the no-match line; and, for a dataset read from
+ * an FDA file, the limits every page states.
+ */
 interface DatasetSpec {
+  coverage?: (lastUpdated: string) => string;
   endpoint: PageKind;
+  identityKeys: readonly string[];
   miss: string;
   newest: string;
   schema: ColumnSchema[];
@@ -144,205 +133,89 @@ interface DatasetSpec {
 const DATASETS = {
   drugsfda: {
     endpoint: 'drug/drugsfda',
+    identityKeys: ['application_number'],
     newest: NEWEST_APPLICATION,
     schema: DRUG_APPROVALS_CANVAS_SCHEMA,
     miss: 'No drug approvals matched the query. Try broader terms, check field names — products.brand_name for a product name (openfda.* covers harmonized applications only), sponsor_name for the applicant, stored uppercase (sponsor_name:"PFIZER") — or remove filters.',
   },
   orangebook: {
     endpoint: 'drug/orangebook',
+    identityKeys: ['products.application_number', 'products.application_type', 'product_number'],
     newest: 'approval_date:desc',
     schema: ORANGE_BOOK_CANVAS_SCHEMA,
     miss: 'No Orange Book products matched the query. Try broader terms, check field names — products.brand_name for a brand, products.application_number for the six-digit application number with no NDA or ANDA prefix, patents.patent_number, exclusivity.exclusivity_code — or remove filters.',
   },
   crl: {
     endpoint: 'transparency/crl',
+    identityKeys: ['application_number', 'file_name', 'letter_date'],
     newest: 'letter_date:desc',
     schema: LETTER_CANVAS_SCHEMA,
     miss: 'No Complete Response Letters matched the query. Try broader terms, check field names — application_number exactly as stored, with a space ("NDA 210274"), company_name, text for a phrase in the letter body — or remove filters.',
   },
+  purplebook: {
+    endpoint: 'drug/purplebook',
+    identityKeys: ['application_number', 'product_number'],
+    newest: 'approval_date:desc',
+    schema: fileCanvasSchema('drug/purplebook'),
+    miss: 'No Purple Book biologics matched the query. For biosimilars of a brand, search ref_product_proprietary_name, or proper_name for its nonproprietary name; license_type:"351(k)" finds interchangeable ones too. The Purple Book holds licensed biologics only: a drug approved under an NDA or ANDA is in drugsfda.',
+    coverage: () =>
+      'An exclusivity or first-licensure date missing from a record does not mean there is none: FDA has not determined one for every product. A first interchangeable exclusivity can read "Date TBD", which no date range matches. A new biosimilar can lack its reference product, so search proper_name too.',
+  },
+  rems: {
+    endpoint: 'drug/rems',
+    identityKeys: ['rems_id', 'rems_name'],
+    newest: 'version_date:desc',
+    schema: fileCanvasSchema('drug/rems'),
+    miss: 'No REMS programs matched the query. Search a drug by products.established_name (generic) or products.trade_name (brand), without status to find a program FDA has ended.',
+    coverage: () =>
+      'A program moved to a shared system handed its requirements to the shared program, which may have ended since: search the drug again with status:current to see whether one is in force. The requirement flags are those of the newest version, whatever the status, and products lists every product ever in the program, withdrawn ones included.',
+  },
 } as const satisfies Record<string, DatasetSpec>;
 
 /**
- * One upstream record, or one entry of a list in it, as `results` carries it:
- * whatever keys and values openFDA sent, which the renderers below read field by
- * field and print verbatim.
+ * Every dataset's identity keys, in the order `format()` looks for a projected
+ * record's heading. A REMS record's come first, since its `fields` page can carry
+ * `products.application_number` too.
  */
-const UpstreamRecord = z.record(z.string(), z.any());
-type UpstreamRecord = z.infer<typeof UpstreamRecord>;
-
-/**
- * The products list: brand, ingredients, dosage form, route, and marketing status
- * lead each item, and its other fields — product number, reference-drug and
- * reference-standard flags, TE codes, and on the Orange Book the application —
- * follow. Drugs@FDA and the Orange Book name these fields alike.
- */
-function productsBlock(products: readonly UpstreamRecord[]): string[] {
-  return listBlock(
-    'Products',
-    products,
-    (p) => {
-      const ingredients = (p.active_ingredients ?? [])
-        .map((i: Record<string, unknown>) => `${i.name} ${i.strength ?? ''}`.trim())
-        .join(', ');
-      return [
-        p.brand_name,
-        ingredients ? `(${ingredients})` : null,
-        p.dosage_form,
-        p.route,
-        p.marketing_status,
-      ];
-    },
-    ['brand_name', 'active_ingredients', 'dosage_form', 'route', 'marketing_status'],
-  );
-}
-
-/** A Drugs@FDA application: identity, the openfda block, products, submissions, and the rest. */
-function applicationLines(r: UpstreamRecord): string[] {
-  const lines: string[] = [];
-  const openfda = r.openfda ?? {};
-  const brandName = (openfda.brand_name ?? [])[0] ?? '';
-  const genericName = (openfda.generic_name ?? [])[0] ?? '';
-  // openfda.* is filled on harmonized applications only; products[] names the rest.
-  const productBrand = r.products?.[0]?.brand_name ?? '';
-  const title = brandName || productBrand || genericName || r.application_number || 'Unknown';
-
-  lines.push(recordLine`### ${title}`);
-  lines.push(
-    recordLine`**Application:** ${r.application_number ?? 'N/A'} | **Sponsor:** ${r.sponsor_name ?? 'N/A'}`,
-  );
-  if (brandName && genericName)
-    lines.push(recordLine`**Brand:** ${brandName} | **Generic:** ${genericName}`);
-  if (openfda.route) lines.push(recordLine`**Route:** ${(openfda.route as string[]).join(', ')}`);
-  if (openfda.product_type)
-    lines.push(recordLine`**Type:** ${(openfda.product_type as string[]).join(', ')}`);
-
-  /**
-   * Remaining openfda fields — brand_name/generic_name included, since the
-   * lines above only ever show entry 0 of each — plus manufacturer_name,
-   * substance_name, rxcui, nui, pharm_class, ...
-   */
-  lines.push(...formatRemainingFields(openfda, new Set(['route', 'product_type'])));
-  lines.push(...productsBlock(r.products ?? []));
-  // Each submission's class code, public notes, and application_docs[], when the page returns them, follow it.
-  lines.push(
-    ...listBlock(
-      'Submissions',
-      r.submissions ?? [],
-      (s) => [
-        s.submission_type,
-        s.submission_number ? `#${s.submission_number}` : null,
-        s.submission_status,
-        s.submission_status_date,
-        s.review_priority ? `(${s.review_priority})` : null,
-      ],
-      [
-        'submission_type',
-        'submission_number',
-        'submission_status',
-        'submission_status_date',
-        'review_priority',
-      ],
-    ),
-  );
-  lines.push(
-    ...formatRemainingFields(
-      r,
-      new Set(['openfda', 'application_number', 'sponsor_name', 'products', 'submissions']),
-    ),
-  );
-  return lines;
-}
-
-/**
- * An Orange Book product: brand, application, and product number in the
- * heading, its top-level fields (approval date, product number), then its
- * products, patents, and exclusivities. Nothing is filled in for a missing
- * field: the heading names only the parts the record carries.
- */
-function orangeBookLines(r: UpstreamRecord): string[] {
-  const product = r.products?.[0] ?? {};
-  const application = [product.application_type, product.application_number]
-    .filter(Boolean)
-    .join(' ');
-  const id = [application, r.product_number ? `product ${r.product_number}` : null]
-    .filter(Boolean)
-    .join(', ');
-  const title = [product.brand_name, id].filter(Boolean).join(' — ') || 'Orange Book product';
-  return [
-    recordLine`### ${title}`,
-    ...formatRemainingFields(r, new Set(['products', 'patents', 'exclusivity'])),
-    ...productsBlock(r.products ?? []),
-    ...listBlock(
-      'Patents',
-      r.patents ?? [],
-      (p) => [
-        p.patent_number,
-        p.expiration_date ? `expires ${p.expiration_date}` : null,
-        p.patent_use_code,
-      ],
-      ['patent_number', 'expiration_date', 'patent_use_code'],
-    ),
-    ...listBlock(
-      'Exclusivity',
-      r.exclusivity ?? [],
-      (e) => [
-        e.exclusivity_code,
-        e.exclusivity_expiration_date ? `expires ${e.exclusivity_expiration_date}` : null,
-      ],
-      ['exclusivity_code', 'exclusivity_expiration_date'],
-    ),
-  ];
-}
-
-/** Letter fields that hold line breaks, rendered as code literals so the breaks survive. */
-const LETTER_BLOCKS = ['company_address', 'text'] as const;
-
-/**
- * A Complete Response Letter: application numbers, letter type, and date in the
- * heading, its other fields, then the company address and the letter text as
- * code literals — a fenced block when the value holds a line break — which a
- * CommonMark parse reads back exactly, line breaks included.
- */
-function letterLines(r: UpstreamRecord): string[] {
-  const heading = [renderValue(r.application_number), r.letter_type, r.letter_date];
-  const title = heading.filter(Boolean).join(' — ') || 'Letter';
-  const blocks = LETTER_BLOCKS.filter((key) => typeof r[key] === 'string' && r[key] !== '');
-  return [
-    recordLine`### ${title}`,
-    ...formatRemainingFields(
-      r,
-      new Set(['application_number', 'letter_type', 'letter_date', ...blocks]),
-    ),
-    ...blocks.map((key) => `**${humanizeField(key)}:** ${codeLiteral(r[key])}`),
-  ];
-}
+const HEADING_KEYS = [
+  ...DATASETS.rems.identityKeys,
+  'application_number',
+  ...DATASETS.orangebook.identityKeys,
+  'file_name',
+  'letter_date',
+] as const;
 
 /** Exported tool definition for searching drug approvals. */
 export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
-  description: `Search FDA drug application records: Drugs@FDA approvals (NDAs, ANDAs, BLAs) with sponsor and full submission history by default, or with dataset the Orange Book's patents and exclusivities, or FDA's Complete Response Letters. Default pages leave out review-document links and letter text; include returns them. Pair with openfda_get_drug_label to read the approved label, or openfda_count_values to aggregate by sponsor_name, product_type, or route.${STAGING_WORKFLOW}`,
+  description: `Search FDA drug application records: Drugs@FDA approvals (NDAs, ANDAs, BLAs) with sponsor and full submission history by default, or with dataset the Orange Book's patents and exclusivities, FDA's Complete Response Letters, the Purple Book (which biosimilars a biologic has, and which are interchangeable), or REMS programs (whether a drug has a REMS now, and what it requires). Default pages leave out review-document links and letter text; include returns them. Pair with openfda_get_drug_label to read the approved label, or openfda_count_values to aggregate by sponsor_name, product_type, or route.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
+  inputAliases: SEARCH_ALIASES,
 
   input: z.object({
-    dataset: blankAsUnset(z.enum(['drugsfda', 'orangebook', 'crl']).default('drugsfda'), {
-      field: 'dataset',
-      tool: 'openfda_search_drug_approvals',
-    }).describe(
-      'drugsfda: Drugs@FDA applications, each with its sponsor, products, and submission history. orangebook: Orange Book product records, one per strength, with patents[], exclusivity[], and therapeutic equivalence codes. crl: Complete Response Letters FDA issued on drug and biologic applications, searchable by their full text.',
-    ),
+    dataset: z
+      .enum(['drugsfda', 'orangebook', 'crl', 'purplebook', 'rems'])
+      .default('drugsfda')
+      .describe(
+        'drugsfda: Drugs@FDA applications, each with its sponsor, products, and submission history. orangebook: Orange Book product records, one per strength, with patents[], exclusivity[], and therapeutic equivalence codes. crl: Complete Response Letters FDA issued on drug and biologic applications, searchable by their full text. purplebook: licensed biologics, vaccines and gene therapies included, one record per presentation, with biosimilar or interchangeable status, reference product, and exclusivity dates. rems: REMS safety programs, ended ones included, with status, requirements, and products[].',
+      ),
     search: optionalSearchInput('openfda_search_drug_approvals').describe(
-      `openFDA search query, e.g. products.brand_name:"eliquis" (any letter case; openfda.* fields are filled only on harmonized applications, so openfda.brand_name misses the rest), sponsor_name:"PFIZER" (the whole name, stored uppercase; "Pfizer" returns no matches); on orangebook products.brand_name:"ELIQUIS", patents.expiration_date:[20270101 TO 20271231]; on crl application_number:"NDA 210274", text:"bioequivalence". openFDA tests each clause against the whole record, so AND-ed clauses on one array's fields can be met by different entries (an ORIG submission and a PRIORITY one); to require one entry, stage the search and filter per entry in openfda_dataframe_query. Each dataset spells an application number its own way: a letter's "NDA 210274" is Drugs@FDA's NDA210274 and the Orange Book's products.application_number:"210274" with products.application_type:"N" ("A" for an ANDA); a letter matches only its whole stored spelling (no wildcard reaches the number past the space). Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
+      `Search query, e.g. products.brand_name:"eliquis" (any letter case; openfda.* fields are filled only on harmonized applications, so openfda.brand_name misses the rest), sponsor_name:"PFIZER" (the whole name, stored uppercase; "Pfizer" returns no matches); on orangebook products.brand_name:"ELIQUIS", patents.expiration_date:[20270101 TO 20271231]; on crl application_number:"NDA 210274", text:"bioequivalence"; on purplebook ref_product_proprietary_name:"Humira" AND license_type:interchangeable (license_type:"351(k)" finds every biosimilar); on rems products.trade_name:"Tysabri", status:current. Each clause is tested against the whole record, so AND-ed clauses on one array's fields can be met by different entries (an ORIG submission and a PRIORITY one); to require one entry, stage the search and filter per entry in openfda_dataframe_query. Each dataset spells an application number its own way: a letter's "NDA 210274" is Drugs@FDA's NDA210274, the form purplebook and rems use, and the Orange Book's products.application_number:"210274" with products.application_type:"N" ("A" for an ANDA); a letter matches only its whole stored spelling (no wildcard reaches the number past the space). Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
     ),
-    sort: optionalSortExpression('openfda_search_drug_approvals').describe(
-      sortDescription({
-        newest: `${NEWEST_APPLICATION} (an application's latest submission status date, supplements included, not its approval date; ${DATASETS.orangebook.newest} on orangebook, ${DATASETS.crl.newest} on crl)`,
-      }),
-    ),
+    sort: sortExpression()
+      .optional()
+      .describe(
+        sortDescription({
+          newest: `${NEWEST_APPLICATION} (an application's latest submission status date, supplements included, not its approval date; ${DATASETS.orangebook.newest} on orangebook and purplebook, ${DATASETS.crl.newest} on crl, ${DATASETS.rems.newest} on rems)`,
+        }),
+      ),
     limit: pageLimitBy(
       'dataset',
       [
         ['drugsfda', DATASETS.drugsfda.endpoint],
         ['orangebook', DATASETS.orangebook.endpoint],
         ['crl', DATASETS.crl.endpoint],
+        ['purplebook', DATASETS.purplebook.endpoint],
+        ['rems', DATASETS.rems.endpoint],
       ],
       "Records per page. A Drugs@FDA record carries its application's whole submission history, so a long-running application is an order of magnitude larger than a recent one; a letter returned with its text is over 20 times larger than one without.",
     ),
@@ -351,7 +224,7 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
     fields: fieldSelection()
       .optional()
       .describe(
-        fieldsDescription(IDENTITY_KEYS, ['sponsor_name', 'submissions.submission_status_date']),
+        fieldsDescription(HEADING_KEYS, ['sponsor_name', 'submissions.submission_status_date']),
       ),
     include: fieldSelection()
       .optional()
@@ -366,11 +239,11 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
   }),
 
   output: z.object({
-    meta: pageMetaOutput,
+    meta: pageMetaWithFilesOutput,
     results: z
-      .array(UpstreamRecord)
+      .array(ApprovalRecord)
       .describe(
-        'Records of the selected dataset. Drug application records — application_number, sponsor_name, openfda block on harmonized applications only (brand_name, generic_name, route, product_type, substance_name), products[] (brand_name, active_ingredients, dosage_form, marketing_status), submissions[] (submission_type, submission_status, submission_status_date, review_priority). Orange Book products — product_number, approval_date (approved_prior_to_1982 on older products), products[] (application_type, application_number, brand_name, active_ingredients, therapeutic_equivalence_codes, reference_listed_drug), patents[] (patent_number, expiration_date, patent_use_code), exclusivity[] (exclusivity_code, exclusivity_expiration_date). Letters — application_number[], letter_date (MM/DD/YYYY), letter_type, approval_status, company_name, company_address, approver_name, file_name, and the text default pages leave out.',
+        'Records of the selected dataset. Drug application records — application_number, sponsor_name, openfda block on harmonized applications only (brand_name, generic_name, route, product_type, substance_name), products[] (brand_name, active_ingredients, dosage_form, marketing_status), submissions[] (submission_type, submission_status, submission_status_date, review_priority). Orange Book products — product_number, approval_date (approved_prior_to_1982 on older products), products[] (application_type, application_number, brand_name, active_ingredients, therapeutic_equivalence_codes, reference_listed_drug), patents[] (patent_number, expiration_date, patent_use_code), exclusivity[] (exclusivity_code, exclusivity_expiration_date). Letters — application_number[], letter_date (MM/DD/YYYY), letter_type, approval_status, company_name, company_address, approver_name, file_name, and the text default pages leave out. Purple Book presentations — application_number, product_number, proprietary_name, proper_name, license_type, ref_product_proprietary_name, product_presentation, marketing_status, licensure, interchangeable_approval_date, and exclusivity dates. REMS programs — rems_id, rems_name, status, version_date, a true or false field per requirement, goals, and products[] (trade_name, established_name, application_number, withdrawal_date).',
       ),
     ...cursorOutputShape,
     ...oversizedRecordOutputShape,
@@ -384,17 +257,23 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
     effectiveQuery: z
       .string()
       .optional()
-      .describe('Search filter applied to the selected dataset, as submitted to openFDA'),
-    notice: searchNoticeField([LEFT_OUT_NOTICE_TOPIC, CONJOINED_ARRAY_NOTICE_TOPIC]),
+      .describe('Search filter applied to the selected dataset, as run'),
+    notice: searchNoticeField([
+      LEFT_OUT_NOTICE_TOPIC,
+      CONJOINED_ARRAY_NOTICE_TOPIC,
+      'limits of purplebook and rems',
+    ]),
   },
 
   errors: [limitAboveCapError, ...searchPageErrors],
 
   handler(input, ctx) {
-    const { endpoint, miss, newest, schema } = DATASETS[input.dataset];
+    const dataset: DatasetSpec = DATASETS[input.dataset];
+    const { coverage, endpoint, identityKeys, miss, newest, schema } = dataset;
     return runSearchPage(input, ctx, {
+      coverage,
       endpoint,
-      identityKeys: IDENTITY_KEYS,
+      identityKeys,
       newest,
       schema,
       noMatch: () => `${miss} ${formatFieldHint(endpoint)}`,
@@ -406,23 +285,17 @@ export const searchDrugApprovalsTool = tool('openfda_search_drug_approvals', {
   format: (result) => {
     const lines = searchLead(result);
     if (result.results.length === 0) {
-      lines.push(emptyPageBody(result, 'No drug application records found.'));
+      lines.push(emptyPageBody(result, 'No drug records found.'));
       return [{ type: 'text' as const, text: lines.join('\n') }];
     }
 
     for (const r of result.results) {
-      if (result.projected_fields) {
-        lines.push(...projectedRecordLines(r, IDENTITY_KEYS), '');
-        continue;
-      }
-      /**
-       * format() never sees `dataset`: a letter carries letter_date, an Orange Book
-       * product a top-level product_number, and a Drugs@FDA application neither.
-       */
-      if (Object.hasOwn(r, 'letter_date')) lines.push(...letterLines(r));
-      else if (Object.hasOwn(r, 'product_number')) lines.push(...orangeBookLines(r));
-      else lines.push(...applicationLines(r));
-      lines.push('');
+      lines.push(
+        ...(result.projected_fields
+          ? projectedRecordLines(r, HEADING_KEYS)
+          : approvalRecordLines(r)),
+        '',
+      );
     }
 
     return [{ type: 'text' as const, text: lines.join('\n') }];

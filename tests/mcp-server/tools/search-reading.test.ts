@@ -38,28 +38,28 @@ describe('the combined notice', () => {
         'reason_for_recall:listeria monocytogenes or reason_for_recall:salmonella and classification:"Class I"',
       ),
     ).toBe(
-      '`monocytogenes` has no field, so openFDA looks for it in every field. openFDA gives AND and OR no precedence: here `reason_for_recall:salmonella` and `classification:"Class I"` are required, and `reason_for_recall:listeria` and `monocytogenes` are ignored. Write `(reason_for_recall:"listeria monocytogenes" OR reason_for_recall:salmonella) AND classification:"Class I"` or `reason_for_recall:"listeria monocytogenes" OR (reason_for_recall:salmonella AND classification:"Class I")`.',
+      '`monocytogenes` has no field, so the search looks for it in every field. AND and OR have no precedence: here `reason_for_recall:salmonella` and `classification:"Class I"` are required, and `reason_for_recall:listeria` and `monocytogenes` are ignored. Write `(reason_for_recall:"listeria monocytogenes" OR reason_for_recall:salmonella) AND classification:"Class I"` or `reason_for_recall:"listeria monocytogenes" OR (reason_for_recall:salmonella AND classification:"Class I")`.',
     );
   });
 
   it('offers one form when the folded query no longer mixes', () => {
     // 6,066 as sent, 6,033 as suggested.
     expect(notice('reason_for_recall:listeria monocytogenes and classification:"Class I"')).toBe(
-      '`monocytogenes` has no field, so openFDA looks for it in every field. openFDA gives AND and OR no precedence: here `monocytogenes` and `classification:"Class I"` are required, and `reason_for_recall:listeria` is ignored. Write `reason_for_recall:"listeria monocytogenes" AND classification:"Class I"`.',
+      '`monocytogenes` has no field, so the search looks for it in every field. AND and OR have no precedence: here `monocytogenes` and `classification:"Class I"` are required, and `reason_for_recall:listeria` is ignored. Write `reason_for_recall:"listeria monocytogenes" AND classification:"Class I"`.',
     );
   });
 
   it('says a loose word after AND is ignored, with nothing about precedence', () => {
     // 6,156 as sent, 6,033 as suggested.
     expect(notice('classification:"Class I" AND reason_for_recall:listeria monocytogenes')).toBe(
-      '`monocytogenes` has no field, so openFDA looks for it in every field and ignores it here. Write `classification:"Class I" AND reason_for_recall:"listeria monocytogenes"`.',
+      '`monocytogenes` has no field, so the search looks for it in every field and ignores it here. Write `classification:"Class I" AND reason_for_recall:"listeria monocytogenes"`.',
     );
   });
 
   it('comes after the punctuation and single-quote notices', () => {
     const name = `'Trader Joe${String.fromCodePoint(0x2019)}s'`;
     expect(notice(`recalling_firm:${name} AND status:Ongoing Terminated`)).toBe(
-      'Folded smart punctuation to ASCII (U+2019 -> \'). Read single quotes as double quotes: `"Trader Joe\'s"`. `Terminated` has no field, so openFDA looks for it in every field and ignores it here. Write `recalling_firm:"Trader Joe\'s" AND status:"Ongoing Terminated"`.',
+      'Folded smart punctuation to ASCII (U+2019 -> \'). Read single quotes as double quotes: `"Trader Joe\'s"`. `Terminated` has no field, so the search looks for it in every field and ignores it here. Write `recalling_firm:"Trader Joe\'s" AND status:"Ongoing Terminated"`.',
     );
   });
 });
@@ -69,22 +69,22 @@ describe('AND and OR mixed in one group (#153)', () => {
     [
       // 11,521, Wegovy alone; 46,409 as the first form
       'patient.drug.medicinalproduct:"ozempic" OR patient.drug.medicinalproduct:"wegovy" AND serious:1',
-      'openFDA gives AND and OR no precedence: here `patient.drug.medicinalproduct:"wegovy"` and `serious:1` are required, and `patient.drug.medicinalproduct:"ozempic"` is ignored. Write `(patient.drug.medicinalproduct:"ozempic" OR patient.drug.medicinalproduct:"wegovy") AND serious:1` or `patient.drug.medicinalproduct:"ozempic" OR (patient.drug.medicinalproduct:"wegovy" AND serious:1)`.',
+      'AND and OR have no precedence: here `patient.drug.medicinalproduct:"wegovy"` and `serious:1` are required, and `patient.drug.medicinalproduct:"ozempic"` is ignored. Write `(patient.drug.medicinalproduct:"ozempic" OR patient.drug.medicinalproduct:"wegovy") AND serious:1` or `patient.drug.medicinalproduct:"ozempic" OR (patient.drug.medicinalproduct:"wegovy" AND serious:1)`.',
     ],
     [
       // 6,156; 9,177 as the first form
       'classification:"Class I" AND reason_for_recall:listeria OR reason_for_recall:salmonella',
-      'openFDA gives AND and OR no precedence: here `classification:"Class I"` and `reason_for_recall:listeria` are required, and `reason_for_recall:salmonella` is ignored. Write `classification:"Class I" AND (reason_for_recall:listeria OR reason_for_recall:salmonella)` or `(classification:"Class I" AND reason_for_recall:listeria) OR reason_for_recall:salmonella`.',
+      'AND and OR have no precedence: here `classification:"Class I"` and `reason_for_recall:listeria` are required, and `reason_for_recall:salmonella` is ignored. Write `classification:"Class I" AND (reason_for_recall:listeria OR reason_for_recall:salmonella)` or `(classification:"Class I" AND reason_for_recall:listeria) OR reason_for_recall:salmonella`.',
     ],
     [
       // 172, all four; 52,661 as the second form
       'patient.drug.medicinalproduct:"ozempic" AND serious:1 OR patient.drug.medicinalproduct:"wegovy" AND patient.patientsex:2',
-      'openFDA gives AND and OR no precedence: here `patient.drug.medicinalproduct:"ozempic"`, `serious:1`, `patient.drug.medicinalproduct:"wegovy"`, and `patient.patientsex:2` are all required, so OR acts as AND. Write `patient.drug.medicinalproduct:"ozempic" AND (serious:1 OR patient.drug.medicinalproduct:"wegovy") AND patient.patientsex:2` or `(patient.drug.medicinalproduct:"ozempic" AND serious:1) OR (patient.drug.medicinalproduct:"wegovy" AND patient.patientsex:2)`.',
+      'AND and OR have no precedence: here `patient.drug.medicinalproduct:"ozempic"`, `serious:1`, `patient.drug.medicinalproduct:"wegovy"`, and `patient.patientsex:2` are all required, so OR acts as AND. Write `patient.drug.medicinalproduct:"ozempic" AND (serious:1 OR patient.drug.medicinalproduct:"wegovy") AND patient.patientsex:2` or `(patient.drug.medicinalproduct:"ozempic" AND serious:1) OR (patient.drug.medicinalproduct:"wegovy" AND patient.patientsex:2)`.',
     ],
     [
       // 1,357; 22,816 as suggested
       'reason_for_recall:listeria OR NOT classification:"Class I"',
-      'openFDA gives AND and OR no precedence: here `reason_for_recall:listeria` is required, and `classification:"Class I"` is excluded, so OR acts as AND. Write `reason_for_recall:listeria OR (NOT classification:"Class I")`.',
+      'AND and OR have no precedence: here `reason_for_recall:listeria` is required, and `classification:"Class I"` is excluded, so OR acts as AND. Write `reason_for_recall:listeria OR (NOT classification:"Class I")`.',
     ],
   ])('explains %j and sends it as written', (search, expected) => {
     expect(notice(search, 'drug/event')).toBe(expected);
@@ -110,7 +110,7 @@ describe('AND and OR mixed in one group (#153)', () => {
       'at least one of `a:1` and `b:2` is required, and `c:3` is excluded, so OR acts as AND beside it.',
     ],
   ])('fires on %j', (search, reading) => {
-    expect(notice(search)).toContain('openFDA gives AND and OR no precedence: here ');
+    expect(notice(search)).toContain('AND and OR have no precedence: here ');
     expect(notice(search)).toContain(reading);
   });
 
@@ -141,7 +141,7 @@ describe('AND and OR mixed in one group (#153)', () => {
 
   it('reads a nested group, and writes the whole query', () => {
     expect(notice('NOT (a:1 OR b:2 AND c:3)')).toBe(
-      'openFDA gives AND and OR no precedence: here `b:2` and `c:3` are required, and `a:1` is ignored. Write `NOT ((a:1 OR b:2) AND c:3)` or `NOT (a:1 OR (b:2 AND c:3))`.',
+      'AND and OR have no precedence: here `b:2` and `c:3` are required, and `a:1` is ignored. Write `NOT ((a:1 OR b:2) AND c:3)` or `NOT (a:1 OR (b:2 AND c:3))`.',
     );
     expect(formsOf('d:4 AND ( e:5 AND (a:1 OR b:2 AND c:3) )')).toEqual([
       'd:4 AND ( e:5 AND ((a:1 OR b:2) AND c:3) )',
@@ -152,13 +152,13 @@ describe('AND and OR mixed in one group (#153)', () => {
   it('reads a field group by its values', () => {
     // 118 as sent, the total of (salmonella AND milk)
     expect(notice('reason_for_recall:(listeria OR salmonella AND milk)')).toBe(
-      'openFDA gives AND and OR no precedence: here `salmonella` and `milk` are required, and `listeria` is ignored. Write `reason_for_recall:((listeria OR salmonella) AND milk)` or `reason_for_recall:(listeria OR (salmonella AND milk))`.',
+      'AND and OR have no precedence: here `salmonella` and `milk` are required, and `listeria` is ignored. Write `reason_for_recall:((listeria OR salmonella) AND milk)` or `reason_for_recall:(listeria OR (salmonella AND milk))`.',
     );
   });
 
   it('explains each mixed group, outermost first, and fixes them all in every form', () => {
     expect(notice('(a:1 OR b:2 AND c:3) OR d:4 AND e:5')).toBe(
-      'openFDA gives AND and OR no precedence: here `d:4` and `e:5` are required, and `(a:1 OR b:2 AND c:3)` is ignored. openFDA gives AND and OR no precedence: here `b:2` and `c:3` are required, and `a:1` is ignored. Write `(((a:1 OR b:2) AND c:3) OR d:4) AND e:5` or `(a:1 OR (b:2 AND c:3)) OR (d:4 AND e:5)`.',
+      'AND and OR have no precedence: here `d:4` and `e:5` are required, and `(a:1 OR b:2 AND c:3)` is ignored. AND and OR have no precedence: here `b:2` and `c:3` are required, and `a:1` is ignored. Write `(((a:1 OR b:2) AND c:3) OR d:4) AND e:5` or `(a:1 OR (b:2 AND c:3)) OR (d:4 AND e:5)`.',
     );
   });
 
@@ -176,27 +176,27 @@ describe('words with no field (#154)', () => {
   it.each([
     [
       'recalling_firm:Philips Respironics', // 1,849 on device/enforcement, 94 as suggested
-      '`Respironics` has no field, so openFDA looks for it in every field and matches any record holding it. Write `recalling_firm:"Philips Respironics"`.',
+      '`Respironics` has no field, so the search looks for it in every field and matches any record holding it. Write `recalling_firm:"Philips Respironics"`.',
     ],
     [
       'salmonella and listeria', // 23,551
-      '`salmonella and listeria` have no field, so openFDA looks for them in every field and matches any record holding one. Write `"salmonella and listeria"` or `salmonella AND listeria`.',
+      '`salmonella and listeria` have no field, so the search looks for them in every field and matches any record holding one. Write `"salmonella and listeria"` or `salmonella AND listeria`.',
     ],
     [
       'recalling_firm:Johnson and Johnson',
-      '`and Johnson` have no field, so openFDA looks for them in every field and matches any record holding one. Write `recalling_firm:"Johnson and Johnson"` or `recalling_firm:(Johnson AND Johnson)`.',
+      '`and Johnson` have no field, so the search looks for them in every field and matches any record holding one. Write `recalling_firm:"Johnson and Johnson"` or `recalling_firm:(Johnson AND Johnson)`.',
     ],
     [
       'classification:"Class I" listeria', // 14,414; 6,156 and 14,414 as suggested
-      '`listeria` has no field, so openFDA looks for it in every field and matches any record holding it. Write `classification:"Class I" AND listeria` or `classification:"Class I" OR listeria`.',
+      '`listeria` has no field, so the search looks for it in every field and matches any record holding it. Write `classification:"Class I" AND listeria` or `classification:"Class I" OR listeria`.',
     ],
     [
       'classification:"Class I" and', // 24,057; 13,057 as suggested
-      '`and` has no field, so openFDA looks for it in every field and matches any record holding it. Write `classification:"Class I"`.',
+      '`and` has no field, so the search looks for it in every field and matches any record holding it. Write `classification:"Class I"`.',
     ],
     [
       '+classification:"Class I" listeria', // 13,057, Class I alone
-      '`listeria` has no field, so openFDA looks for it in every field and ignores it here. Write `classification:"Class I" AND listeria` or `classification:"Class I" OR listeria`.',
+      '`listeria` has no field, so the search looks for it in every field and ignores it here. Write `classification:"Class I" AND listeria` or `classification:"Class I" OR listeria`.',
     ],
     [
       'reason_for_recall:(product not sterile)', // 5,193
@@ -474,37 +474,37 @@ describe('the stored letter case of a suggested value (#170)', () => {
       [
         'drug/drugsfda',
         'sponsor_name:(NOVO NORDISK INC OR PFIZER)',
-        'openFDA splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:("NOVO NORDISK INC" OR PFIZER)`.',
+        'The search splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:("NOVO NORDISK INC" OR PFIZER)`.',
       ],
       [
         'drug/drugsfda',
         'sponsor_name:(PFIZER OR NOVO NORDISK INC)',
-        'openFDA splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(PFIZER OR "NOVO NORDISK INC")`.',
+        'The search splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(PFIZER OR "NOVO NORDISK INC")`.',
       ],
       [
         'drug/drugsfda',
         'sponsor_name:(NOVO NORD* OR PFIZER)',
-        'openFDA splits `NOVO NORD*` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(NOVO\\ NORD* OR PFIZER)`.',
+        'The search splits `NOVO NORD*` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(NOVO\\ NORD* OR PFIZER)`.',
       ],
       [
         'device/510k',
         'product_code:(DXN MNH OR LZG)',
-        'openFDA splits `DXN MNH` into separate values beside an operator in `product_code`. For one value, write `product_code:("DXN MNH" OR LZG)`.',
+        'The search splits `DXN MNH` into separate values beside an operator in `product_code`. For one value, write `product_code:("DXN MNH" OR LZG)`.',
       ],
       [
         'drug/drugsfda',
         'sponsor_name:(PFIZER MERCK OR ABBVIE)',
-        'openFDA splits `PFIZER MERCK` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:("PFIZER MERCK" OR ABBVIE)`.',
+        'The search splits `PFIZER MERCK` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:("PFIZER MERCK" OR ABBVIE)`.',
       ],
       [
         'drug/event',
         'patient.reaction.reactionmeddrapt.exact:(Liver injury OR Cardiac arrest)',
-        'openFDA splits `Liver injury` and `Cardiac arrest` into separate values beside an operator in `patient.reaction.reactionmeddrapt.exact`. To keep each as one value, write `patient.reaction.reactionmeddrapt.exact:("Liver injury" OR "Cardiac arrest")`.',
+        'The search splits `Liver injury` and `Cardiac arrest` into separate values beside an operator in `patient.reaction.reactionmeddrapt.exact`. To keep each as one value, write `patient.reaction.reactionmeddrapt.exact:("Liver injury" OR "Cardiac arrest")`.',
       ],
       [
         'drug/drugsfda',
         'sponsor_name:(NOT NOVO NORDISK INC)',
-        'openFDA splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(NOT "NOVO NORDISK INC")`.',
+        'The search splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(NOT "NOVO NORDISK INC")`.',
       ],
     ])('on %s, leaves %s as written with a notice', (endpoint, search, expected) => {
       const prepared = prepareSearch(endpoint, search, ctx);
@@ -618,7 +618,10 @@ describe('the stored letter case of a suggested value (#170)', () => {
     });
   });
 
-  it('suggests only queries that go out unchanged with no notice, on every cataloged field', () => {
+  // Synchronous throughout: a time limit could not stop it and would only measure how busy the machine is.
+  it('suggests only queries that go out unchanged with no notice, on every cataloged field', {
+    timeout: 0,
+  }, () => {
     const failed: string[] = [];
     let settled = 0;
     let checked = 0;

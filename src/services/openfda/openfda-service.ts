@@ -15,8 +15,15 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, type RetryOptions, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
-import { type CountVerdict, countVerdict, sortVerdict } from '@/mcp-server/tools/field-catalog.js';
+import {
+  type CountVerdict,
+  countVerdict,
+  isFileEndpoint,
+  sortVerdict,
+} from '@/mcp-server/tools/field-catalog.js';
 import { OPENFDA_MAX_SKIP } from '@/mcp-server/tools/schema-utils.js';
+import { FileDatasets } from '@/services/fda-files/file-datasets.js';
+import { gmdnSortRefusal, withoutGmdnTerms } from './gmdn-terms.js';
 import { decodeEntities } from './html-entities.js';
 import { getMirror, planMirrorLookup, runMirrorLookup } from './mirror/index.js';
 import type { OpenFdaMeta, OpenFdaQueryParams, OpenFdaResponse } from './types.js';
@@ -425,6 +432,7 @@ export class OpenFdaService {
   private readonly apiKey: string | undefined;
   private readonly mirrorEnabled: boolean;
   private readonly mirrorFallbackLive: boolean;
+  private readonly fileDatasets = new FileDatasets();
   /** Last-seen `meta.last_updated` per endpoint, used as fallback on 404 responses. */
   private readonly lastUpdatedByEndpoint: Map<string, string> = new Map();
 
@@ -440,6 +448,9 @@ export class OpenFdaService {
    * enabled and can reproduce the query exactly (see `mirror/query.ts`), live
    * otherwise. With the mirror off — the default — this is the live path and
    * nothing else. The live path settles by `options.deadlineAtMs`.
+   *
+   * A dataset read from a file FDA publishes is answered from that file, ahead of
+   * both paths: its name is this server's, and no request to openFDA carries it.
    */
   async query<T = Record<string, unknown>>(
     endpoint: string,
@@ -448,6 +459,11 @@ export class OpenFdaService {
     options?: OpenFdaQueryOptions,
   ): Promise<OpenFdaResponse<T>> {
     const deadlineAtMs = options?.deadlineAtMs ?? Date.now() + OPENFDA_CALL_DEADLINE_MS;
+    if (isFileEndpoint(endpoint)) {
+      return this.fileDatasets.query<T>(endpoint, params, ctx, deadlineAtMs);
+    }
+    const licensed = gmdnSortRefusal(endpoint, params.sort ? sortKeys(params.sort) : []);
+    if (licensed) throw licensed;
     const { params: sent, rewritten } = rewriteQueryForms(endpoint, params);
     const response =
       (await this.queryMirror<T>(endpoint, sent, ctx)) ??
@@ -574,6 +590,7 @@ export class OpenFdaService {
           return await this.classifyError<T>(error, endpoint, params, ctx, deadlineAtMs, rewritten);
         }
         const envelope = parseEnvelope(text, endpoint);
+        envelope.results = withoutGmdnTerms(endpoint, envelope.results);
         // Read with the body it came with, so a retried attempt keeps only its own link.
         const nextSearchAfter = searchAfterOfNextLink(response.headers.get('link'));
         return this.normalizeResponse<T>(envelope, endpoint, params, nextSearchAfter);
@@ -684,7 +701,8 @@ export class OpenFdaService {
     const countRewritten = rewrittenCount !== undefined;
     const sortKeyRewritten = (key: string) => rewrittenSort?.rewrittenKeys.includes(key);
 
-    const data = error.data as { status?: number; body?: string; retryAfter?: string } | undefined;
+    // `retryAfter` is the upstream's `Retry-After` in whole seconds.
+    const data = error.data as { status?: number; body?: string; retryAfter?: number } | undefined;
     // No HTTP status → timeout / abort / network error / redirect refusal
     // (`too_many_redirects`, `invalid_url`) from fetchWithTimeout; it is already
     // classified. Let it bubble untouched so `withRetry` honors its code.

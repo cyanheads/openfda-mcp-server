@@ -154,6 +154,14 @@ export const dataframeQueryTool = tool('openfda_dataframe_query', {
       recovery:
         'Call openfda_dataframe_describe to verify table and column names, then correct the SQL. Only a single read-only SELECT is permitted.',
     },
+    {
+      reason: 'query_out_of_memory',
+      code: JsonRpcErrorCode.DatabaseError,
+      when: 'The query needs more memory than the canvas has free.',
+      recovery:
+        'Filter rows before unnesting or aggregating, select fewer or narrower columns, or aggregate in stages. Queries running at once share the memory, so a small query may only need a retry.',
+      thrownBy: 'service',
+    },
   ],
 
   async handler(input, ctx) {
@@ -180,7 +188,7 @@ export const dataframeQueryTool = tool('openfda_dataframe_query', {
       if (reason === 'canvas_not_found') {
         throw ctx.fail(
           'canvas_not_found',
-          `Canvas "${input.canvas_id}" is not an active session — it expired or never existed.`,
+          `Canvas "${input.canvas_id}" is not an active session: it expired, was closed to make room for another, or never existed.`,
         );
       }
       if (reason === 'missing_table') {

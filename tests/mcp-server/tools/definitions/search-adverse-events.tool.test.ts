@@ -1978,7 +1978,7 @@ describe('openfda_search_adverse_events', () => {
         'patient.drug.medicinalproduct:"ELIQUIS" AND patient.drug.drugcharacterization:"1"';
       const FILTER = `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(json_extract(t.patient, '$.drug'), '["json"]')) AS d) WHERE d->>'medicinalproduct' ILIKE '%ELIQUIS%' AND d->>'drugcharacterization' ILIKE '%1%')`;
       const TIE_LEAD =
-        'openFDA matches each clause against the whole record, so the clauses on `patient.drug.medicinalproduct` and `patient.drug.drugcharacterization` can be met by different `patient.drug` entries.';
+        'Each clause is tested against the whole record, so the clauses on `patient.drug.medicinalproduct` and `patient.drug.drugcharacterization` can be met by different `patient.drug` entries.';
       const RESTAGE = `${TIE_LEAD} For one entry meeting them together, call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${FILTER}\`.`;
 
       it('joins the tie notice after the omission notice on an inline page, on both surfaces', async () => {
@@ -2109,7 +2109,7 @@ describe('openfda_search_adverse_events', () => {
 
           const notice = String(structuredOf(result).notice);
           expect(notice).toContain('No adverse event reports matched');
-          expect(notice).not.toContain('openFDA matches each clause');
+          expect(notice).not.toContain('Each clause is tested');
         });
 
         // Every array the notice can name is a column of the category's staged table.

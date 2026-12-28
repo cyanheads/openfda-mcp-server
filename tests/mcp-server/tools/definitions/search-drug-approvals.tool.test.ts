@@ -213,7 +213,7 @@ describe('openfda_search_drug_approvals', () => {
       const shape = searchDrugApprovalsTool.input.shape;
       expect(shape.search.description).toContain('Omit to browse newest first.');
       expect(shape.sort.description).toContain(
-        "With neither search nor sort, records come newest first by submissions.submission_status_date:desc (an application's latest submission status date, supplements included, not its approval date; approval_date:desc on orangebook, letter_date:desc on crl).",
+        "With neither search nor sort, records come newest first by submissions.submission_status_date:desc (an application's latest submission status date, supplements included, not its approval date; approval_date:desc on orangebook and purplebook, letter_date:desc on crl, version_date:desc on rems).",
       );
     });
   });
@@ -223,7 +223,7 @@ describe('openfda_search_drug_approvals', () => {
   describe('product-name field (#89)', () => {
     it('leads the search examples with products.brand_name', () => {
       const description = searchDrugApprovalsTool.input.shape.search.description ?? '';
-      expect(description).toMatch(/^openFDA search query, e\.g\. products\.brand_name:"/);
+      expect(description).toMatch(/^Search query, e\.g\. products\.brand_name:"/);
       expect(description).not.toContain('openfda.brand_name:"humira"');
     });
 
@@ -470,7 +470,7 @@ describe('openfda_search_drug_approvals', () => {
         'No drug approvals matched the query. Try broader terms, check field names — products.brand_name for a product name (openfda.* covers harmonized applications only), sponsor_name for the applicant, stored uppercase (sponsor_name:"PFIZER") — or remove filters. Key searchable fields for drug/drugsfda: application_number, sponsor_name, products.brand_name, submissions.submission_type, submissions.submission_status, submissions.submission_status_date. Call openfda_describe_fields({ endpoint: "drug/drugsfda" }) for the full list. `sponsor_name:"NOBODY"` matches only in the letter case openFDA stores, which openfda_count_values shows.',
       );
       expect(textBlocks(result)[0]).toBe(
-        '**0 total results** (returned: 0, skip: 0, limit: 10) | Data updated: 2026-11-20\n\nNo drug application records found.',
+        '**0 total results** (returned: 0, skip: 0, limit: 10) | Data updated: 2026-11-20\n\nNo drug records found.',
       );
     });
   });
@@ -724,7 +724,7 @@ describe('openfda_search_drug_approvals', () => {
       // The empty page's body line names no one dataset: format() never sees it.
       expect(textBlocks(result)[0]?.split('\n\n')).toEqual([
         expect.stringMatching(/^\*\*0 total results\*\* /),
-        'No drug application records found.',
+        'No drug records found.',
       ]);
     });
   });
@@ -1597,7 +1597,7 @@ describe('openfda_search_drug_approvals', () => {
         }
       }
       expect(description).toContain(
-        "openFDA tests each clause against the whole record, so AND-ed clauses on one array's fields can be met by different entries (an ORIG submission and a PRIORITY one); to require one entry, stage the search and filter per entry in openfda_dataframe_query.",
+        "Each clause is tested against the whole record, so AND-ed clauses on one array's fields can be met by different entries (an ORIG submission and a PRIORITY one); to require one entry, stage the search and filter per entry in openfda_dataframe_query.",
       );
     });
 
@@ -1669,7 +1669,7 @@ describe('openfda_search_drug_approvals', () => {
       'submissions.submission_type:"ORIG" AND submissions.review_priority:"PRIORITY"';
     const SUBMISSIONS_FILTER = `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%' AND s->>'review_priority' ILIKE '%PRIORITY%')`;
     const SUBMISSIONS_LEAD =
-      'openFDA matches each clause against the whole record, so the clauses on `submissions.submission_type` and `submissions.review_priority` can be met by different `submissions` entries.';
+      'Each clause is tested against the whole record, so the clauses on `submissions.submission_type` and `submissions.review_priority` can be met by different `submissions` entries.';
     const restage = (lead: string, filter: string) =>
       `${lead} For one entry meeting them together, call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${filter}\`.`;
     const SUBMISSIONS_NOTICE = restage(SUBMISSIONS_LEAD, SUBMISSIONS_FILTER);
@@ -1678,7 +1678,7 @@ describe('openfda_search_drug_approvals', () => {
       'products.active_ingredients.name:"AMLODIPINE BESYLATE" AND products.active_ingredients.strength:"10MG"';
     const INGREDIENT_FILTER = `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.products, '["json"]')) AS p) WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(p->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%AMLODIPINE%BESYLATE%' AND a->>'strength' ILIKE '%10MG%'))`;
     const INGREDIENT_LEAD =
-      'openFDA matches each clause against the whole record, so the clauses on `products.active_ingredients.name` and `products.active_ingredients.strength` can be met by different `products.active_ingredients` entries.';
+      'Each clause is tested against the whole record, so the clauses on `products.active_ingredients.name` and `products.active_ingredients.strength` can be met by different `products.active_ingredients` entries.';
     const ONE_PRODUCT_PAIR =
       'products.application_number:"210274" AND products.application_type:"N"';
 
@@ -1697,7 +1697,7 @@ describe('openfda_search_drug_approvals', () => {
         APPLICATION,
         APPLICATION_LINES,
         `${TIED_SUBMISSIONS} AND submissions.submission_status:/A.*/`,
-        `openFDA matches each clause against the whole record, so the clauses on \`submissions.submission_type\`, \`submissions.review_priority\`, and \`submissions.submission_status\` can be met by different \`submissions\` entries. For one entry meeting them together, call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${SUBMISSIONS_FILTER}\`. That condition leaves out \`submissions.submission_status:/A.*/\`, which it cannot state, so compare it separately.`,
+        `Each clause is tested against the whole record, so the clauses on \`submissions.submission_type\`, \`submissions.review_priority\`, and \`submissions.submission_status\` can be met by different \`submissions\` entries. For one entry meeting them together, call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${SUBMISSIONS_FILTER}\`. That condition leaves out \`submissions.submission_status:/A.*/\`, which it cannot state, so compare it separately.`,
       ],
     ] as const)(
       '%s sends an inline page to stage the search, on both surfaces',
@@ -1821,7 +1821,7 @@ describe('openfda_search_drug_approvals', () => {
 
       const notice = String(noticeOf(result));
       expect(notice).toMatch(/^No drug approvals matched the query\./);
-      expect(notice).not.toContain('openFDA matches each clause');
+      expect(notice).not.toContain('Each clause is tested');
     });
 
     it('says nothing about entries when the clauses are OR-joined', async () => {

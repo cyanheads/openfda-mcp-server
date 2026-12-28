@@ -21,14 +21,18 @@ import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cu
 import {
   fieldSelection,
   fieldsDescription,
-  optionalSortExpression,
   pageLimit,
   pageMetaOutput,
   searchNoticeField,
   skipInput,
   sortDescription,
+  sortExpression,
 } from '@/mcp-server/tools/schema-utils.js';
-import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import {
+  optionalSearchInput,
+  SEARCH_ALIASES,
+  SEARCH_SYNTAX_NOTE,
+} from '@/mcp-server/tools/search-expression.js';
 import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
   canvasIdInput,
@@ -71,14 +75,15 @@ const TOBACCO_REPORTS_CANVAS_SCHEMA: ColumnSchema[] = [
 export const searchTobaccoReportsTool = tool('openfda_search_tobacco_reports', {
   description: `Search problem reports submitted to the FDA for tobacco products, including e-cigarettes, vaping products, cigarettes, and smokeless tobacco. Reports capture product type, reported health problems (e.g. seizure, chest pain), product problems (e.g. exploding battery), whether a non-user was affected, and submission date. Use to investigate safety signals, find reports by product type, or analyze health effects.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
+  inputAliases: SEARCH_ALIASES,
 
   input: z.object({
     search: optionalSearchInput('openfda_search_tobacco_reports').describe(
       `openFDA search query, e.g. tobacco_products:"Electronic cigarette", reported_health_problems:"Seizure", nonuser_affected:"Yes". Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
     ),
-    sort: optionalSortExpression('openfda_search_tobacco_reports').describe(
-      sortDescription({ newest: NEWEST_FIRST }),
-    ),
+    sort: sortExpression()
+      .optional()
+      .describe(sortDescription({ newest: NEWEST_FIRST })),
     limit: pageLimit('tobacco/problem', 'Records per page.'),
     skip: skipInput,
     cursor: cursorInput,

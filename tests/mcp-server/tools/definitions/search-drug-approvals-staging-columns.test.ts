@@ -172,12 +172,102 @@ const LETTER_COLUMNS = [
   'text',
 ];
 
+/** Three presentations as the Purple Book reader returns them, cut to a few fields. */
+const PURPLE_BOOK = [
+  {
+    application_number: 'BLA761406',
+    product_number: '001',
+    proprietary_name: 'Yesintek',
+    license_type: '351(k) Interchangeable',
+    interchangeable_approval_date: '2025-04-30',
+  },
+  {
+    application_number: 'BLA761406',
+    product_number: '005',
+    proprietary_name: 'Yesintek',
+    license_type: '351(k) Biosimilar',
+  },
+  { application_number: 'BLA125508', product_number: '001', license_type: '351(a)' },
+];
+
+const PURPLE_BOOK_COLUMNS = [
+  'proprietary_name',
+  'proper_name',
+  'applicant',
+  'strength',
+  'dosage_form',
+  'route',
+  'product_presentation',
+  'license_type',
+  'ref_product_proprietary_name',
+  'ref_product_proper_name',
+  'interchangeable_approval_date',
+  'interchangeable_supplement_number',
+  'marketing_status',
+  'licensure',
+  'monthly_change',
+  'application_number',
+  'bla_number',
+  'product_number',
+  'approval_date',
+  'submission_type',
+  'supplement_number',
+  'license_number',
+  'center',
+  'first_licensure_date',
+  'ref_product_exclusivity_expiration_date',
+  'first_interchangeable_exclusivity_expiration_date',
+  'orphan_exclusivity_expiration_date',
+  'patent_list_provided',
+];
+
+/** Three programs as the REMS reader returns them, cut to a few fields. */
+const REMS = [
+  {
+    rems_id: '410',
+    rems_name: 'Lenalidomide',
+    status: 'current',
+    dispenser_certification: true,
+    products: [{ trade_name: 'Revlimid', application_number: 'NDA021880' }],
+  },
+  {
+    rems_id: '46',
+    rems_name: 'Revlimid',
+    status: 'moved to shared system',
+    dispenser_certification: false,
+    products: [{ trade_name: 'Revlimid', application_number: 'NDA021880' }],
+  },
+  { rems_id: '282', rems_name: 'Abstral', status: 'moved to shared system' },
+];
+
+const REMS_COLUMNS = [
+  'rems_name',
+  'status',
+  'rems_id',
+  'approval_date',
+  'version_date',
+  'shared_system',
+  'website',
+  'goals',
+  'medication_guide',
+  'communication_plan',
+  'elements_to_assure_safe_use',
+  'implementation_system',
+  'prescriber_certification',
+  'dispenser_certification',
+  'patient_enrollment',
+  'prescriber_training',
+  'products',
+];
+
 beforeEach(() => {
   installStagingCanvas(TENANT);
   REQUESTS.length = 0;
   DATASETS['drug/drugsfda'] = DRUGSFDA;
   DATASETS['drug/orangebook'] = ORANGE_BOOK;
   DATASETS['transparency/crl'] = LETTERS;
+  DATASETS['drug/purplebook'] = PURPLE_BOOK;
+  DATASETS['drug/rems'] = REMS;
 });
 
 afterEach(() => shutdownStagingCanvas(TENANT));
@@ -336,6 +426,29 @@ const NEW_DATASETS = [
         company_name: 'Chiesi Farmaceutici S.p.A',
       },
     ],
+  },
+  {
+    dataset: 'purplebook',
+    endpoint: 'drug/purplebook',
+    sort: 'approval_date:desc',
+    columns: PURPLE_BOOK_COLUMNS,
+    listed: PURPLE_BOOK,
+    fields: ['license_type'],
+    projected: PURPLE_BOOK.map(({ application_number, product_number, license_type }) => ({
+      application_number,
+      product_number,
+      license_type,
+    })),
+  },
+  {
+    dataset: 'rems',
+    endpoint: 'drug/rems',
+    sort: 'version_date:desc',
+    columns: REMS_COLUMNS,
+    listed: REMS,
+    fields: ['status'],
+    // products.application_number identifies an Orange Book record, not a program.
+    projected: REMS.map(({ rems_id, rems_name, status }) => ({ rems_id, rems_name, status })),
   },
 ] as const;
 
@@ -546,7 +659,7 @@ describe('cross-entry clauses on the staged tables (#100)', DUCKDB_SUITE, () => 
   /** The staged SQL the notice prints, after the staging notice for the three records. */
   const stagedSql = (notice: string, table: string) => {
     const staging = notice.indexOf(`Staged 3 of 3 matched records on canvas table "${table}"`);
-    const tie = notice.indexOf('openFDA matches each clause against the whole record');
+    const tie = notice.indexOf('Each clause is tested against the whole record');
     expect(staging).toBeGreaterThanOrEqual(0);
     expect(tie).toBeGreaterThan(staging);
     const sql = notice.match(/`(SELECT \* FROM [^`]+)`/)?.[1] ?? '';

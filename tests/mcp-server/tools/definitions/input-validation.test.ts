@@ -18,6 +18,7 @@ import { dataframeDropTool } from '@/mcp-server/tools/definitions/dataframe-drop
 import { dataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import { drugProfileTool } from '@/mcp-server/tools/definitions/drug-profile.tool.js';
 import { getDrugLabelTool } from '@/mcp-server/tools/definitions/get-drug-label.tool.js';
+import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { lookupNdcTool } from '@/mcp-server/tools/definitions/lookup-ndc.tool.js';
 import { searchAdverseEventsTool } from '@/mcp-server/tools/definitions/search-adverse-events.tool.js';
 import { searchAnimalEventsTool } from '@/mcp-server/tools/definitions/search-animal-events.tool.js';
@@ -29,6 +30,7 @@ import { searchTobaccoReportsTool } from '@/mcp-server/tools/definitions/search-
 import { getFieldGroups } from '@/mcp-server/tools/field-catalog.js';
 import { setCanvas } from '@/services/canvas/canvas-accessor.js';
 import { initOpenFdaService } from '@/services/openfda/openfda-service.js';
+import { parsedArguments } from '../../../helpers/parsed-arguments.js';
 import { toolsWithInput } from '../../../helpers/tool-registry.js';
 
 // ── openfda_count_values ────────────────────────────────────────────────────────────
@@ -492,7 +494,7 @@ describe('search-tool limit schema (#92)', () => {
   const SEARCH_TOOLS = [
     [searchAdverseEventsTool, { category: 'drug' }, undefined, 1000],
     [searchAnimalEventsTool, {}, 25, 450],
-    [searchDeviceClearancesTool, { pathway: '510k' }, undefined, 600],
+    [searchDeviceClearancesTool, { pathway: '510k' }, undefined, 1000],
     [searchDrugApprovalsTool, {}, undefined, 1000],
     [searchDrugShortagesTool, {}, 25, 1000],
     [searchRecallsTool, { category: 'drug' }, undefined, 1000],
@@ -645,44 +647,28 @@ describe('required free-text inputs reject blank values', () => {
 /**
  * Omitting an optional free-text input is a legitimate mode — an unfiltered
  * browse, an unsorted result set. Supplying a whitespace-only string (`"   "`,
- * `"\t"`) is still rejected at the schema layer before any upstream request is
+ * `"\t"`) is still rejected at argument validation before any upstream request is
  * issued. Under the default `OPENFDA_BLANK_AS_UNSET=true` (#148), a bare `""`
  * from a form-filling MCP client is treated as unset (`undefined`) on optional
  * string inputs without relaxing the advertised JSON Schema; when an operator
- * sets `OPENFDA_BLANK_AS_UNSET=false`, `""` is rejected too.
+ * sets `OPENFDA_BLANK_AS_UNSET=false`, `""` is rejected too. The framework's
+ * argument parsing decides all three, so each case runs through it.
  */
 describe('optional free-text inputs handle empty vs whitespace-only blanks (#35, #148)', () => {
   const WHITESPACE_BLANKS = ['   ', '\t', '\n  \t'];
 
-  /** Tool label, its input schema, a minimal valid base input, and the optional free-text fields on it. */
-  const cases: Array<
-    [string, { parse: (value: unknown) => unknown }, Record<string, unknown>, string[]]
-  > = [
-    [
-      'openfda_count_values',
-      countValuesTool.input,
-      { endpoint: 'drug/event', count: 'x' },
-      ['search'],
-    ],
-    ['openfda_get_drug_label', getDrugLabelTool.input, { search: 'aspirin' }, ['sort']],
-    ['openfda_lookup_ndc', lookupNdcTool.input, { search: 'aspirin' }, ['sort']],
-    [
-      'openfda_search_adverse_events',
-      searchAdverseEventsTool.input,
-      { category: 'drug' },
-      ['search', 'sort'],
-    ],
-    ['openfda_search_animal_events', searchAnimalEventsTool.input, {}, ['search', 'sort']],
-    [
-      'openfda_search_device_clearances',
-      searchDeviceClearancesTool.input,
-      { pathway: '510k' },
-      ['search', 'sort'],
-    ],
-    ['openfda_search_drug_approvals', searchDrugApprovalsTool.input, {}, ['search', 'sort']],
-    ['openfda_search_drug_shortages', searchDrugShortagesTool.input, {}, ['search', 'sort']],
-    ['openfda_search_recalls', searchRecallsTool.input, { category: 'drug' }, ['search', 'sort']],
-    ['openfda_search_tobacco_reports', searchTobaccoReportsTool.input, {}, ['search', 'sort']],
+  /** Tool, a minimal valid base input, and the optional free-text fields on it. */
+  const cases: Array<[AnyToolDefinition, Record<string, unknown>, string[]]> = [
+    [countValuesTool, { endpoint: 'drug/event', count: 'x' }, ['search']],
+    [getDrugLabelTool, { search: 'aspirin' }, ['sort']],
+    [lookupNdcTool, { search: 'aspirin' }, ['sort']],
+    [searchAdverseEventsTool, { category: 'drug' }, ['search', 'sort']],
+    [searchAnimalEventsTool, {}, ['search', 'sort']],
+    [searchDeviceClearancesTool, { pathway: '510k' }, ['search', 'sort']],
+    [searchDrugApprovalsTool, {}, ['search', 'sort']],
+    [searchDrugShortagesTool, {}, ['search', 'sort']],
+    [searchRecallsTool, { category: 'drug' }, ['search', 'sort']],
+    [searchTobaccoReportsTool, {}, ['search', 'sort']],
   ];
 
   it('has a case for exactly the tools with an optional search or sort, naming those fields (#116)', () => {
@@ -694,53 +680,55 @@ describe('optional free-text inputs handle empty vs whitespace-only blanks (#35,
       name,
       (['search', 'sort'] as const).filter((field) => optional[field].includes(name)),
     ]);
-    expect(Object.fromEntries(cases.map(([label, , , fields]) => [label, fields]))).toEqual(
+    expect(Object.fromEntries(cases.map(([tool, , fields]) => [tool.name, fields]))).toEqual(
       Object.fromEntries(expected),
     );
   });
 
-  for (const [label, schema, base, fields] of cases) {
+  for (const [tool, base, fields] of cases) {
     for (const field of fields) {
-      it(`${label}.${field} treats "" as unset by default (#148)`, () => {
-        const parsed = schema.parse({ ...base, [field]: '' }) as Record<string, unknown>;
+      it(`${tool.name}.${field} treats "" as unset by default (#148)`, async () => {
+        const parsed = await parsedArguments(tool, { ...base, [field]: '' });
         expect(parsed[field]).toBeUndefined();
       });
 
-      it.each(WHITESPACE_BLANKS)(`${label}.${field} still rejects whitespace %j`, (blank) => {
-        expect(() => schema.parse({ ...base, [field]: blank })).toThrow();
-      });
+      it.each(WHITESPACE_BLANKS)(
+        `${tool.name}.${field} still rejects whitespace %j`,
+        async (blank) => {
+          await expect(parsedArguments(tool, { ...base, [field]: blank })).rejects.toThrow(
+            /^invalid_arguments/,
+          );
+        },
+      );
 
-      it(`${label}.${field} accepts a non-blank value`, () => {
-        expect(() => schema.parse({ ...base, [field]: 'value' })).not.toThrow();
+      it(`${tool.name}.${field} accepts a non-blank value`, async () => {
+        expect(await parsedArguments(tool, { ...base, [field]: 'value' })).toHaveProperty(
+          field,
+          'value',
+        );
       });
     }
 
-    it(`${label} still accepts every optional free-text input omitted`, () => {
-      const parsed = schema.parse(base) as Record<string, unknown>;
+    it(`${tool.name} still accepts every optional free-text input omitted`, async () => {
+      const parsed = await parsedArguments(tool, base);
       for (const field of fields) {
         expect(parsed[field]).toBeUndefined();
       }
     });
   }
 
-  it('treats "" as unset on optional enum inputs (interval, endpoint, dataset) (#148)', () => {
-    expect(
-      countValuesTool.input.parse({ endpoint: 'drug/event', count: 'receivedate', interval: '' })
-        .interval,
-    ).toBeUndefined();
-    expect(searchRecallsTool.input.parse({ category: 'drug', endpoint: '' }).endpoint).toBe(
-      'enforcement',
-    );
-    expect(searchDrugApprovalsTool.input.parse({ dataset: '' }).dataset).toBe('drugsfda');
-    expect(lookupNdcTool.input.parse({ search: 'aspirin', dataset: '' }).dataset).toBe('ndc');
-
+  it.each<[string, string | undefined, AnyToolDefinition, Record<string, unknown>]>([
+    ['interval', undefined, countValuesTool, { endpoint: 'drug/event', count: 'receivedate' }],
+    ['endpoint', 'enforcement', searchRecallsTool, { category: 'drug' }],
+    ['dataset', 'drugsfda', searchDrugApprovalsTool, {}],
+    ['dataset', 'ndc', lookupNdcTool, { search: 'aspirin' }],
+  ])('treats "" on the optional enum %s as unset, giving %s (#148)', async (...row) => {
+    const [field, unset, tool, base] = row;
+    expect((await parsedArguments(tool, { ...base, [field]: '' }))[field]).toBe(unset);
     // Whitespace-only strings are still rejected on enum inputs.
-    expect(() =>
-      countValuesTool.input.parse({ endpoint: 'drug/event', count: 'receivedate', interval: ' ' }),
-    ).toThrow();
-    expect(() => searchRecallsTool.input.parse({ category: 'drug', endpoint: ' ' })).toThrow();
-    expect(() => searchDrugApprovalsTool.input.parse({ dataset: ' ' })).toThrow();
-    expect(() => lookupNdcTool.input.parse({ search: 'aspirin', dataset: ' ' })).toThrow();
+    await expect(parsedArguments(tool, { ...base, [field]: ' ' })).rejects.toThrow(
+      /^invalid_arguments/,
+    );
   });
 
   // Omission stays valid and the constraint stays visible: the optional fields
@@ -754,6 +742,176 @@ describe('optional free-text inputs handle empty vs whitespace-only blanks (#35,
       expect(schema.properties[field]?.minLength).toBe(1);
       expect(schema.properties[field]?.pattern).toBeDefined();
       expect(schema.required ?? []).not.toContain(field);
+    }
+  });
+});
+
+// ── Every optional input, through the framework's repairs (#186) ──────────────
+
+/**
+ * What a deployment accepts on every optional input the tools advertise, under
+ * both `OPENFDA_BLANK_AS_UNSET` settings, `src/index.ts` handing the framework
+ * the same setting `search` reads. An input's own schema answers none of this:
+ * the framework repairs a value after the schema refuses it.
+ */
+describe('optional inputs under each OPENFDA_BLANK_AS_UNSET setting (#186)', () => {
+  /** Each tool that takes an optional input, with its smallest valid call. */
+  const TOOLS: Array<[AnyToolDefinition, Record<string, unknown>]> = [
+    [countValuesTool, { endpoint: 'drug/event', count: 'receivedate' }],
+    [getDrugLabelTool, { search: 'aspirin' }],
+    [lookupNdcTool, { search: 'aspirin' }],
+    [searchAdverseEventsTool, { category: 'drug' }],
+    [searchAnimalEventsTool, {}],
+    [searchDeviceClearancesTool, { pathway: '510k' }],
+    [searchDrugApprovalsTool, {}],
+    [searchDrugShortagesTool, {}],
+    [searchRecallsTool, { category: 'device' }],
+    [searchTobaccoReportsTool, {}],
+  ];
+
+  /** A tool's optional inputs as `tools/list` advertises them. */
+  const optionalInputs = (tool: AnyToolDefinition) => {
+    const { properties, required = [] } = z.toJSONSchema(tool.input, { io: 'input' }) as {
+      properties: Record<string, { enum?: string[] }>;
+      required?: string[];
+    };
+    return Object.entries(properties).filter(([key]) => !required.includes(key));
+  };
+
+  const INPUTS = TOOLS.flatMap(([tool, base]) =>
+    optionalInputs(tool).map(([key]) => [`${tool.name}.${key}`, tool, base, key] as const),
+  );
+
+  /** The switches `createApp` gets, with the environment `search` reads set to match. */
+  const under = (blankAsUnset: boolean) => {
+    vi.stubEnv('OPENFDA_BLANK_AS_UNSET', String(blankAsUnset));
+    resetServerConfig();
+    return { blankAsUnset };
+  };
+
+  beforeEach(() => {
+    vi.stubEnv('OPENFDA_API_KEY', '');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    resetServerConfig();
+  });
+
+  it('has a row for exactly the tools that take an optional input', () => {
+    expect(TOOLS.map(([tool]) => tool.name).sort()).toEqual(
+      allToolDefinitions
+        .filter((tool) => optionalInputs(tool).length > 0)
+        .map((tool) => tool.name)
+        .sort(),
+    );
+  });
+
+  it.each(INPUTS)('%s reads "" as omitted when on, and rejects it when off', async (...row) => {
+    const [, tool, base, key] = row;
+    const omitted = await parsedArguments(tool, base, under(true));
+    // `search` stays on the parsed arguments as undefined, which its notice reads.
+    expect(await parsedArguments(tool, { ...base, [key]: '' }, under(true))).toEqual(omitted);
+
+    await expect(parsedArguments(tool, { ...base, [key]: '' }, under(false))).rejects.toThrow(
+      new RegExp(`^invalid_arguments: .*\\b${key}\\b`, 's'),
+    );
+  });
+
+  it.each(INPUTS)('%s reads null as omitted and rejects whitespace, on or off', async (...row) => {
+    const [, tool, base, key] = row;
+    for (const setting of [true, false]) {
+      const input = under(setting);
+      expect(await parsedArguments(tool, { ...base, [key]: null }, input)).toEqual(
+        await parsedArguments(tool, base, input),
+      );
+      await expect(parsedArguments(tool, { ...base, [key]: ' \t ' }, input)).rejects.toThrow(
+        /^invalid_arguments/,
+      );
+    }
+  });
+
+  it.each(TOOLS.map(([tool, base]) => [tool.name, tool, base] as const))(
+    '%s answers a form that submits every optional box blank',
+    async (_name, tool, base) => {
+      const blanks = Object.fromEntries(optionalInputs(tool).map(([key]) => [key, '']));
+      const parsed = await parsedArguments(tool, { ...base, ...blanks }, under(true));
+
+      expect(parsed).toEqual(await parsedArguments(tool, base, under(true)));
+      // The key alone tells the handler to give the blank-search notice.
+      expect(Object.hasOwn(parsed, 'search')).toBe('search' in { ...base, ...blanks });
+    },
+  );
+
+  const OPTIONS = TOOLS.flatMap(([tool, base]) =>
+    optionalInputs(tool).flatMap(([key, { enum: options = [] }]) =>
+      options.map((option) => [`${tool.name}.${key}`, option, tool, base, key] as const),
+    ),
+  );
+
+  it('OPTIONS covers the optional enums: count interval, NDC and approval dataset, recall endpoint', () => {
+    expect([...new Set(OPTIONS.map(([label]) => label))].sort()).toEqual([
+      'openfda_count_values.interval',
+      'openfda_lookup_ndc.dataset',
+      'openfda_search_drug_approvals.dataset',
+      'openfda_search_recalls.endpoint',
+    ]);
+  });
+
+  it.each(OPTIONS)('%s reads %s in another case or padded', async (...row) => {
+    const [, option, tool, base, key] = row;
+    const capitalized = `${option.charAt(0).toUpperCase()}${option.slice(1)}`;
+    for (const setting of [true, false]) {
+      const input = under(setting);
+      for (const sent of [capitalized, option.toUpperCase(), ` ${option} `, `\t${capitalized}\n`]) {
+        const parsed = await parsedArguments(tool, { ...base, [key]: sent }, input);
+        expect(parsed[key], JSON.stringify(sent)).toBe(option);
+      }
+    }
+  });
+
+  it.each([
+    ['cursor', 'eyJwIjoxfQ'],
+    ['canvas_id', 'cv_abc1234'],
+  ])('reads a padded %s without its surrounding whitespace', async (key, value) => {
+    for (const setting of [true, false]) {
+      const parsed = await parsedArguments(
+        searchTobaccoReportsTool,
+        { [key]: ` ${value}\n` },
+        under(setting),
+      );
+      expect(parsed[key]).toBe(value);
+    }
+  });
+
+  it('keeps a blank search marked for its notice beside a value the framework repairs', async () => {
+    const parsed = await parsedArguments(
+      searchRecallsTool,
+      { category: 'Device', endpoint: ' RECALL ', search: '', sort: '', limit: '5' },
+      under(true),
+    );
+
+    expect(parsed).toMatchObject({ category: 'device', endpoint: 'recall', limit: 5 });
+    expect(Object.hasOwn(parsed, 'search')).toBe(true);
+    expect(parsed.search).toBeUndefined();
+    expect(parsed).not.toHaveProperty('sort');
+  });
+
+  it('rejects "" on a required input whatever the setting', async () => {
+    for (const setting of [true, false]) {
+      const input = under(setting);
+      for (const [tool, args] of [
+        [lookupNdcTool, { search: '' }],
+        [getDrugLabelTool, { search: '' }],
+        [searchRecallsTool, { category: '' }],
+        [countValuesTool, { endpoint: 'drug/event', count: '' }],
+        [drugProfileTool, { drug: '' }],
+        [dataframeDropTool, { canvas_id: 'cv_abc1234', table: '' }],
+      ] as Array<[AnyToolDefinition, Record<string, unknown>]>) {
+        await expect(parsedArguments(tool, args, input), tool.name).rejects.toThrow(
+          /^invalid_arguments/,
+        );
+      }
     }
   });
 });
@@ -774,53 +932,52 @@ describe('canvas_id inputs take the minted canvas-id shape', () => {
   const NOT_AN_ID_REQUIRED = ['', '   ', 'cv_abc123', 'cv_abc12345', 'cv abc123', 'cv_abc123!'];
   const NOT_AN_ID_OPTIONAL = ['   ', 'cv_abc123', 'cv_abc12345', 'cv abc123', 'cv_abc123!'];
 
-  /** Tool label, its input schema, a minimal valid base input, and whether canvas_id is required. */
-  const cases: Array<[string, { parse: (value: unknown) => unknown }, object, boolean]> = [
-    ['openfda_dataframe_query', dataframeQueryTool.input, { query: 'SELECT 1' }, true],
-    ['openfda_dataframe_describe', dataframeDescribeTool.input, {}, true],
-    ['openfda_dataframe_drop', dataframeDropTool.input, { table: 'spilled_recalls' }, true],
-    ['openfda_lookup_ndc', lookupNdcTool.input, { search: 'aspirin' }, false],
-    ['openfda_search_adverse_events', searchAdverseEventsTool.input, { category: 'drug' }, false],
-    ['openfda_search_animal_events', searchAnimalEventsTool.input, {}, false],
-    [
-      'openfda_search_device_clearances',
-      searchDeviceClearancesTool.input,
-      { pathway: '510k' },
-      false,
-    ],
-    ['openfda_search_drug_approvals', searchDrugApprovalsTool.input, {}, false],
-    ['openfda_search_drug_shortages', searchDrugShortagesTool.input, {}, false],
-    ['openfda_search_recalls', searchRecallsTool.input, { category: 'drug' }, false],
-    ['openfda_search_tobacco_reports', searchTobaccoReportsTool.input, {}, false],
+  /** Tool, a minimal valid base input, and whether canvas_id is required. */
+  const cases: Array<[AnyToolDefinition, Record<string, unknown>, boolean]> = [
+    [dataframeQueryTool, { query: 'SELECT 1' }, true],
+    [dataframeDescribeTool, {}, true],
+    [dataframeDropTool, { table: 'spilled_recalls' }, true],
+    [lookupNdcTool, { search: 'aspirin' }, false],
+    [searchAdverseEventsTool, { category: 'drug' }, false],
+    [searchAnimalEventsTool, {}, false],
+    [searchDeviceClearancesTool, { pathway: '510k' }, false],
+    [searchDrugApprovalsTool, {}, false],
+    [searchDrugShortagesTool, {}, false],
+    [searchRecallsTool, { category: 'drug' }, false],
+    [searchTobaccoReportsTool, {}, false],
   ];
 
   it('has a case for exactly the tools that take canvas_id (#116)', () => {
-    expect(cases.map(([label]) => label).sort()).toEqual(toolsWithInput('canvas_id'));
+    expect(cases.map(([tool]) => tool.name).sort()).toEqual(toolsWithInput('canvas_id'));
   });
 
-  for (const [label, schema, base, required] of cases) {
+  for (const [tool, base, required] of cases) {
     const rejected = required ? NOT_AN_ID_REQUIRED : NOT_AN_ID_OPTIONAL;
-    it.each(rejected)(`${label}.canvas_id rejects %j`, (value) => {
-      expect(() => schema.parse({ ...base, canvas_id: value })).toThrow();
+    it.each(rejected)(`${tool.name}.canvas_id rejects %j`, async (value) => {
+      await expect(parsedArguments(tool, { ...base, canvas_id: value })).rejects.toThrow(
+        /^invalid_arguments/,
+      );
     });
 
     if (!required) {
-      it(`${label}.canvas_id treats "" as unset by default (#148)`, () => {
-        expect(
-          (schema.parse({ ...base, canvas_id: '' }) as { canvas_id?: string }).canvas_id,
-        ).toBeUndefined();
+      it(`${tool.name}.canvas_id treats "" as unset by default (#148)`, async () => {
+        const parsed = await parsedArguments(tool, { ...base, canvas_id: '' });
+        expect(parsed.canvas_id).toBeUndefined();
       });
     }
 
-    it(`${label}.canvas_id accepts a minted-shape id`, () => {
-      expect(schema.parse({ ...base, canvas_id: VALID_ID })).toMatchObject({
+    it(`${tool.name}.canvas_id accepts a minted-shape id`, async () => {
+      expect(await parsedArguments(tool, { ...base, canvas_id: VALID_ID })).toMatchObject({
         canvas_id: VALID_ID,
       });
     });
 
-    it(`${label}.canvas_id is ${required ? 'required' : 'optional'}`, () => {
-      if (required) expect(() => schema.parse(base)).toThrow();
-      else expect((schema.parse(base) as { canvas_id?: string }).canvas_id).toBeUndefined();
+    it(`${tool.name}.canvas_id is ${required ? 'required' : 'optional'}`, async () => {
+      if (required) {
+        await expect(parsedArguments(tool, base)).rejects.toThrow(/^invalid_arguments/);
+      } else {
+        expect((await parsedArguments(tool, base)).canvas_id).toBeUndefined();
+      }
     });
   }
 

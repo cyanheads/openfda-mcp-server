@@ -43,41 +43,32 @@ export function nonBlankString() {
   return z.string().min(1).regex(/\S/, 'Must not be empty or whitespace-only.');
 }
 
-/** One increment per optional string or enum input where `""` was treated as omitted. */
-const blankAsUnsetCoercions = createCounter(
+const blankSearches = createCounter(
   'openfda.input.blank_as_unset',
-  'Optional string or enum inputs where an empty string was treated as omitted',
+  'Optional search inputs where an empty string was treated as omitted, one per parse of the call',
   '{coercions}',
 );
 
 /**
- * Treat an empty string `""` on an optional string or enum input as omitted
- * (`undefined`) when `OPENFDA_BLANK_AS_UNSET` is on (the default). Form-based
- * MCP clients submit every optional text box as `""`; coercing only `""` (never
- * whitespace-only values, which stay rejected) lets those calls succeed while
- * keeping the advertised JSON Schema (`minLength`, `pattern`, `enum`, `default`)
- * byte-identical. Put `.default(...)` inside `schema` and `.describe(...)` on
- * the outer wrapper so `toJSONSchema` keeps both.
+ * Treat an empty string `""` on an optional `search` as omitted (`undefined`)
+ * when `OPENFDA_BLANK_AS_UNSET` is on (the default). A whitespace-only value
+ * stays rejected, and the advertised JSON Schema is `schema`'s own.
+ *
+ * Only `search` takes this wrapper, because its notice has to tell `""` from an
+ * omitted key ({@link hasBlankSearch}). On every other optional input the
+ * framework reads `""` as unset, under the same setting (`input` in
+ * `src/index.ts`), and a wrapper there would hide the value from its other
+ * repairs: an option in another case, or a padded string.
  */
-export function blankAsUnset<T extends z.ZodType>(
-  schema: T,
-  input: { field: string; tool?: string | undefined },
-) {
+export function blankSearchAsUnset<T extends z.ZodType>(schema: T, tool: string) {
   return z.preprocess((value) => {
     if (value === '' && getServerConfig().blankAsUnset) {
-      const attrs = {
-        field: input.field,
-        ...(input.tool ? { tool: input.tool } : {}),
-      };
-      blankAsUnsetCoercions.add(1, {
-        'openfda.field': input.field,
-        ...(input.tool ? { 'openfda.tool': input.tool } : {}),
-      });
+      blankSearches.add(1, { 'openfda.field': 'search', 'openfda.tool': tool });
       logger.info(
-        'Treated empty string on optional input as omitted',
+        'Treated an empty search as omitted',
         requestContextService.createRequestContext({
-          operation: 'blankAsUnset',
-          additionalContext: attrs,
+          operation: 'blankSearchAsUnset',
+          additionalContext: { field: 'search', tool },
         }),
       );
       return;
@@ -87,9 +78,10 @@ export function blankAsUnset<T extends z.ZodType>(
 }
 
 /**
- * True when an optional `search` input arrived as `""` and {@link blankAsUnset}
- * coerced it to `undefined`: `z.object()` leaves the key present with value
- * `undefined`, while an omitted `search` leaves the key absent.
+ * True when an optional `search` input arrived as `""` and
+ * {@link blankSearchAsUnset} coerced it to `undefined`: `z.object()` leaves the
+ * key present with value `undefined`, while an omitted `search` leaves the key
+ * absent.
  */
 export function hasBlankSearch(input: { search?: string | undefined }): boolean {
   return Object.hasOwn(input, 'search') && input.search === undefined;
@@ -174,40 +166,45 @@ export const rateLimitedError = {
 
 /**
  * The `errors[]` entry for openFDA answering 5xx, or 200 with a body that is not
- * its JSON (a proxy's page, a body cut short), raised by the service below the
- * handler.
+ * its JSON (a proxy's page, a body cut short), and for a file FDA publishes that
+ * could not be read, raised by the service below the handler. A file's failure
+ * carries a recovery hint of its own, naming the file's address.
  */
 export const upstreamError = {
   reason: 'upstream_error',
   code: JsonRpcErrorCode.ServiceUnavailable,
-  when: 'The openFDA API returned a 5xx error, or a 200 that is not openFDA JSON.',
+  when: 'openFDA answered 5xx or a 200 that is not its JSON, or an FDA data file could not be read.',
   retryable: true,
   recovery: 'Retry after a short wait; if the error persists check api.fda.gov status.',
   thrownBy: 'service',
 } as const;
 
 /**
- * The `errors[]` entry every tool taking `search` declares for a query openFDA
- * rejected, raised by the service below the handler.
+ * The `errors[]` entry every tool taking `search` declares for a query openFDA, or
+ * the search over an FDA data file, rejected, raised by the service below the
+ * handler.
  */
 export const queryError = {
   reason: 'query_error',
   code: JsonRpcErrorCode.ValidationError,
-  when: 'openFDA rejected the query: an unknown field name or invalid syntax.',
+  when: 'The query names an unknown field or uses invalid syntax.',
   recovery:
     'Check field paths with openfda_describe_fields for this endpoint, join clauses with AND or OR, and put a value of several words in double quotes.',
   thrownBy: 'service',
 } as const;
 
 /**
- * The `errors[]` entry every tool taking `search` declares for openFDA answering
- * 414, raised by the service below the handler. The limit is openFDA's own and
- * applies to the encoded request, so no length is checked before sending.
+ * The `errors[]` entry every tool taking `search` declares for a query past the
+ * length its dataset takes, raised by the service below the handler. openFDA's
+ * limit is its own (HTTP 414) and applies to the encoded request, so no length is
+ * checked before sending. An FDA data file is searched in this process, up to
+ * `MAX_SEARCH_LENGTH` characters, and its failure carries a recovery hint of its
+ * own.
  */
 export const queryTooLongError = {
   reason: 'query_too_long',
   code: JsonRpcErrorCode.ValidationError,
-  when: 'openFDA refused the request as too long (HTTP 414).',
+  when: 'The query is longer than the dataset takes.',
   retryable: false,
   recovery:
     'Shorten search, or split a long OR list across several calls. openFDA takes about 8 KB of URL-encoded request: roughly 400 K-numbers written once under the field, k_number:("K201189" OR "K050315"), or 280 as separate k_number: clauses.',
@@ -216,13 +213,13 @@ export const queryTooLongError = {
 
 /**
  * The `errors[]` entry every tool taking `sort` declares for a sort key openFDA
- * cannot sort on, raised by the service below the handler from openFDA's own
- * refusal.
+ * cannot sort on, or an FDA data file does not have, raised by the service below
+ * the handler, for openFDA from its own refusal.
  */
 export const notSortableError = {
   reason: 'not_sortable',
   code: JsonRpcErrorCode.ValidationError,
-  when: 'openFDA refused a sort key: unsortable, absent on this endpoint, or an uncataloged field in the wrong form.',
+  when: 'A sort key cannot be used: unsortable, absent on this endpoint, or an uncataloged field in the wrong form.',
   recovery:
     'For cataloged fields, bare and .exact both work; sort on another field when sortAs is null in openfda_describe_fields.',
   thrownBy: 'service',
@@ -247,7 +244,7 @@ export function assertSkipWithinCeiling(skip: number, ctx: PaginationCeilingCont
   if (skip > OPENFDA_MAX_SKIP) {
     throw ctx.fail(
       'pagination_limit_reached',
-      `skip=${skip} exceeds openFDA's ${OPENFDA_MAX_SKIP}-record pagination ceiling.`,
+      `skip=${skip} exceeds the ${OPENFDA_MAX_SKIP}-record pagination ceiling.`,
     );
   }
 }
@@ -290,12 +287,17 @@ export const PAGE_SIZES = {
   'device/510k': { default: 10, cap: 175 },
   'device/pma': { default: 25, cap: 575 },
   'device/classification': { default: 25, cap: 600 },
+  'device/udi': { default: 25, cap: 575 },
   'animalandveterinary/event': { default: 25, cap: 450 },
   'drug/shortages': { default: 25, cap: 1000 },
   'tobacco/problem': { default: 25, cap: 1000 },
   'drug/ndc': { default: 25, cap: 1000 },
   'other/nsde': { default: 25, cap: 1000 },
   'drug/label': { default: 5, cap: 1000 },
+  // Read from files FDA publishes: a full page is under 0.6 MB on each (2026-12-28).
+  'drug/purplebook': { default: 25, cap: 1000 },
+  'drug/rems': { default: 10, cap: 1000 },
+  'device/ai-enabled': { default: 25, cap: 1000 },
   count: { default: 100, cap: 1000 },
 } as const satisfies Record<string, { cap: number; default: number }>;
 
@@ -583,22 +585,17 @@ export function sortExpression() {
     .overwrite(normalizeSortDirections);
 }
 
-/** Optional {@link sortExpression} wrapped with {@link blankAsUnset}. */
-export function optionalSortExpression(tool?: string) {
-  return blankAsUnset(sortExpression().optional(), { field: 'sort', tool });
-}
-
 /**
  * `sort` description for a {@link sortExpression} input: the grammar, with
  * `example` when the tool gives one; the tool's newest-first default for a call
  * with neither `search` nor `sort` (`newest`, the sort `sortOrNewest` in
  * `default-sort.ts` sends), when it has one; and the order a search sent
- * without a sort comes back in. That last is openFDA's index order, not
- * relevance: the `search_after` value an unsorted page links to is a single
- * document-id key, and `brand_name:aspirin` on `drug/ndc` lists "Low Dose
- * Aspirin" before "Aspirin". The rejected-character and non-sortable-field
- * rules are left to the `pattern` and the `not_sortable` error that names the
- * field.
+ * without a sort comes back in. That last is the stored order, a file's own on an
+ * FDA data file and the index's on openFDA, never relevance: the `search_after`
+ * value an unsorted openFDA page links to is a single document-id key, and
+ * `brand_name:aspirin` on `drug/ndc` lists "Low Dose Aspirin" before "Aspirin".
+ * The rejected-character and non-sortable-field rules are left to the `pattern`
+ * and the `not_sortable` error that names the field.
  * Append any further text the tool needs after it.
  */
 export function sortDescription(options: { example?: string; newest?: string } = {}): string {
@@ -606,7 +603,7 @@ export function sortDescription(options: { example?: string; newest?: string } =
   const newest = options.newest
     ? ` With neither search nor sort, records come newest first by ${options.newest}.`
     : '';
-  return `A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated${example}.${newest} Bare or .exact works for cataloged fields. A search without sort returns openFDA's index order, not relevance.`;
+  return `A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated${example}.${newest} Bare or .exact works for cataloged fields. A search without sort returns stored order, not relevance.`;
 }
 
 /** Disclosure when one or more cataloged `wrong_form` keys in `sort` were auto-rewritten. */
@@ -700,6 +697,17 @@ export const pageMetaOutput = z
     limit: z.number().describe(META_LIMIT_DESCRIPTION),
     lastUpdated: z.string().describe('Dataset last updated date'),
     totalUnverified: totalUnverifiedField,
+  })
+  .describe('Response metadata');
+
+/** {@link pageMetaOutput} for a tool that also pages datasets read from FDA data files. */
+export const pageMetaWithFilesOutput = pageMetaOutput
+  .extend({
+    lastUpdated: z
+      .string()
+      .describe(
+        'Dataset last updated date or, for an FDA data file, the newest date or month it covers',
+      ),
   })
   .describe('Response metadata');
 

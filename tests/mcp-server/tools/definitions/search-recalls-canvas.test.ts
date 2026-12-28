@@ -113,7 +113,7 @@ describe('openfda_search_recalls — canvas enabled', () => {
       search: 'classification:"Class I" AND reason_for_recall:listeria monocytogenes',
     });
     const notice =
-      '`monocytogenes` has no field, so openFDA looks for it in every field and ignores it here. Write `classification:"Class I" AND reason_for_recall:"listeria monocytogenes"`.';
+      '`monocytogenes` has no field, so the search looks for it in every field and ignores it here. Write `classification:"Class I" AND reason_for_recall:"listeria monocytogenes"`.';
     expect((result.structuredContent as { notice?: string }).notice).toContain(notice);
     expect(textOfResult(result)).toContain(notice);
   });

@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto';
 import { type TypedFail, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
-import { blankAsUnset, OPENFDA_MAX_SKIP } from '@/mcp-server/tools/schema-utils.js';
+import { OPENFDA_MAX_SKIP } from '@/mcp-server/tools/schema-utils.js';
 import type { OpenFdaQueryParams, OpenFdaResponse } from '@/services/openfda/types.js';
 
 /**
@@ -37,25 +37,18 @@ export interface CursorQuery {
 type SearchAfter = NonNullable<OpenFdaQueryParams['searchAfter']>;
 
 /**
- * The `cursor` input. The base64url `pattern` rides the advertised JSON Schema,
- * so an empty value fails argument validation: openFDA reads an empty
- * `search_after` as a request for the first page and would silently restart
- * the walk. `SKIP_DESCRIPTION` in `schema-utils.ts` names the cursor as the
- * route past the `skip` ceiling; a cursor sent with `skip`, `stage`, or
- * `canvas_id` is rejected as {@link invalidCursorError}.
+ * The `cursor` input, its base64url `pattern` advertised in the JSON Schema.
+ * `SKIP_DESCRIPTION` in `schema-utils.ts` names the cursor as the route past
+ * the `skip` ceiling; a cursor sent with `skip`, `stage`, or `canvas_id` is
+ * rejected as {@link invalidCursorError}.
  */
-export const cursorInput = blankAsUnset(
-  z
-    .string()
-    .regex(
-      /^[A-Za-z0-9_-]+$/,
-      'Must be a next_cursor value exactly as a previous page returned it.',
-    )
-    .optional(),
-  { field: 'cursor' },
-).describe(
-  'next_cursor from the previous page, with no skip and the same search, sort, and endpoint as that call; other inputs may change.',
-);
+export const cursorInput = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]+$/, 'Must be a next_cursor value exactly as a previous page returned it.')
+  .optional()
+  .describe(
+    'next_cursor from the previous page, with no skip and the same search, sort, and endpoint as that call; other inputs may change.',
+  );
 
 /** The `next_cursor` output field, spread into a paged tool's `output` object. */
 export const cursorOutputShape = {
@@ -63,7 +56,7 @@ export const cursorOutputShape = {
     .string()
     .optional()
     .describe(
-      'Pass as cursor for the next page; present on a page read at skip 0 or by cursor when more records follow and openFDA can continue the walk.',
+      'Pass as cursor for the next page; present on a page read at skip 0 or by cursor when more records follow and the walk can continue.',
     ),
 };
 

@@ -22,7 +22,12 @@ import { searchDrugShortagesTool } from '@/mcp-server/tools/definitions/search-d
 import { searchRecallsTool } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import { searchTobaccoReportsTool } from '@/mcp-server/tools/definitions/search-tobacco-reports.tool.js';
 import { initOpenFdaService } from '@/services/openfda/openfda-service.js';
-import { LIVE_CLASSIFICATION, SPARSE_CLASSIFICATION } from '../../../fixtures/device-records.js';
+import {
+  LIVE_CLASSIFICATION,
+  LIVE_UDI,
+  SPARSE_CLASSIFICATION,
+  SPARSE_UDI,
+} from '../../../fixtures/device-records.js';
 import { FOOTNOTE_REF, LIST_IN_CELL, WARFARIN_DOSING } from '../../../fixtures/spl-tables.js';
 import { codeLiteralsIn, renderCommonMark } from '../../../helpers/commonmark.js';
 import { toolsWithInput } from '../../../helpers/tool-registry.js';
@@ -429,6 +434,96 @@ const CASES: Array<{ name: string; format: (r: never) => { text: string }[]; res
     },
   },
   {
+    name: 'openfda_search_drug_approvals (purplebook)',
+    format: searchDrugApprovalsTool.format as never,
+    /** Every field the file fills, and a product licensed without a proprietary name. */
+    result: {
+      meta: META,
+      results: [
+        {
+          application_number: 'BLA761088',
+          product_number: '001',
+          proprietary_name: 'BRAND-MARKER',
+          proper_name: 'PROPER-MARKER',
+          applicant: 'APPLICANT-MARKER',
+          license_type: '351(k) Interchangeable',
+          ref_product_proprietary_name: 'REF-BRAND-MARKER',
+          ref_product_proper_name: 'REF-PROPER-MARKER',
+          interchangeable_approval_date: '2026-06-29',
+          interchangeable_supplement_number: 'INTER-SUPPLEMENT-35',
+          strength: '100MG/10ML (10MG/ML)',
+          dosage_form: 'FORM-MARKER',
+          route: 'Intravenous, Subcutaneous',
+          product_presentation: 'Single-Dose Vial',
+          marketing_status: 'Disc*',
+          licensure: 'Voluntarily Revoked',
+          approval_date: '2018-11-28',
+          submission_type: 'Original',
+          supplement_number: 'SUPPLEMENT-7',
+          bla_number: '761088',
+          license_number: '1996',
+          center: 'CDER',
+          first_licensure_date: 'Not Eligible',
+          ref_product_exclusivity_expiration_date: '2037-01-16',
+          first_interchangeable_exclusivity_expiration_date: 'Date TBD',
+          orphan_exclusivity_expiration_date: '2033-10-30',
+          patent_list_provided: 'YES',
+          monthly_change: 'MONTHLY-U',
+        },
+        {
+          application_number: 'BLA103870',
+          product_number: '014',
+          proprietary_name: 'N/A',
+          proper_name: 'Insects (Whole Body), Mite Dermatophagoides farinae',
+          bla_number: '103870',
+        },
+      ],
+    },
+  },
+  {
+    name: 'openfda_search_drug_approvals (rems)',
+    format: searchDrugApprovalsTool.format as never,
+    /** A program with every field, and one with no version and no product. */
+    result: {
+      meta: META,
+      results: [
+        {
+          rems_id: 'ID-9001',
+          rems_name: 'PROGRAM-MARKER',
+          status: 'moved to shared system',
+          approval_date: '2015-09-15',
+          version_date: '2025-06-13',
+          shared_system: true,
+          medication_guide: false,
+          communication_plan: false,
+          elements_to_assure_safe_use: true,
+          implementation_system: true,
+          prescriber_certification: true,
+          dispenser_certification: true,
+          patient_enrollment: false,
+          prescriber_training: true,
+          goals: 'To mitigate the risk by:\n- GOAL-ONE [eGFR] < 30 mL/min\n- GOAL-TWO',
+          website: 'https://www.example.gov/rems_home',
+          products: [
+            {
+              trade_name: 'TRADE-MARKER',
+              established_name: 'ESTABLISHED-MARKER',
+              dosage_form: 'tablet, film coated',
+              application_number: 'NDA019758',
+              application_type: 'TYPE-NDA',
+              added_date: '2015-09-16',
+              approval_date: '1989-09-26',
+              withdrawal_date: '2024-09-17',
+              label_set_id: '5f0c6f5f-b906-4c8f-8580-3939a476a1c1',
+            },
+            { established_name: 'SECOND-ESTABLISHED-MARKER', application_type: 'ANDA' },
+          ],
+        },
+        { rems_id: 'ID-9002', rems_name: 'BARE-PROGRAM-MARKER' },
+      ],
+    },
+  },
+  {
     name: 'openfda_search_drug_shortages',
     format: searchDrugShortagesTool.format as never,
     result: {
@@ -513,6 +608,15 @@ const CASES: Array<{ name: string; format: (r: never) => { text: string }[]; res
     result: {
       meta: META,
       results: [...LIVE_CLASSIFICATION, SPARSE_CLASSIFICATION],
+    },
+  },
+  {
+    name: 'openfda_search_device_clearances (udi)',
+    format: searchDeviceClearancesTool.format as never,
+    /** Live device/udi records with every nested list, plus a sparse one. */
+    result: {
+      meta: META,
+      results: [...LIVE_UDI, SPARSE_UDI].map(({ gmdn_terms: _licensed, ...record }) => record),
     },
   },
   {
@@ -847,11 +951,15 @@ function mapStrings(
 const LABEL_HEADER_LEAF = /^\[\d+\]\.(?:openfda|set_id|effective_time)\b/;
 
 /**
- * A Complete Response Letter's address and text render as code literals, fenced
- * when they hold a line break, so their breaks are kept by design; the fence is
- * pinned in `search-drug-approvals.tool.test.ts`.
+ * Leaves that render as code literals, fenced when they hold a line break, so their
+ * breaks are kept by design: a Complete Response Letter's address and text, and a
+ * REMS program's goals. The fences are pinned in `search-drug-approvals.tool.test.ts`
+ * and `drug-approval-layouts.test.ts`.
  */
-const LETTER_BLOCK_LEAF = /^\[\d+\]\.(?:company_address|text)$/;
+const BLOCK_LEAF = new Map([
+  ['openfda_search_drug_approvals (crl)', /^\[\d+\]\.(?:company_address|text)$/],
+  ['openfda_search_drug_approvals (rems)', /^\[\d+\]\.goals$/],
+]);
 
 /**
  * Render a case with each rewritable string leaf of its records rewritten. An
@@ -865,13 +973,9 @@ function renderRewritten(
   const result = testCase.result as Record<string, unknown>;
   const key = 'rows' in result ? 'rows' : 'results';
   const label = testCase.name === 'openfda_get_drug_label';
-  const letters = testCase.name === 'openfda_search_drug_approvals (crl)';
+  const block = BLOCK_LEAF.get(testCase.name);
   const rewritten = mapStrings(result[key], (s, path) =>
-    s === '' ||
-    (label && !LABEL_HEADER_LEAF.test(path)) ||
-    (letters && LETTER_BLOCK_LEAF.test(path))
-      ? s
-      : rewrite(s),
+    s === '' || (label && !LABEL_HEADER_LEAF.test(path)) || block?.test(path) ? s : rewrite(s),
   );
   return testCase
     .format({ ...result, [key]: rewritten } as never)

@@ -883,7 +883,7 @@ describe('openfda_lookup_ndc', () => {
 
       const notice = noticeOf(result) ?? '';
       expect(notice).toMatch(
-        /^openFDA matches each clause against the whole record, so the clauses on `packaging\.sample` and `packaging\.description` can be met by different `packaging` entries\. For one entry meeting them together, call again with stage: true /,
+        /^Each clause is tested against the whole record, so the clauses on `packaging\.sample` and `packaging\.description` can be met by different `packaging` entries\. For one entry meeting them together, call again with stage: true /,
       );
       expect(notice).toContain('from_json(t.packaging, \'["json"]\')');
       expect(textOfCall(result)).toContain(`> ${notice}`);
@@ -902,7 +902,7 @@ describe('openfda_lookup_ndc', () => {
       const next = await runToolContract(lookupNdcTool, { search: TIED, limit: 1, cursor });
 
       const lead =
-        'openFDA matches each clause against the whole record, so the clauses on `packaging.sample` and `packaging.description` can be met by different `packaging` entries. For one entry meeting them together,';
+        'Each clause is tested against the whole record, so the clauses on `packaging.sample` and `packaging.description` can be met by different `packaging` entries. For one entry meeting them together,';
       const where = `\`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.packaging, '["json"]')) AS p) WHERE p->>'sample' ILIKE '%true%' AND p->>'description' ILIKE '%BLISTER%')\`.`;
       const plain = `${lead} call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: ${where}`;
       // A call carrying both cursor and stage is refused, so the cursor page restages without it.
@@ -925,7 +925,7 @@ describe('openfda_lookup_ndc', () => {
 
       const notice = noticeOf(result) ?? '';
       expect(notice).toMatch(
-        /^limit=5000 is above the 1000-record cap for drug\/ndc, so 1000 was applied\. The next page starts at skip=1\. openFDA matches each clause/,
+        /^limit=5000 is above the 1000-record cap for drug\/ndc, so 1000 was applied\. The next page starts at skip=1\. Each clause is tested/,
       );
     });
 
@@ -947,7 +947,7 @@ describe('openfda_lookup_ndc', () => {
 
       const result = await runToolContract(lookupNdcTool, { search });
 
-      expect(noticeOf(result) ?? '').not.toContain('openFDA matches each clause');
+      expect(noticeOf(result) ?? '').not.toContain('Each clause is tested');
     });
 
     it('stays silent on the NSDE dataset, whose rows hold no arrays', async () => {

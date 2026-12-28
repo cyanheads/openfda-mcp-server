@@ -819,7 +819,7 @@ describe('openfda_count_values — interval rollups (#122)', () => {
     expect(structured.notice).not.toMatch(/Raise limit/i);
     expect(structured.notice).toMatch(/1 count row\b/);
     expect(structured.notice).toContain('limit=5000 is above the 1000-term cap');
-    expect(structured.notice).toContain('openFDA matches each clause against the whole record');
+    expect(structured.notice).toContain('Each clause is tested against the whole record');
     expect(textOfResult(result)).toContain(structured.notice ?? '');
   });
 

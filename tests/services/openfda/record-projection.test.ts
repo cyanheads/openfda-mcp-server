@@ -225,6 +225,21 @@ describe('projectionNotice / projectionLine', () => {
     expect(projectionNotice({ projected_fields: ['zzz'], results: [] })).not.toContain('carries');
   });
 
+  // #184 — "check it against the keys" would send the caller looking for a typo.
+  it('says a GMDN path is withheld and why, on a page with records and an empty one', () => {
+    const paths = ['brand_name', 'gmdn_terms.name', 'gmdn_terms', 'zzz'];
+    const notice = projectionNotice({ projected_fields: paths, results: [{ brand_name: 'A' }] });
+    expect(notice).toContain('`gmdn_terms.name`, `gmdn_terms` withheld: GMDN terms are licensed');
+    expect(notice).toContain('No record in this page carries `zzz` —');
+    expect(projectionNotice({ projected_fields: ['gmdn_terms.code'], results: [] })).toContain(
+      '`gmdn_terms.code` withheld: GMDN terms are licensed',
+    );
+    // A name that only starts alike is an ordinary path.
+    expect(
+      projectionNotice({ projected_fields: ['gmdn_terms_x'], results: [{ brand_name: 'A' }] }),
+    ).toContain('No record in this page carries `gmdn_terms_x` —');
+  });
+
   it('renders the same sentence as a quoted content[] line', () => {
     const result = { projected_fields: ['serious'], results: [REPORT] };
     expect(projectionLine(result)).toBe(`> ${projectionNotice(result)}`);
@@ -759,6 +774,22 @@ describe('includeNotice', () => {
     expect(
       includeNotice('device/510k', ['openfda'], page([{ openfda: { device_class: '2' } }])),
     ).toBe(notCarried('`openfda.registration_number`, `openfda.fei_number`'));
+  });
+
+  // #184 — "leaves no path out" and "include ignored" would both be untrue of a withheld block.
+  it('says a GMDN entry is withheld and why, once, beside an entry it ignores', () => {
+    const withheld = /^`gmdn_terms`, `gmdn_terms\.name` withheld: GMDN terms are licensed[^:]*\.$/;
+    const include = ['gmdn_terms', 'gmdn_terms.name', 'gmdn_terms'];
+    expect(includeNotice('device/udi', include, page([{ brand_name: 'A' }]))).toMatch(withheld);
+    expect(includeNotice('device/udi', include, page([]))).toMatch(withheld);
+    expect(includeNotice('device/510k', include, page([CLEARANCE]))).toMatch(withheld);
+
+    const mixed = includeNotice('device/udi', ['storage', 'gmdn_terms'], page([{}]));
+    expect(mixed).toContain('include ignored `storage`: device/udi leaves no path out');
+    expect(mixed).toContain('`gmdn_terms` withheld: GMDN terms are licensed');
+
+    // The projection notice says it for a path `fields` names too.
+    expect(includeNotice('device/udi', ['gmdn_terms'], page([{}], ['gmdn_terms']))).toBeUndefined();
   });
 
   it('joins an ignored entry to one no record carries', () => {

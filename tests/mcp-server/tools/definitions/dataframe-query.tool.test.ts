@@ -698,6 +698,25 @@ describe('openfda_dataframe_query — nested JSON array UNNEST on real DuckDB (#
     expect(desc).toMatch(/SELECT-list/i);
   });
 
+  it('fails a query past the canvas memory limit as the declared query_out_of_memory', async () => {
+    const result = await runToolContract(
+      dataframeQueryTool,
+      {
+        canvas_id: canvasId,
+        query:
+          "SELECT string_agg(repeat(safetyreportid, 10000000), '') AS wide FROM spilled_events",
+      },
+      { context: { tenantId: TENANT } },
+    );
+    const { error } = result.structuredContent as unknown as { error: ErrorEnvelope };
+    const declared = dataframeQueryTool.errors?.find((e) => e.reason === 'query_out_of_memory');
+    expect(declared).toMatchObject({ code: error.code, thrownBy: 'service' });
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.DatabaseError,
+      data: { reason: 'query_out_of_memory', recovery: { hint: declared?.recovery } },
+    });
+  });
+
   it('refuses lateral FROM-clause UNNEST with the INOUT_FUNCTION hint on both surfaces', async () => {
     const result = await runToolContract(
       dataframeQueryTool,

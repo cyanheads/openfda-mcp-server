@@ -844,7 +844,7 @@ describe('openfda_search_animal_events', () => {
     const TIED = 'drug.active_ingredients.name:"Fluralaner" AND drug.route:"Oral"';
     const FILTER = `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.drug, '["json"]')) AS d) WHERE d->>'route' ILIKE '%Oral%' AND EXISTS (SELECT 1 FROM (SELECT unnest(from_json(d->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%Fluralaner%'))`;
     const TIE_LEAD =
-      'openFDA matches each clause against the whole record, so the clauses on `drug.active_ingredients.name` and `drug.route` can be met by different `drug` entries.';
+      'Each clause is tested against the whole record, so the clauses on `drug.active_ingredients.name` and `drug.route` can be met by different `drug` entries.';
 
     it('sends an inline page to stage the search, on both surfaces', async () => {
       mockQuery.mockResolvedValue(PAGE);
@@ -873,7 +873,7 @@ describe('openfda_search_animal_events', () => {
       const sent =
         'drug.manufacturer.registration_number:"USA-USFDACVM-N141426" AND drug.active_ingredients.name:Fluralaner';
       expect(mockQuery.mock.calls[0]![1].search).toBe(sent);
-      const notice = `openFDA matches each clause against the whole record, so the clauses on \`drug.manufacturer.registration_number\` and \`drug.active_ingredients.name\` can be met by different \`drug\` entries. For one entry meeting them together, call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.drug, '["json"]')) AS d) WHERE d->'manufacturer'->>'registration_number' ILIKE '%USA-USFDACVM-N141426%' AND EXISTS (SELECT 1 FROM (SELECT unnest(from_json(d->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%Fluralaner%'))\`.`;
+      const notice = `Each clause is tested against the whole record, so the clauses on \`drug.manufacturer.registration_number\` and \`drug.active_ingredients.name\` can be met by different \`drug\` entries. For one entry meeting them together, call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.drug, '["json"]')) AS d) WHERE d->'manufacturer'->>'registration_number' ILIKE '%USA-USFDACVM-N141426%' AND EXISTS (SELECT 1 FROM (SELECT unnest(from_json(d->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%Fluralaner%'))\`.`;
       expect(surfaces(result)).toEqual({
         structured: { ...PAGE, totalResults: 2, effectiveQuery: sent, notice },
         text: [
@@ -1119,8 +1119,8 @@ describe('openfda_search_animal_events', () => {
       const result = await runToolContract(searchAnimalEventsTool, { search: TIED, limit: 5_000 });
 
       const notice = String((result.structuredContent as { notice?: string }).notice);
-      expect(notice).toMatch(/^.*5000.*450.*openFDA matches each clause against the whole record/s);
-      expect(notice.match(/openFDA matches each clause/g)).toHaveLength(1);
+      expect(notice).toMatch(/^.*5000.*450.*Each clause is tested against the whole record/s);
+      expect(notice.match(/Each clause is tested/g)).toHaveLength(1);
       expect(surfaces(result).text[1]).toContain(`> ${notice}`);
     });
 
@@ -1190,7 +1190,7 @@ describe('openfda_search_animal_events', () => {
 
       const notice = String((result.structuredContent as { notice?: string }).notice);
       expect(notice).toContain('No animal adverse event reports matched');
-      expect(notice).not.toContain('openFDA matches each clause');
+      expect(notice).not.toContain('Each clause is tested');
     });
 
     // Every array the notice can name is a column of the staged table.

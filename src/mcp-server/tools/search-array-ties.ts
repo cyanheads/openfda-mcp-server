@@ -246,6 +246,10 @@ interface ConjoinedArrayClauses {
   readonly unstated?: readonly string[];
 }
 
+/** The comparison on an endpoint with no catalog at hand. */
+const widestComparison = (expression: string): Comparison =>
+  expression.endsWith('.exact') ? 'value' : 'words';
+
 /**
  * The clauses of `search` that openFDA can satisfy from different elements of
  * one array of objects, since it tests each clause against the whole record.
@@ -273,7 +277,7 @@ export function findConjoinedArrayClauses(
   search: string,
   arrayPaths: readonly string[],
   singleEntryArrays: readonly string[] = [],
-  comparison: (path: string) => Comparison = () => 'words',
+  comparison: (path: string) => Comparison = widestComparison,
 ): ConjoinedArrayClauses[] {
   const splittable = arrayPaths.filter((path) => !singleEntryArrays.includes(path));
   const { root } = parseSearch(search);
@@ -369,7 +373,7 @@ export function arrayTieNotice(
   arrayPaths: readonly string[],
   route: ArrayTieRoute,
   singleEntryArrays: readonly string[] = [],
-  comparison: (path: string) => Comparison = () => 'words',
+  comparison: (path: string) => Comparison = widestComparison,
 ): string | undefined {
   if (search === undefined || total === 0) return;
   const tied = findConjoinedArrayClauses(search, arrayPaths, singleEntryArrays, comparison);
@@ -381,7 +385,7 @@ export function arrayTieNotice(
       const entries = `the ${codeLiteral(array)} entries`;
       if (excluded) {
         const stage = route.kind === 'staged' ? 'stage again' : stagingCall(route);
-        return `openFDA matches each clause against the whole record, so the excluded group on ${names} can also drop records where different ${codeLiteral(array)} entries meet them. To drop only records where one entry meets them together, leave that group out of search, ${stage} and compare ${entries} in openfda_dataframe_query.`;
+        return `Each clause is tested against the whole record, so the excluded group on ${names} can also drop records where different ${codeLiteral(array)} entries meet them. To drop only records where one entry meets them together, leave that group out of search, ${stage} and compare ${entries} in openfda_dataframe_query.`;
       }
       let next: string;
       if (filter === undefined) {
@@ -399,7 +403,7 @@ export function arrayTieNotice(
         unstated.length === 0
           ? ''
           : ` That condition leaves out ${listed(unstated.map((clause) => codeLiteral(clause)))}, which it cannot state, so compare ${unstated.length === 1 ? 'it' : 'them'} separately.`;
-      return `openFDA matches each clause against the whole record, so the clauses on ${names} can be met by different ${codeLiteral(array)} entries. For one entry meeting them together, ${next}.${omission}`;
+      return `Each clause is tested against the whole record, so the clauses on ${names} can be met by different ${codeLiteral(array)} entries. For one entry meeting them together, ${next}.${omission}`;
     })
     .join(' ');
 }

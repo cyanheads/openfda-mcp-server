@@ -5,6 +5,7 @@
  * and `not`. openFDA reads each as loose words searched in every field or as part
  * of a value, or refuses it. Anything with a second reading is left as written;
  * `search-reading.ts` words the notice for it, and `search-plus.ts` reads the `+`.
+ * The exception is {@link joinNames}, which sends both readings and reports them.
  * @module mcp-server/tools/search-rewrites
  */
 
@@ -299,6 +300,10 @@ export function joinComparators(endpoint: string, search: string): string {
 export const escapedTerm = (words: readonly string[]) =>
   words.map((word) => word.replace(/\\.|\//gs, (at) => (at === '/' ? '\\/' : at))).join('\\ ');
 
+/** Words as one value: a phrase, or an {@link escapedTerm} where a phrase would read a `*` or an escape as text. */
+export const wholeValue = (words: readonly string[]) =>
+  words.some((word) => /[*\\]/.test(word)) ? escapedTerm(words) : `"${words.join(' ')}"`;
+
 /** Quoting a whole joined term prevents openFDA from splitting identifiers or reading slashes as regexp syntax. */
 export function quoteJoinedTerms(search: string): string {
   if (!search.includes('-') && !search.includes('/')) return search;
@@ -330,8 +335,9 @@ export function quoteJoinedTerms(search: string): string {
  * Johnson`). Once a value is quoted, or the next thing is a clause, it can't be.
  * Inside a `field:( … )` group whose field is searched by word, or whose letter
  * case is settled, the values are separate already (`separateOr`, `separateAnd`
- * except where a field stores `AND`), so there it always is one. `not` is an
- * operator before a clause, group, or quoted value, or right after `AND` or `OR`.
+ * except where `and` is part of a name), so there it always is one. `not` is an
+ * operator before a clause, group, or quoted value, a hyphenated or slashed term
+ * that {@link quoteJoinedTerms} will quote included, or right after `AND` or `OR`.
  * Before a plain word it stays a word: read as `NOT`, `product not sterile` would
  * return the opposite records.
  *
@@ -363,7 +369,11 @@ function operatorIndexes(
     const afterConnector = operands[i]?.connector !== undefined;
     if (word === 'not') {
       if (next.modifier !== undefined || operators.has(i + 1)) continue;
-      if (afterConnector || isExplicitClause(next) || !isWord(next)) operators.add(i);
+      const closed =
+        isExplicitClause(next) ||
+        !isWord(next) ||
+        joinedTermEnd(search, next.span.start) !== undefined;
+      if (afterConnector || closed) operators.add(i);
       continue;
     }
     const left = operands[i - 1];
@@ -379,6 +389,9 @@ function operatorIndexes(
   return [...operators];
 }
 
+/** An operator word in any case but uppercase, where it is an operator already. */
+const OPEN_OPERATOR = /\b(?:a[Nn][Dd]|An[Dd]|ANd|o[Rr]|Or|n[Oo][Tt]|No[Tt]|NOt)\b/;
+
 /**
  * Capitalize each `and`, `or`, and `not` that can only be an operator
  * ({@link operatorIndexes}). openFDA reads a lowercase one as a word searched in
@@ -387,15 +400,158 @@ function operatorIndexes(
  * the next pass.
  */
 export function capitalizeOperators(endpoint: string, search: string): string {
-  if (!/\b(?:and|or|not)\b/i.test(search)) return search;
+  if (!OPEN_OPERATOR.test(search)) return search;
   const edits: { span: SourceSpan; text: string }[] = [];
   for (const { field, operands } of parseSearch(search).groups) {
     const separateOr = field !== undefined && !storesLowercaseWords(endpoint, field);
-    const separateAnd = separateOr && !caseSensitiveField(endpoint, field)?.storesAnd;
+    const entry = separateOr ? caseSensitiveField(endpoint, field) : undefined;
+    const separateAnd = separateOr && (!entry?.storesAnd || entry.andJoins === true);
     for (const index of operatorIndexes(search, operands, separateOr, separateAnd)) {
       const { span } = operands[index] as Operand;
       edits.push({ span, text: search.slice(span.start, span.end).toUpperCase() });
     }
   }
   return splice(search, edits);
+}
+
+/* --- `and` between two names --- */
+
+/** A search with each `and` between two names read both ways, and one way at a time. */
+export interface JoinedSearch {
+  /** The search with each such `and` as `AND` only. */
+  readonly asAnd: string;
+  /** The search with each as part of a name only. */
+  readonly asNames: string;
+  /** The fields it stands on, each once. */
+  readonly fields: readonly string[];
+  /** The search that asks for both. */
+  readonly search: string;
+}
+
+/** An `and` in any case but uppercase, where it is an operator already. */
+const OPEN_AND = /\b(?:a[Nn][Dd]|An[Dd]|ANd)\b/;
+
+/** Unquoted words side by side in a group, and the `and`s among them that can join two names. */
+interface NameRun {
+  readonly from: number;
+  readonly joins: number[];
+  to: number;
+}
+
+/**
+ * The runs of names in one group's operands, and the indexes of its other operator
+ * words. Each of those ends a run, as a quoted value or a clause does.
+ */
+function nameRuns(
+  search: string,
+  operands: readonly Operand[],
+): { others: number[]; runs: NameRun[] } {
+  const operators = new Set(operatorIndexes(search, operands, true, true));
+  const isWord = (i: number) => {
+    const operand = operands[i];
+    return !!operand && !isExplicitClause(operand) && unquotedText(search, operand) !== undefined;
+  };
+  /** Whether the `and` at `i` could be a word of a name: `and -b` and `and not b` could not. */
+  const isJoin = (i: number) =>
+    operatorWord(search, operands[i] as Operand) === 'and' &&
+    isWord(i - 1) &&
+    isWord(i + 1) &&
+    !operators.has(i + 1) &&
+    operands[i + 1]?.modifier === undefined;
+
+  const others: number[] = [];
+  const runs: NameRun[] = [];
+  let run: NameRun | undefined;
+  operands.forEach(({ connector, modifier }, i) => {
+    const isOperator = operators.has(i);
+    const join = isOperator && isJoin(i);
+    if (isOperator && !join) others.push(i);
+    if (!isWord(i) || (isOperator && !join)) {
+      run = undefined;
+      return;
+    }
+    if (!run || connector !== undefined || modifier !== undefined) {
+      run = { from: i, joins: [], to: i };
+      runs.push(run);
+    }
+    run.to = i;
+    if (join) run.joins.push(i);
+  });
+  return { others, runs };
+}
+
+/**
+ * Read a lowercase `and` between two unquoted names both ways, on a field that
+ * lists several values per record and stores names with `AND` in them (`andJoins`):
+ * `(a b and c)` becomes `("a b and c" OR ("a b" AND c))`. Either reading alone can
+ * match nothing where the other is the answer. The two are one operand, so they
+ * take parentheses of their own beside another, and after a sign or `NOT`, which
+ * then covers both. `undefined` when no `and` has two readings.
+ *
+ * `asAnd` and `asNames` also send the group's other values of several words whole,
+ * since openFDA would split them beside an operator.
+ *
+ * Run it before {@link quoteJoinedTerms}, while only a value the caller quoted is
+ * quoted: a hyphenated word is still a word of its name (`non-cardiac chest pain
+ * and nausea`).
+ */
+export function joinNames(endpoint: string, search: string): JoinedSearch | undefined {
+  if (!OPEN_AND.test(search)) return;
+  type Edits = { span: SourceSpan; text: string }[];
+  const fields = new Set<string>();
+  const both: Edits = [];
+  const ands: Edits = [];
+  const names: Edits = [];
+  for (const { content, field, operands } of parseSearch(search).groups) {
+    if (field === undefined || !caseSensitiveField(endpoint, field)?.andJoins) continue;
+    const { others, runs } = nameRuns(search, operands);
+    if (runs.every((run) => run.joins.length === 0)) continue;
+
+    // The same in all three. Left in lowercase, a `not` beside a name written as one term would be read as its first word.
+    for (const at of others) {
+      const { span } = operands[at] as Operand;
+      const edit = { span, text: search.slice(span.start, span.end).toUpperCase() };
+      for (const edits of [both, ands, names]) edits.push(edit);
+    }
+
+    /** The words from one operand to another as one value. */
+    const oneValue = (from: number, to: number) => {
+      const words = operands
+        .slice(from, to + 1)
+        .map(({ span }) => search.slice(span.start, span.end));
+      return words.length === 1 ? (words[0] as string) : wholeValue(words);
+    };
+    for (const { from, joins, to } of runs) {
+      const first = operands[from] as Operand;
+      const span = { start: first.span.start, end: (operands[to] as Operand).span.end };
+      const name = oneValue(from, to);
+      if (joins.length === 0) {
+        ands.push({ span, text: name });
+        names.push({ span, text: name });
+        continue;
+      }
+      fields.add(field);
+      const starts = [from, ...joins.map((at) => at + 1)];
+      const values = starts.map((start, i) => oneValue(start, (joins[i] ?? to + 1) - 1));
+      const joined = values.join(' AND ');
+      const either = `${name} OR (${joined})`;
+      const isAlone =
+        to - from + 1 === operands.length &&
+        first.connector === undefined &&
+        first.modifier === undefined;
+      both.push({ span, text: isAlone ? either : `(${either})` });
+      ands.push({ span, text: isAlone ? joined : `(${joined})` });
+      // A phrase needs no group. A term without its own could run into what follows.
+      const isWholeGroup = isAlone && name.startsWith('"');
+      const group = { start: content.start - 1, end: content.end + 1 };
+      names.push({ span: isWholeGroup ? group : span, text: name });
+    }
+  }
+  if (fields.size === 0) return;
+  return {
+    asAnd: splice(search, ands),
+    asNames: splice(search, names),
+    fields: [...fields],
+    search: splice(search, both),
+  };
 }

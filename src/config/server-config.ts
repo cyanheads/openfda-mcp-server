@@ -22,7 +22,7 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(true)
     .describe(
-      'Treat an empty string "" on an optional string or enum input as omitted; false rejects it as a validation error',
+      'Treat an empty string "" on an optional input as omitted; false rejects it as a validation error',
     ),
 
   /* --- DataCanvas (on by default; off with CANVAS_PROVIDER_TYPE=none) --- */

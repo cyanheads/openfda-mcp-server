@@ -98,7 +98,7 @@ export function unsearchableValue(
       `write ${path}:* for any value`,
       ...(field.countable === 'exact' ? [`match punctuation as stored on ${path}.exact`] : []),
     ];
-    return `${path} holds "${text}", a value with no letter or digit. openFDA searches this field by word, so the value matches nothing, and openFDA can drop the clause and answer without it. To fix it, ${alternatives(fixes)}.`;
+    return `${path} holds "${text}", a value with no letter or digit. This field is searched by word, so the value matches nothing, and the search can run without the clause. To fix it, ${alternatives(fixes)}.`;
   }
   return;
 }
@@ -364,7 +364,7 @@ const alternatives = (items: readonly string[]) =>
     ? items.join(' or ')
     : `${items.slice(0, -1).join(', ')}, or ${items[items.length - 1]}`;
 
-/** What openFDA does with words that have no field. */
+/** What a search does with words that have no field. */
 function looseSentence({ group, loose, mixed, occurs }: Reading): string {
   const one = loose.count === 1;
   const them = one ? 'it' : 'them';
@@ -377,7 +377,7 @@ function looseSentence({ group, loose, mixed, occurs }: Reading): string {
         ? ` and matches any record holding ${one ? 'it' : 'one'}`
         : ` as ${one ? 'an alternative' : 'alternatives'}`;
   }
-  return `${listed(loose.texts.map(codeLiteral))} ${one ? 'has' : 'have'} no field, so openFDA looks for ${them} in every field${effect}.`;
+  return `${listed(loose.texts.map(codeLiteral))} ${one ? 'has' : 'have'} no field, so the search looks for ${them} in every field${effect}.`;
 }
 
 function straySentence({ group, strays }: Reading): string {
@@ -386,7 +386,7 @@ function straySentence({ group, strays }: Reading): string {
 }
 
 function splitSentence({ group, split }: Reading): string {
-  return `openFDA splits ${listed(split.map(codeLiteral))} into separate values beside an operator in ${codeLiteral(group.field as string)}.`;
+  return `The search splits ${listed(split.map(codeLiteral))} into separate values beside an operator in ${codeLiteral(group.field as string)}.`;
 }
 
 /** Which operands of a mixed group count, as {@link occursOf} reads them. */
@@ -399,7 +399,7 @@ function mixedSentence(search: string, { group, occurs }: Reading): string {
   const excluded = named('must_not');
   const optional = named('should');
   const exclusion = excluded.length > 0 ? [`${listed(excluded)} ${be(excluded)} excluded`] : [];
-  const lead = 'openFDA gives AND and OR no precedence: here ';
+  const lead = 'AND and OR have no precedence: here ';
   const join = (clauses: readonly string[]) =>
     clauses.length === 1
       ? clauses[0]

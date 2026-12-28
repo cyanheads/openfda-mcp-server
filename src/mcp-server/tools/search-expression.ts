@@ -8,8 +8,10 @@
 
 import type { TypedFail } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { foldDiacritics } from '@/mcp-server/tools/diacritics.js';
 import { codeLiteral, listed } from '@/mcp-server/tools/format-utils.js';
-import { blankAsUnset, nonBlankString } from '@/mcp-server/tools/schema-utils.js';
+import { blankSearchAsUnset, nonBlankString } from '@/mcp-server/tools/schema-utils.js';
+import { barcodeNotice, readBarcodes } from '@/mcp-server/tools/search-barcodes.js';
 import { closerOf, isEscaped, parseSearch } from '@/mcp-server/tools/search-clauses.js';
 import { impossibleDate, rewriteSearchDates } from '@/mcp-server/tools/search-dates.js';
 import {
@@ -20,7 +22,9 @@ import { readOperatorPluses, spaceSeparatorPluses } from '@/mcp-server/tools/sea
 import { searchReadingNotice, unsearchableValue } from '@/mcp-server/tools/search-reading.js';
 import {
   capitalizeOperators,
+  type JoinedSearch,
   joinComparators,
+  joinNames,
   quoteJoinedTerms,
   readRanges,
   readSingleQuotes,
@@ -61,25 +65,12 @@ const REFUSED_CHARACTER_ADVICE = new Map([
   ['!', 'Remove it; to exclude a clause, write NOT before it.'],
   ['|', 'Remove it; to join alternatives, write OR between them.'],
   ['?', 'Remove it; for a wildcard, write * (it matches any run of characters).'],
-  ['^', 'Remove it; openFDA has no ^ boost operator.'],
-  ['~', 'Remove it; openFDA has no ~ fuzzy or proximity operator.'],
+  ['^', 'Remove it; there is no ^ boost operator.'],
+  ['~', 'Remove it; there is no ~ fuzzy or proximity operator.'],
 ]);
-
-/** A combining mark, as canonical decomposition splits it from its letter. */
-const COMBINING_MARK = /\p{Mn}/gu;
 
 /** One or more ASCII letters and nothing else. */
 const ASCII_LETTERS = /^[A-Za-z]+$/;
-
-/**
- * `text` with each canonical diacritic dropped: it is decomposed (NFD) and its
- * combining marks removed, so `é` → `e`, `Å` → `A`, and a lone combining mark
- * → nothing. Canonical decomposition only, so a character with none (`™`, `®`,
- * `ø`, a CJK character) is unchanged.
- */
-export function foldDiacritics(text: string): string {
-  return text.normalize('NFD').replace(COMBINING_MARK, '');
-}
 
 /** Code points folded to ASCII by {@link foldSmartPunctuation}. */
 const SMART_PUNCTUATION = /[\u2010-\u2015\u2018\u2019\u201C\u201D\u2212]/;
@@ -238,9 +229,10 @@ function extractExclusionClause(rest: string): string | undefined {
  * each, and {@link normalizeSearch} keeps a query holding one at its own length.
  *
  * A character whose canonical decomposition, combining marks dropped, is ASCII
- * letters (`é` → `e`, `Å` → `A`) is advised as that spelling: openFDA stores such
- * names unaccented, so a space or nothing in its place matches no record.
- * Unfolded smart single quotes advise straight double quotes for a phrase, and
+ * letters (`é` → `e`, `Å` → `A`) is advised as that spelling: most such names are
+ * stored unaccented, so a space or nothing in its place matches no record. openFDA
+ * keeps the accent in some (`ProtégéAI` on `device/510k`), and the accent itself is
+ * refused, so only `*` reaches those. Unfolded smart single quotes advise straight double quotes for a phrase, and
  * unfolded smart dashes advise `NOT <clause>` or `-` inside a term. Every other
  * character keeps the remove-or-space advice.
  */
@@ -252,7 +244,7 @@ function refusedCharacterMessage(character: string, index: number, search: strin
   if (printable) {
     advice = REFUSED_CHARACTER_ADVICE.get(character) ?? 'Remove it or put a space in its place.';
   } else if (ASCII_LETTERS.test(plain)) {
-    advice = `openFDA accepts only printable ASCII in a query: write "${plain}" in its place.`;
+    advice = `A search takes only printable ASCII: write "${plain}" in its place. Some names keep the accent: * in the letter's place, outside quotes, finds those too.`;
   } else if (SMART_SINGLE_QUOTE.test(character)) {
     const rest = search.slice(index + 1);
     const closeOffset = rest.search(SMART_SINGLE_QUOTE);
@@ -262,20 +254,19 @@ function refusedCharacterMessage(character: string, index: number, search: strin
       PRINTABLE_ASCII.test(span) &&
       !span.includes('"') &&
       !SEARCH_REFUSED_CHARACTER.test(span)
-        ? `openFDA accepts only printable ASCII in a query: use straight double quotes for a phrase, e.g. "${span}".`
-        : 'openFDA accepts only printable ASCII in a query: use straight double quotes ("...") for a phrase, or remove it.';
+        ? `A search takes only printable ASCII: use straight double quotes for a phrase, e.g. "${span}".`
+        : 'A search takes only printable ASCII: use straight double quotes ("...") for a phrase, or remove it.';
   } else if (SMART_DASH.test(character)) {
     const atClauseStart = index === 0 || /[\s(]/.test(search[index - 1] ?? '');
     const clause = atClauseStart ? extractExclusionClause(search.slice(index + 1)) : undefined;
     advice =
       clause !== undefined
-        ? `openFDA accepts only printable ASCII in a query: to exclude a clause, write NOT ${clause} (or use "-" inside a term).`
-        : 'openFDA accepts only printable ASCII in a query: write "-" inside a term or NOT before a clause to exclude it.';
+        ? `A search takes only printable ASCII: to exclude a clause, write NOT ${clause} (or use "-" inside a term).`
+        : 'A search takes only printable ASCII: write "-" inside a term or NOT before a clause to exclude it.';
   } else {
-    advice =
-      'openFDA accepts only printable ASCII in a query: remove it or put a space in its place.';
+    advice = 'A search takes only printable ASCII: remove it or put a space in its place.';
   }
-  return `Search query holds ${name} at position ${index + 1}, a character openFDA refuses anywhere in a query, quoted or escaped. ${advice}`;
+  return `Search query holds ${name} at position ${index + 1}, a character no search takes, quoted or escaped. ${advice}`;
 }
 
 /* --- search delimiter balance --- */
@@ -366,7 +357,7 @@ const SEARCH_FAULT_MESSAGE: Record<SearchDelimiterFault, string> = {
   unopened_range:
     'Search query closes a range that was never opened — a "]" or "}" appears with no preceding "[" or "{". Remove it, or write a literal bracket as \\].',
   unclosed_range:
-    'Search query leaves a range open — a "[" or "{" is never closed by "]" or "}". Close it, or write a literal bracket as \\[ (openFDA reads an unquoted bracket as a range, even mid-term).',
+    'Search query leaves a range open — a "[" or "{" is never closed by "]" or "}". Close it, or write a literal bracket as \\[ (an unquoted bracket opens a range, even mid-term).',
   dangling_escape:
     'Search query ends on a backslash, which escapes the character after it and has nothing left to escape. Remove it, or write a literal backslash as \\\\.',
 };
@@ -381,7 +372,7 @@ const SEARCH_FAULT_MESSAGE: Record<SearchDelimiterFault, string> = {
 export const malformedSearchError = {
   reason: 'malformed_search',
   code: JsonRpcErrorCode.ValidationError,
-  when: 'search has an unbalanced quote, group, range or regular expression, a trailing backslash, a character openFDA refuses, a date that does not exist, or a text-field clause with no letter or digit to search for.',
+  when: 'search has an unbalanced quote, group, range or regular expression, a trailing backslash, a character no search takes, a date that does not exist, or a text-field clause with no letter or digit to search for.',
   recovery:
     'Close the unterminated quote, group, range, or regular expression, write a literal " ( ) [ ] or backslash escaped with a backslash, or replace the character or value the message names as the message says.',
   thrownBy: 'service',
@@ -445,23 +436,53 @@ export function searchInput() {
   return nonBlankString();
 }
 
-/** Optional {@link searchInput} wrapped with {@link blankAsUnset}. */
-export function optionalSearchInput(tool?: string) {
-  return blankAsUnset(nonBlankString().optional(), { field: 'search', tool });
+/** Optional {@link searchInput} wrapped with {@link blankSearchAsUnset}. */
+export function optionalSearchInput(tool: string) {
+  return blankSearchAsUnset(nonBlankString().optional(), tool);
 }
+
+/**
+ * The other names callers send `search` under, for the `inputAliases` of every
+ * tool whose query input is `search`. The `_` names are declared because the
+ * framework drops an undeclared `_` key as client bookkeeping, and the call then
+ * answers with the unfiltered dataset.
+ */
+export const SEARCH_ALIASES = {
+  query: 'search',
+  _query: 'search',
+  _search: 'search',
+} as const;
 
 /** A `search` as sent, and the rewrites a notice names. */
 interface NormalizedSearch {
+  /** The notice on barcodes sent in the form stored, when any was. */
+  barcodes?: string | undefined;
   folds: SmartPunctuationFold[];
+  /** The search's other forms, where an `and` between two names was read both ways. */
+  joined?: Omit<JoinedSearch, 'search'>;
   /** Each value whose single quotes were read as double quotes, as sent. */
   phrases: string[];
   search: string;
 }
 
+/** The steps of {@link normalizeSearch} that read a separator: URL-form `+`, and the `TO` of each range. */
+const readSeparators = (search: string) => readRanges(spaceSeparatorPluses(search));
+
+/** The steps of {@link normalizeSearch} after {@link joinNames}: hyphenated words, operator words, and letter case. */
+function readWords(endpoint: string, search: string): string {
+  const read = capitalizeOperators(endpoint, quoteJoinedTerms(search));
+  const cased = rewriteLetterCase(endpoint, read);
+  return cased === read ? read : capitalizeOperators(endpoint, cased);
+}
+
 /**
  * Rewrite a caller's `search` to the form openFDA reads as the caller meant it.
  *
- * The first steps replace one character with one, on any endpoint: refused
+ * A barcode on `device/udi` comes before everything but the folds: it holds
+ * parentheses, `+`, and `/`, which every later step reads as syntax, and `$` or a
+ * scanner's separator, which openFDA refuses.
+ *
+ * The next steps replace one character with one, on any endpoint: refused
  * whitespace to a space, smart punctuation to ASCII, single quotes around a value
  * to double, URL-form `+` separators to spaces, and each range's `TO` in capitals.
  * The quotes come before anything that reads a delimiter, since one inside a
@@ -470,33 +491,44 @@ interface NormalizedSearch {
  *
  * The rest can change the length. The `+` beside an operator word comes first,
  * since it decides where a value ends. A comparator joins its value before the
- * date step reads it. The operator words come after the steps that quote a value,
- * which settles whether the `and` beside it is an operator, and before letter
- * case, which would quote the `or` in `product_code:(not or dxn)` as a value.
- * Where that step quotes a value, the operators are read again, so a second pass
- * over the result changes nothing.
+ * date step reads it. The names an `and` joins come before the step that quotes a
+ * hyphenated word, which is still a word of its name. The operator words come
+ * after the steps that quote a value, which settles whether the `and` beside it is
+ * an operator, and before letter case, which would quote the `or` in
+ * `product_code:(not or dxn)` as a value. Where that step quotes a value, the
+ * operators are read again, so a second pass over the result changes nothing.
+ *
+ * Where an `and` between two names was read both ways, the steps after it also run on
+ * the search with each reading alone, which gives the two the notice offers.
  */
 export function normalizeSearch(endpoint: string, raw: string): NormalizedSearch {
   const { folds, text } = foldSmartPunctuation(raw.replace(EVERY_WHITESPACE, ' '));
-  const quoted = readSingleQuotes(text);
-  const phrases = [...quoted.phrases];
-  const readSeparators = (search: string) => {
-    const ranged = readRanges(spaceSeparatorPluses(search));
-    phrases.push(...ranged.phrases);
-    return ranged.search;
-  };
-
+  const scanned = readBarcodes(endpoint, text);
+  const barcodes = barcodeNotice(scanned);
+  // A refused character left in the search is named by its position, which only `blanked` keeps.
+  const isRefused = SEARCH_REFUSED_CHARACTER.test(scanned.blanked);
+  const quoted = readSingleQuotes(isRefused ? scanned.blanked : scanned.search);
   const separated = readSeparators(quoted.search);
-  if (SEARCH_REFUSED_CHARACTER.test(separated)) return { folds, phrases, search: separated };
-  const spaced = readOperatorPluses(endpoint, separated);
-  // A value that now ends at a space can uncover a separator or a range after it.
-  const uncovered = spaced === separated ? separated : readSeparators(spaced);
-  const joined = joinComparators(endpoint, uncovered);
-  const dated = rewriteSearchDates(endpoint, joined);
-  const grouped = rewriteGroupStoredValues(endpoint, dated);
-  const read = capitalizeOperators(endpoint, quoteJoinedTerms(grouped));
-  const cased = rewriteLetterCase(endpoint, read);
-  return { folds, phrases, search: cased === read ? read : capitalizeOperators(endpoint, cased) };
+  const phrases = [...quoted.phrases, ...separated.phrases];
+  if (isRefused) return { folds, phrases, search: separated.search };
+  let search = readOperatorPluses(endpoint, separated.search);
+  if (search !== separated.search) {
+    // A value that now ends at a space can uncover a separator or a range after it.
+    const uncovered = readSeparators(search);
+    phrases.push(...uncovered.phrases);
+    search = uncovered.search;
+  }
+  search = joinComparators(endpoint, search);
+  search = rewriteSearchDates(endpoint, search);
+  search = rewriteGroupStoredValues(endpoint, search);
+  const names = joinNames(endpoint, search);
+  if (!names) return { barcodes, folds, phrases, search: readWords(endpoint, search) };
+  const joined = {
+    asAnd: readWords(endpoint, names.asAnd),
+    asNames: readWords(endpoint, names.asNames),
+    fields: names.fields,
+  };
+  return { barcodes, folds, joined, phrases, search: readWords(endpoint, names.search) };
 }
 
 /** Prepared `search` filter, and the notice on what was rewritten and how openFDA reads the result. */
@@ -509,6 +541,13 @@ export interface PreparedSearch<T extends string | undefined = string | undefine
 function singleQuoteNotice(phrases: readonly string[]): string | undefined {
   if (phrases.length === 0) return;
   return `Read single quotes as double quotes: ${listed([...new Set(phrases)].map(codeLiteral))}.`;
+}
+
+/** Notice that `and` between names was read both ways, with the search that reads it each way alone. */
+function joinedNamesNotice(joined: NormalizedSearch['joined']): string | undefined {
+  if (!joined) return;
+  const fields = listed(joined.fields.map(codeLiteral));
+  return `Read ${codeLiteral('and')} in ${fields} both as AND between values and as part of a name. For AND only, write ${codeLiteral(joined.asAnd)}; for names only, ${codeLiteral(joined.asNames)}.`;
 }
 
 /** The single caller filter for the service, cursor binding, staging, and notices. */
@@ -528,7 +567,13 @@ export function prepareSearch(
   ctx: MalformedSearchContext,
 ): PreparedSearch {
   if (search === undefined) return { search: undefined };
-  const { folds, phrases, search: normalized } = normalizeSearch(endpoint, search);
+  const {
+    barcodes,
+    folds,
+    joined,
+    phrases,
+    search: normalized,
+  } = normalizeSearch(endpoint, search);
   assertSearchDelimitersBalanced(normalized, ctx);
   const parsed = parseSearch(normalized);
   const fault =
@@ -536,7 +581,9 @@ export function prepareSearch(
   if (fault !== undefined) throw ctx.fail('malformed_search', fault);
   const notices = [
     smartPunctuationNotice(folds),
+    barcodes,
     singleQuoteNotice(phrases),
+    joinedNamesNotice(joined),
     searchReadingNotice(endpoint, normalized, parsed),
   ].filter((notice) => notice !== undefined);
   return {

@@ -497,7 +497,7 @@ describe('description size', () => {
    * one of these bytes before its first call, so raising it is a decision, made
    * here, not a side effect of a longer description.
    */
-  const SERVER_DESCRIPTION_CEILING_BYTES = 73_000;
+  const SERVER_DESCRIPTION_CEILING_BYTES = 76_000;
 
   const utf8Bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 

@@ -44,7 +44,6 @@ import {
   nonBlankString,
   notSortableError,
   OPENFDA_MAX_SKIP,
-  optionalSortExpression,
   PAGE_SIZES,
   PAST_CEILING_ROUTE,
   pageLimit,
@@ -57,6 +56,7 @@ import {
   resolvePageSize,
   skipInput,
   sortDescription,
+  sortExpression,
   sortRewriteNotice,
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
@@ -65,6 +65,7 @@ import {
   malformedSearchError,
   phrasePlusHint,
   prepareSearch,
+  SEARCH_ALIASES,
   SEARCH_SYNTAX_NOTE,
   searchInput,
 } from '@/mcp-server/tools/search-expression.js';
@@ -330,14 +331,15 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
   description:
     'Look up FDA drug labeling (package inserts / SPL documents). Check indications, warnings, dosage, contraindications, active ingredients, or any structured label section. A label runs to tens of thousands of tokens, so a page that exceeds the inline budget returns the list of available sections instead; re-call with sections to pull the ones you need.',
   annotations: { readOnlyHint: true },
+  inputAliases: SEARCH_ALIASES,
 
   input: z.object({
     search: searchInput().describe(
       `Label query, e.g. openfda.brand_name:"aspirin", openfda.generic_name:"metformin", openfda.manufacturer_name:"pfizer". set_id with an SPL UUID from earlier results fetches that product's label, in its current revision only (openFDA serves no earlier ones). A brand search also matches repackagers' copies: to keep the original packager's label, add AND openfda.is_original_packager:true (several or none can remain), or take identity.spl_set_id from openfda_drug_profile. ${SEARCH_SYNTAX_NOTE}`,
     ),
-    sort: optionalSortExpression('openfda_get_drug_label').describe(
-      sortDescription({ example: 'effective_time:desc' }),
-    ),
+    sort: sortExpression()
+      .optional()
+      .describe(sortDescription({ example: 'effective_time:desc' })),
     limit: pageLimit(
       ENDPOINT,
       'Labels per page. A sections selection costs its size summed across every label on the page, so lower this before widening one.',

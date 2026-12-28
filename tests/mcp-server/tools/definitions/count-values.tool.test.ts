@@ -16,8 +16,13 @@ import { describeFieldsTool } from '@/mcp-server/tools/definitions/describe-fiel
 import { lookupNdcTool } from '@/mcp-server/tools/definitions/lookup-ndc.tool.js';
 import { searchAdverseEventsTool } from '@/mcp-server/tools/definitions/search-adverse-events.tool.js';
 import { searchAnimalEventsTool } from '@/mcp-server/tools/definitions/search-animal-events.tool.js';
+import { searchDeviceClearancesTool } from '@/mcp-server/tools/definitions/search-device-clearances.tool.js';
 import { searchDrugApprovalsTool } from '@/mcp-server/tools/definitions/search-drug-approvals.tool.js';
-import { getCatalogedEndpoints, OBJECT_ARRAY_PATHS } from '@/mcp-server/tools/field-catalog.js';
+import {
+  getCatalogedEndpoints,
+  isFileEndpoint,
+  OBJECT_ARRAY_PATHS,
+} from '@/mcp-server/tools/field-catalog.js';
 import { phrasePlusHint } from '@/mcp-server/tools/search-expression.js';
 import { getCanvas } from '@/services/canvas/canvas-accessor.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
@@ -36,14 +41,42 @@ describe('openfda_count_values', () => {
   });
 
   /**
-   * #16 — openfda_count_values and openfda_describe_fields take the same
-   * endpoints: the count tool's own list is the cataloged set, so every
-   * countable endpoint has the count forms the service classifies against.
+   * #16 — openfda_count_values takes the openFDA endpoints
+   * openfda_describe_fields does: the count tool's own list is the cataloged set,
+   * so every countable endpoint has the count forms the service classifies
+   * against. A dataset read from an FDA file is described and not counted.
    */
-  it('accepts exactly the endpoints openfda_describe_fields describes', () => {
+  it('accepts exactly the openFDA endpoints openfda_describe_fields describes', () => {
     const countEndpoints = [...countValuesTool.input.shape.endpoint.options].sort();
-    expect(countEndpoints).toEqual([...getCatalogedEndpoints()].sort());
-    expect([...describeFieldsTool.input.shape.endpoint.options].sort()).toEqual(countEndpoints);
+    const files = ['device/ai-enabled', 'drug/purplebook', 'drug/rems'];
+    expect(getCatalogedEndpoints().filter(isFileEndpoint).sort()).toEqual(files);
+    expect([...countEndpoints, ...files].sort()).toEqual([...getCatalogedEndpoints()].sort());
+    expect([...describeFieldsTool.input.shape.endpoint.options].sort()).toEqual(
+      [...getCatalogedEndpoints()].sort(),
+    );
+  });
+
+  // #178 — a count is over the search a search tool would send, in one request.
+  it('counts over both readings of and between two names', async () => {
+    const G = 'patient.drug.openfda.generic_name.exact';
+    const both = `${G}:("SACUBITRIL AND VALSARTAN" OR (SACUBITRIL AND VALSARTAN))`;
+    mockQuery.mockResolvedValue({
+      meta: { lastUpdated: '2026-01-01' },
+      results: [{ term: '1', count: 60_000 }],
+    });
+    await countValuesTool.handler(
+      countValuesTool.input.parse({
+        endpoint: 'drug/event',
+        count: 'serious',
+        search: `${G}:(sacubitril and valsartan)`,
+      }),
+      ctx,
+    );
+    expect(mockQuery.mock.calls.map(([, params]) => params.search)).toEqual([both]);
+    expect(getEnrichment(ctx).effectiveQuery).toBe(both);
+    expect(getEnrichment(ctx).notice).toBe(
+      `Read \`and\` in \`${G}\` both as AND between values and as part of a name. For AND only, write \`${G}:(SACUBITRIL AND VALSARTAN)\`; for names only, \`${G}:"SACUBITRIL AND VALSARTAN"\`.`,
+    );
   });
 
   it('passes count param to service', async () => {
@@ -735,7 +768,7 @@ describe('openfda_count_values', () => {
       '**1 term** (total occurrences: 3) | Data updated: 2026-11-20\n\n| # | Term | Count |\n|---|------|-------|\n| 1 | PFIZER | 3 |';
     const NESTED =
       'submissions.submission_type:"ORIG" AND submissions.application_docs.type:"Label"';
-    const NESTED_NOTICE = `openFDA matches each clause against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.application_docs.type\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%' AND EXISTS (SELECT 1 FROM (SELECT unnest(from_json(s->'application_docs', '["json"]')) AS a) WHERE a->>'type' ILIKE '%Label%'))\`.`;
+    const NESTED_NOTICE = `Each clause is tested against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.application_docs.type\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%' AND EXISTS (SELECT 1 FROM (SELECT unnest(from_json(s->'application_docs', '["json"]')) AS a) WHERE a->>'type' ILIKE '%Label%'))\`.`;
 
     const texts = (result: Awaited<ReturnType<typeof runToolContract>>) =>
       result.content.flatMap((block) => (block.type === 'text' ? [block.text] : []));
@@ -771,33 +804,33 @@ describe('openfda_count_values', () => {
       [
         'drug/ndc',
         'active_ingredients.name:"ASPIRIN" AND active_ingredients.strength:"81"',
-        `openFDA matches each clause against the whole record, so the clauses on \`active_ingredients.name\` and \`active_ingredients.strength\` can be met by different \`active_ingredients\` entries. For one entry meeting them together, stage this search with openfda_lookup_ndc (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.active_ingredients, '["json"]')) AS a) WHERE a->>'name' ILIKE '%ASPIRIN%' AND a->>'strength' ILIKE '%81%')\`.`,
+        `Each clause is tested against the whole record, so the clauses on \`active_ingredients.name\` and \`active_ingredients.strength\` can be met by different \`active_ingredients\` entries. For one entry meeting them together, stage this search with openfda_lookup_ndc (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.active_ingredients, '["json"]')) AS a) WHERE a->>'name' ILIKE '%ASPIRIN%' AND a->>'strength' ILIKE '%81%')\`.`,
       ],
       [
         'drug/event',
         'patient.drug.medicinalproduct:"aspirin" AND patient.drug.drugcharacterization:"1"',
-        `openFDA matches each clause against the whole record, so the clauses on \`patient.drug.medicinalproduct\` and \`patient.drug.drugcharacterization\` can be met by different \`patient.drug\` entries. For one entry meeting them together, stage this search with openfda_search_adverse_events (category: "drug", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(json_extract(t.patient, '$.drug'), '["json"]')) AS d) WHERE d->>'medicinalproduct' ILIKE '%aspirin%' AND d->>'drugcharacterization' ILIKE '%1%')\`.`,
+        `Each clause is tested against the whole record, so the clauses on \`patient.drug.medicinalproduct\` and \`patient.drug.drugcharacterization\` can be met by different \`patient.drug\` entries. For one entry meeting them together, stage this search with openfda_search_adverse_events (category: "drug", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(json_extract(t.patient, '$.drug'), '["json"]')) AS d) WHERE d->>'medicinalproduct' ILIKE '%aspirin%' AND d->>'drugcharacterization' ILIKE '%1%')\`.`,
       ],
       [
         'drug/orangebook',
         'patents.patent_number:"1" AND patents.drug_substance_flag:"true"',
-        `openFDA matches each clause against the whole record, so the clauses on \`patents.patent_number\` and \`patents.drug_substance_flag\` can be met by different \`patents\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (dataset: "orangebook", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.patents, '["json"]')) AS p) WHERE p->>'patent_number' ILIKE '%1%' AND p->>'drug_substance_flag' ILIKE '%true%')\`.`,
+        `Each clause is tested against the whole record, so the clauses on \`patents.patent_number\` and \`patents.drug_substance_flag\` can be met by different \`patents\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (dataset: "orangebook", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.patents, '["json"]')) AS p) WHERE p->>'patent_number' ILIKE '%1%' AND p->>'drug_substance_flag' ILIKE '%true%')\`.`,
       ],
       [
         'animalandveterinary/event',
         'drug.route:"Oral" AND drug.dosage_form:"Tablet"',
-        `openFDA matches each clause against the whole record, so the clauses on \`drug.route\` and \`drug.dosage_form\` can be met by different \`drug\` entries. For one entry meeting them together, stage this search with openfda_search_animal_events (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.drug, '["json"]')) AS d) WHERE d->>'route' ILIKE '%Oral%' AND d->>'dosage_form' ILIKE '%Tablet%')\`.`,
+        `Each clause is tested against the whole record, so the clauses on \`drug.route\` and \`drug.dosage_form\` can be met by different \`drug\` entries. For one entry meeting them together, stage this search with openfda_search_animal_events (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.drug, '["json"]')) AS d) WHERE d->>'route' ILIKE '%Oral%' AND d->>'dosage_form' ILIKE '%Tablet%')\`.`,
       ],
       [
         'drug/drugsfda',
         'submissions.submission_type:"ORIG" AND submissions.submission_status_date:[20230101 TO *]',
-        `openFDA matches each clause against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.submission_status_date\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%' AND rpad(replace(s->>'submission_status_date', '-', ''), 8, '01') >= '20230101')\`.`,
+        `Each clause is tested against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.submission_status_date\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%' AND rpad(replace(s->>'submission_status_date', '-', ''), 8, '01') >= '20230101')\`.`,
       ],
       // The condition states no regular expression, so the notice names the clause it leaves out (#169).
       [
         'drug/drugsfda',
         'submissions.submission_type:"ORIG" AND submissions.submission_status:/A.*/',
-        `openFDA matches each clause against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.submission_status\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%')\`. That condition leaves out \`submissions.submission_status:/A.*/\`, which it cannot state, so compare it separately.`,
+        `Each clause is tested against the whole record, so the clauses on \`submissions.submission_type\` and \`submissions.submission_status\` can be met by different \`submissions\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%')\`. That condition leaves out \`submissions.submission_status:/A.*/\`, which it cannot state, so compare it separately.`,
       ],
     ] as const)('names the %s search tool, on both surfaces', async (endpoint, search, notice) => {
       mockQuery.mockResolvedValue(TALLY);
@@ -828,7 +861,7 @@ describe('openfda_count_values', () => {
         search,
       });
 
-      const notice = `openFDA matches each clause against the whole record, so the clauses on \`products.active_ingredients.name\` and \`products.active_ingredients.strength\` can be met by different \`products.active_ingredients\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (dataset: "orangebook", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.products, '["json"]')) AS p) WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(p->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%AMLODIPINE%BESYLATE%' AND a->>'strength' ILIKE '%10MG%'))\`.`;
+      const notice = `Each clause is tested against the whole record, so the clauses on \`products.active_ingredients.name\` and \`products.active_ingredients.strength\` can be met by different \`products.active_ingredients\` entries. For one entry meeting them together, stage this search with openfda_search_drug_approvals (dataset: "orangebook", stage: true) and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.products, '["json"]')) AS p) WHERE EXISTS (SELECT 1 FROM (SELECT unnest(from_json(p->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%AMLODIPINE%BESYLATE%' AND a->>'strength' ILIKE '%10MG%'))\`.`;
       expect(result.structuredContent).toEqual({
         ...TALLY,
         termCount: 1,
@@ -870,9 +903,9 @@ describe('openfda_count_values', () => {
       });
 
       const notice = String(noticeOf(result));
-      expect(notice).toMatch(/^\S.*5000.*1000.*\. openFDA matches each clause/s);
+      expect(notice).toMatch(/^\S.*5000.*1000.*\. Each clause is tested/s);
       expect(notice.endsWith(NESTED_NOTICE)).toBe(true);
-      expect(notice.match(/openFDA matches each clause/g)).toHaveLength(1);
+      expect(notice.match(/Each clause is tested/g)).toHaveLength(1);
       expect(texts(result).at(-1)).toContain(`> ${notice}`);
     });
 
@@ -895,7 +928,7 @@ describe('openfda_count_values', () => {
       expect(String(noticeOf(result))).toContain(
         '`sponsor_name` is countable on drug/drugsfda, but ',
       );
-      expect(String(noticeOf(result))).not.toContain('openFDA matches each clause');
+      expect(String(noticeOf(result))).not.toContain('Each clause is tested');
     });
 
     // A count with no conjoined pair under one array adds only the query it sent.
@@ -977,6 +1010,7 @@ describe('openfda_count_values', () => {
           { category: 'cosmetic' },
           'category: "cosmetic", ',
         ],
+        ['device/udi', searchDeviceClearancesTool, { pathway: 'udi' }, 'pathway: "udi", '],
       ] as const;
       /**
        * Where a top array holds one entry per record, the array under it whose
@@ -1017,8 +1051,10 @@ describe('openfda_count_values', () => {
         return schemas;
       };
 
-      it('walks every endpoint of the array table, seventeen top arrays', () => {
-        expect(STAGERS.map(([endpoint]) => endpoint)).toEqual(Object.keys(OBJECT_ARRAY_PATHS));
+      it('walks every openFDA endpoint of the array table, twenty-three top arrays', () => {
+        expect(STAGERS.map(([endpoint]) => endpoint)).toEqual(
+          Object.keys(OBJECT_ARRAY_PATHS).filter((endpoint) => !isFileEndpoint(endpoint)),
+        );
         expect(cases.map(([endpoint, array]) => `${endpoint} ${array}`)).toEqual([
           'drug/drugsfda submissions',
           'drug/drugsfda products',
@@ -1037,6 +1073,12 @@ describe('openfda_count_values', () => {
           'drug/orangebook patents',
           'drug/orangebook exclusivity',
           'cosmetic/event products',
+          'device/udi identifiers',
+          'device/udi product_codes',
+          'device/udi premarket_submissions',
+          'device/udi device_sizes',
+          'device/udi storage',
+          'device/udi customer_contacts',
         ]);
       });
 
@@ -1185,7 +1227,7 @@ describe('openfda_count_values', () => {
         'openfda_search_adverse_events (category: "drug", limit: 1)',
       );
       expect(structured.notice).toContain('meta.total');
-      expect(structured.notice).toContain('openFDA matches each clause against the whole record');
+      expect(structured.notice).toContain('Each clause is tested against the whole record');
       expect(textOf(result.content, result.content.length - 1)).toContain(structured.notice ?? '');
     });
   });

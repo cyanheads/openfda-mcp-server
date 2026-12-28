@@ -12,12 +12,19 @@ import {
   delimiterAt,
   isEscaped,
   joinedTermAt,
+  joinedTermEnd,
   parseSearch,
+  type QueryNode,
   type SourceSpan,
   startsField,
   UPPERCASE_OPERATORS,
 } from '@/mcp-server/tools/search-clauses.js';
-import { escapedTerm, splice, urlFormDatesWhole } from '@/mcp-server/tools/search-rewrites.js';
+import {
+  escapedTerm,
+  splice,
+  urlFormDatesWhole,
+  wholeValue,
+} from '@/mcp-server/tools/search-rewrites.js';
 
 /* --- `+` in a separator position --- */
 
@@ -221,14 +228,14 @@ type WordRole = 'loose' | 'operator' | 'text';
 
 /**
  * The role of each word of a term. `or` always sets two values apart, `and` unless
- * a stored value can hold it, and `not` right after either. `to` is text. Of two
+ * it can be part of a name on the field, and `not` right after either. `to` is text. Of two
  * in a row the last with a word after it is the operator, as in
  * {@link operatorIndexes}. A term that opens with a `not` that follows no operator
  * has no one reading, so it is all text.
  */
 function wordRoles(
   words: readonly string[],
-  storesAnd: boolean,
+  field: FieldEntry,
   afterOperator: boolean,
 ): WordRole[] {
   const roles = words.map((): WordRole => 'text');
@@ -237,12 +244,17 @@ function wordRoles(
   /** `Not Applicable` is the one value these fields store that opens with the word. */
   const negates = (at: number) =>
     is(at, 'not') && !(is(at + 1, 'applicable') && (at + 1 === last || is(at + 2, 'and', 'or')));
+  /** Whether the `and` at `at` can be part of a name. Where it can also join two, a sign after it rules the name out. */
+  const isInName = (at: number) =>
+    field.storesAnd === true &&
+    !negates(at + 1) &&
+    !(field.andJoins && /^[+-]/.test(words[at + 1] as string));
   if (last > 0 && negates(0) && !afterOperator && !is(1, 'and', 'or')) return roles;
 
   for (let i = last; i >= 0; i -= 1) {
     if (!is(i, 'and', 'or')) continue;
     if (i === 0 || i === last || roles[i + 1] === 'operator') roles[i] = 'loose';
-    else if (is(i, 'or') || !storesAnd || negates(i + 1)) roles[i] = 'operator';
+    else if (is(i, 'or') || !isInName(i)) roles[i] = 'operator';
   }
   for (let i = 0; i <= last; i += 1) {
     if (!negates(i)) continue;
@@ -264,27 +276,54 @@ function settlesCase(field: FieldEntry, words: readonly string[]): boolean {
   return !/[a-z]/.test(text) || !/[A-Z*]/.test(text.replace(/\\./gs, ''));
 }
 
-/** Words as one value: a phrase, or an escaped term where a phrase would read a `*` or an escape as text. */
-function asOneValue(words: readonly string[]): string {
-  const text = words.join(' ');
-  if (words.length === 1) return text;
-  if (/[*\\]/.test(text)) return escapedTerm(words);
-  const sign = /^[+-]*/.exec(text)?.[0] ?? '';
-  return `${sign}"${text.slice(sign.length)}"`;
+/** A value's words, any sign before the first apart from them: it stays outside the quotes or group they get. */
+function splitSign([first = '', ...rest]: readonly string[]): { sign: string; words: string[] } {
+  const sign = /^[+-]*/.exec(first)?.[0] ?? '';
+  return { sign, words: [first.slice(sign.length), ...rest] };
 }
+
+/** Words as one value ({@link wholeValue}), after its sign. */
+function asOneValue(value: readonly string[]): string {
+  if (value.length === 1) return value[0] as string;
+  const { sign, words } = splitSign(value);
+  return sign + wholeValue(words);
+}
+
+/**
+ * A value's words as typed with spaces, in a group of their own unless they are
+ * `alone` in one. A slash that would open a regular expression, outside a hyphenated
+ * or slashed term, is escaped.
+ */
+function asSpaced(value: readonly string[], alone: boolean): string {
+  const { sign, words } = splitSign(value);
+  const text = words
+    .map((word) =>
+      word.includes('/') && joinedTermEnd(word, 0) !== word.length ? escapedTerm([word]) : word,
+    )
+    .join(' ');
+  return sign + (alone ? text : `(${text})`);
+}
+
+/**
+ * Where a term stands: right after its `field:`, or in a group `alone`, `beside`
+ * another operand, or beside one and `modified` by a sign or `NOT` before it.
+ */
+type Place = 'alone' | 'beside' | 'clause' | 'modified';
 
 /**
  * One unquoted term with the `+` around its operator words read as spaces and the
  * words of each value kept together, or `undefined` when it holds no such word or
  * a value whose letter case is open. Several values need a group of their own in a
- * `clause`, right after its `field:`, to stay with the field, and `beside` another
- * operand when `AND` joins them, or openFDA would ignore that operand.
+ * `clause`, to stay with the field, and `beside` another operand when `AND` joins
+ * them, or openFDA would ignore that operand. A `modified` term gets none: `NOT
+ * a+and+b` can exclude `a` alone or the two together. A value whose `and`
+ * {@link joinNames} reads both ways goes out {@link asSpaced} for it to read.
  */
 function readPlusTerm(
   term: string,
   field: FieldEntry,
   afterOperator: boolean,
-  place: 'alone' | 'beside' | 'clause',
+  place: Place,
 ): string | undefined {
   const words = (term.match(PLUS_WORD) ?? [])
     .map((word) => word.replace(RESERVED_WORD, '$1'))
@@ -292,7 +331,7 @@ function readPlusTerm(
   const isReserved = words.map((word) => RESERVED_WORD.test(word));
   if (!isReserved.includes(true)) return;
 
-  const roles = wordRoles(words, field.storesAnd === true, afterOperator);
+  const roles = wordRoles(words, field, afterOperator);
   const pieces: string[] = [];
   let value: string[] = [];
   for (const [i, word] of words.entries()) {
@@ -300,7 +339,10 @@ function readPlusTerm(
       value.push(word);
       if (i < words.length - 1 && roles[i + 1] === 'text') continue;
       if (!settlesCase(field, value)) return;
-      const text = asOneValue(value);
+      const text =
+        field.andJoins && value.some((part) => /^and$/i.test(part))
+          ? asSpaced(value, place === 'alone' && value.length === words.length)
+          : asOneValue(value);
       // Later steps leave a value that mixes cases, as `PAIN and FEVER` does.
       pieces.push(
         field.storedCase === 'never-lower' && value.length > 1 ? text.toUpperCase() : text,
@@ -331,14 +373,13 @@ export function readOperatorPluses(endpoint: string, search: string): string {
   const edits: { span: SourceSpan; text: string }[] = [];
   // The parse sees `-` for a slash inside a word, so its spans are `search`'s own.
   const { clauseNodes, groups } = parseSearch(search.replace(SLASH_IN_WORD, '-'));
-  // A negated term is left out: `NOT a+and+b` can exclude `a` alone or the two together.
-  const beside = new Set(
-    groups.flatMap(({ operands }) =>
-      operands.length > 1
-        ? operands.filter(({ modifier }) => modifier === undefined).map(({ node }) => node)
-        : [],
-    ),
-  );
+  const places = new Map<QueryNode, Place>();
+  for (const { operands } of groups) {
+    if (operands.length < 2) continue;
+    for (const { modifier, node } of operands) {
+      places.set(node, modifier === undefined ? 'beside' : 'modified');
+    }
+  }
   let from = 0;
   for (const node of clauseNodes) {
     const { explicit, field: path, value } = node;
@@ -350,7 +391,7 @@ export function readOperatorPluses(endpoint: string, search: string): string {
     const field = caseSensitiveField(endpoint, path);
     if (field) {
       const afterOperator = !explicit && OPERATOR_BEFORE.test(search.slice(from, start));
-      const place = explicit ? 'clause' : beside.has(node) ? 'beside' : 'alone';
+      const place = explicit ? 'clause' : (places.get(node) ?? 'alone');
       const text = readPlusTerm(search.slice(start, end), field, afterOperator, place);
       if (text !== undefined) edits.push({ span: { start, end }, text });
     }

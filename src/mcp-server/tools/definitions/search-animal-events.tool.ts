@@ -23,15 +23,19 @@ import {
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
-  optionalSortExpression,
   pageLimit,
   pageMetaOutput,
   searchNoticeField,
   skipInput,
   sortDescription,
+  sortExpression,
 } from '@/mcp-server/tools/schema-utils.js';
 import { fieldPathsNamed } from '@/mcp-server/tools/search-clauses.js';
-import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import {
+  optionalSearchInput,
+  SEARCH_ALIASES,
+  SEARCH_SYNTAX_NOTE,
+} from '@/mcp-server/tools/search-expression.js';
 import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
   canvasIdInput,
@@ -100,14 +104,15 @@ const ANIMAL_EVENTS_CANVAS_SCHEMA: ColumnSchema[] = [
 export const searchAnimalEventsTool = tool('openfda_search_animal_events', {
   description: `Search adverse event reports for veterinary drugs and devices submitted to the FDA Center for Veterinary Medicine. Records include animal species, breed, age, weight, drug name and route, adverse reactions (using VeDDRA terminology), and outcome. Use to investigate safety signals for veterinary products, find reports by animal species or drug, or explore reaction patterns. Brand and manufacturer names are masked as "MSK" on every record (the FDA null flavor for withheld data), so find a product by active ingredient on drug.active_ingredients.name, unsuffixed. An ingredient search spans every product containing it and cannot attribute reports to one brand; drug.manufacturer.registration_number (the full value, e.g. "USA-USFDACVM-N141426") narrows it to one approval.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
+  inputAliases: SEARCH_ALIASES,
 
   input: z.object({
     search: optionalSearchInput('openfda_search_animal_events').describe(
       `openFDA search query, e.g. animal.species:"Dog", drug.active_ingredients.name:"Fluralaner", reaction.veddra_term_name:"Vomiting", serious_ae:"true". Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
     ),
-    sort: optionalSortExpression('openfda_search_animal_events').describe(
-      sortDescription({ newest: NEWEST_FIRST }),
-    ),
+    sort: sortExpression()
+      .optional()
+      .describe(sortDescription({ newest: NEWEST_FIRST })),
     limit: pageLimit('animalandveterinary/event', 'Records per page.'),
     skip: skipInput,
     cursor: cursorInput,

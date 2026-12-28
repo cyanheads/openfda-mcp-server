@@ -16,7 +16,6 @@ import {
 } from '@/mcp-server/tools/field-catalog.js';
 import { codeLiteral, escapeTableCell, singleLine } from '@/mcp-server/tools/format-utils.js';
 import {
-  blankAsUnset,
   blankSearchNotice,
   CONJOINED_ARRAY_NOTICE_TOPIC,
   hasBlankSearch,
@@ -37,6 +36,7 @@ import {
   optionalSearchInput,
   phrasePlusHint,
   prepareSearch,
+  SEARCH_ALIASES,
   SEARCH_SYNTAX_NOTE,
 } from '@/mcp-server/tools/search-expression.js';
 import { letterCaseHint } from '@/mcp-server/tools/search-letter-case.js';
@@ -211,7 +211,7 @@ export const countValuesTool = tool('openfda_count_values', {
   description:
     'Aggregate and tally unique values for any field across any openFDA endpoint. Returns ranked term-count pairs sorted by count descending; a date field tallies YYYYMMDD dates ranked the same way, or chronologically by period when interval is set. Pair with openfda_search_adverse_events, openfda_search_drug_approvals, openfda_search_device_clearances, openfda_search_recalls, openfda_get_drug_label, or openfda_lookup_ndc when sample records help interpret the aggregates.',
   annotations: { readOnlyHint: true },
-  inputAliases: { field: 'count' },
+  inputAliases: { ...SEARCH_ALIASES, field: 'count' },
 
   input: z.object({
     endpoint: z
@@ -223,12 +223,12 @@ export const countValuesTool = tool('openfda_count_values', {
     search: optionalSearchInput('openfda_count_values').describe(
       `Filter query to scope the count (e.g. patient.drug.medicinalproduct:"metformin"). Omit to count across every record in the endpoint. ${SEARCH_SYNTAX_NOTE}`,
     ),
-    interval: blankAsUnset(z.enum(INTERVALS).optional(), {
-      field: 'interval',
-      tool: 'openfda_count_values',
-    }).describe(
-      'Date-field rollup: sum daily buckets by month (YYYY-MM), quarter (YYYYQ1-YYYYQ4), or year (YYYY), ascending from the first period with records to the last, an empty one as 0 (keeps newest limit periods; flags a partial period with the newest date counted in it).',
-    ),
+    interval: z
+      .enum(INTERVALS)
+      .optional()
+      .describe(
+        'Date-field rollup: sum daily buckets by month (YYYY-MM), quarter (YYYYQ1-YYYYQ4), or year (YYYY), ascending from the first period with records to the last, an empty one as 0 (keeps newest limit periods; flags a partial period with the newest date counted in it).',
+      ),
     limit: pageLimit(
       'count',
       `Number of top terms to return. truncated reports whether more distinct terms exist beyond it, except at ${OPENFDA_MAX_COUNT_TERMS} — openFDA's own count maximum — where openFDA offers no way to tell. A date field is the exception: openFDA sends every date, so the tool ranks them all and truncated is exact at any limit; scope search to at most limit dates to list each one.`,

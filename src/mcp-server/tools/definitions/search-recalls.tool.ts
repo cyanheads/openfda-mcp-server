@@ -22,18 +22,21 @@ import {
 import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
   assertSkipWithinCeiling,
-  blankAsUnset,
   fieldSelection,
   fieldsDescription,
   limitAboveCapError,
-  optionalSortExpression,
   pageLimitBy,
   pageMetaOutput,
   searchNoticeField,
   skipInput,
   sortDescription,
+  sortExpression,
 } from '@/mcp-server/tools/schema-utils.js';
-import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import {
+  optionalSearchInput,
+  SEARCH_ALIASES,
+  SEARCH_SYNTAX_NOTE,
+} from '@/mcp-server/tools/search-expression.js';
 import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
   canvasIdInput,
@@ -148,14 +151,15 @@ const DEVICE_RECALL_CANVAS_SCHEMA: ColumnSchema[] = [
 
 const Category = z.enum(['drug', 'food', 'device']).describe('Product category');
 
-const Endpoint = blankAsUnset(z.enum(['enforcement', 'recall']).default('enforcement'), {
-  tool: 'openfda_search_recalls',
-  field: 'endpoint',
-}).describe('Report type: enforcement reports, or recall (devices only).');
+const Endpoint = z
+  .enum(['enforcement', 'recall'])
+  .default('enforcement')
+  .describe('Report type: enforcement reports, or recall (devices only).');
 
 export const searchRecallsTool = tool('openfda_search_recalls', {
   description: `Search enforcement reports and recall actions across drugs, food, and devices.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
+  inputAliases: SEARCH_ALIASES,
 
   input: z.object({
     category: Category,
@@ -163,12 +167,14 @@ export const searchRecallsTool = tool('openfda_search_recalls', {
     search: optionalSearchInput('openfda_search_recalls').describe(
       `openFDA search query, e.g. classification:"Class I" (or "Class II", "Class III"), recalling_firm:"pfizer", reason_for_recall:"undeclared allergen", code_info:"00643169782396" (lot number or barcode; no match does not clear the item). Omit to browse newest first. ${SEARCH_SYNTAX_NOTE}`,
     ),
-    sort: optionalSortExpression('openfda_search_recalls').describe(
-      sortDescription({
-        example: 'report_date:desc,status.exact:asc',
-        newest: NEWEST_FIRST_NOTE,
-      }),
-    ),
+    sort: sortExpression()
+      .optional()
+      .describe(
+        sortDescription({
+          example: 'report_date:desc,status.exact:asc',
+          newest: NEWEST_FIRST_NOTE,
+        }),
+      ),
     limit: pageLimitBy(
       'category and endpoint',
       [

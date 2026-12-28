@@ -146,6 +146,67 @@ describe('runSearchPage — the search a tool’s own text reads', () => {
   });
 });
 
+/*
+ * #178 — `and` between two names on a field that lists several values can be `AND` or
+ * a word of one stored name. The search sends both readings in one request.
+ */
+describe('runSearchPage — the readings of and between two names', () => {
+  it.each([116_184, 0])('sends both in one request, and says so at %i', async (total) => {
+    answer(total);
+    const G = 'patient.drug.openfda.generic_name.exact';
+    const both = `${G}:("SACUBITRIL AND VALSARTAN" OR (SACUBITRIL AND VALSARTAN))`;
+    const { ctx, page } = run(
+      { search: `${G}:(sacubitril and valsartan)` },
+      { endpoint: 'drug/event' },
+    );
+    await page;
+    expect(query.mock.calls.map(([, params]) => params.search)).toEqual([both]);
+    expect(getEnrichment(ctx).effectiveQuery).toBe(both);
+    expect(getEnrichment(ctx).notice).toContain(
+      `Read \`and\` in \`${G}\` both as AND between values and as part of a name. `,
+    );
+  });
+});
+
+describe('runSearchPage — what the dataset covers', () => {
+  const COVERS = {
+    coverage: (lastUpdated: string) => `Probe records run through ${lastUpdated}.`,
+  };
+  const LINE = 'Probe records run through 2026-12-20.';
+
+  it.each([
+    ['a page of records', 1, LINE],
+    ['an empty page, after the no-match hint', 0, `No probe records matched. ${LINE}`],
+  ])('says it on %s', async (_page, total, notice) => {
+    answer(total);
+    const { ctx, page } = run({}, COVERS);
+    await page;
+    expect(getEnrichment(ctx).notice).toBe(notice);
+  });
+
+  it('says it on a staged page', async () => {
+    await setCanvasMock({
+      acquire: async () => ({
+        canvasId: 'cv_probe',
+        registerTable: async (tableName: string, source: AsyncIterable<unknown>) => {
+          let rowCount = 0;
+          for await (const _row of source) rowCount++;
+          return { tableName, rowCount, columns: [] };
+        },
+      }),
+    });
+    const { ctx, page } = run({ stage: true }, COVERS);
+    await page;
+    expect(getEnrichment(ctx).notice).toContain(LINE);
+  });
+
+  it('says nothing for a dataset that states no limit', async () => {
+    const { ctx, page } = run({});
+    await page;
+    expect(getEnrichment(ctx).notice).toBeUndefined();
+  });
+});
+
 describe('runSearchPage — the completed line', () => {
   it('logs an inline page with its total and record count alone when the tool adds no fields', async () => {
     const { ctx, page } = run({});
@@ -167,6 +228,6 @@ describe('runSearchPage — the completed line', () => {
     const { ctx, page } = run({ stage: true });
 
     expect(await page).toMatchObject({ canvas_id: 'cv_probe', staged_rows: 1 });
-    expect(logged(ctx).map(([msg]) => msg)).toEqual(['Staged openFDA search on canvas']);
+    expect(logged(ctx).map(([msg]) => msg)).toEqual(['Staged search on canvas']);
   });
 });

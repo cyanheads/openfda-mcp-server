@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { parsedArguments } from '../helpers/parsed-arguments.js';
 
 /*
  * Each test re-imports the config module after `vi.resetModules()`, and the first
@@ -145,15 +146,22 @@ describe('getServerConfig', { timeout: 20_000 }, () => {
     const { searchDrugApprovalsTool } = await import(
       '@/mcp-server/tools/definitions/search-drug-approvals.tool.js'
     );
+    const { getServerConfig } = await import('@/config/server-config.js');
+    // As src/index.ts hands it to createApp(): the framework reads "" as unset by itself.
+    const input = { blankAsUnset: getServerConfig().blankAsUnset };
 
-    expect(() => searchRecallsTool.input.parse({ category: 'drug', search: '' })).toThrow();
-    expect(() => searchRecallsTool.input.parse({ category: 'drug', sort: '' })).toThrow();
-    expect(() => searchRecallsTool.input.parse({ category: 'drug', cursor: '' })).toThrow();
-    expect(() => searchRecallsTool.input.parse({ category: 'drug', canvas_id: '' })).toThrow();
-    expect(() => searchRecallsTool.input.parse({ category: 'drug', endpoint: '' })).toThrow();
-    expect(() =>
-      countValuesTool.input.parse({ endpoint: 'drug/event', count: 'receivedate', interval: '' }),
-    ).toThrow();
-    expect(() => searchDrugApprovalsTool.input.parse({ dataset: '' })).toThrow();
+    for (const [tool, args] of [
+      [searchRecallsTool, { category: 'drug', search: '' }],
+      [searchRecallsTool, { category: 'drug', sort: '' }],
+      [searchRecallsTool, { category: 'drug', cursor: '' }],
+      [searchRecallsTool, { category: 'drug', canvas_id: '' }],
+      [searchRecallsTool, { category: 'drug', endpoint: '' }],
+      [countValuesTool, { endpoint: 'drug/event', count: 'receivedate', interval: '' }],
+      [searchDrugApprovalsTool, { dataset: '' }],
+    ] as const) {
+      await expect(parsedArguments(tool, args, input), JSON.stringify(args)).rejects.toThrow(
+        /^invalid_arguments/,
+      );
+    }
   });
 });

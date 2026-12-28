@@ -113,12 +113,16 @@ const SEARCH_TOOLS = [
   [searchAdverseEventsTool, { category: 'device' }, 'device/event', 175, 1000],
   [searchAdverseEventsTool, { category: 'cosmetic' }, 'cosmetic/event', 1000, 1000],
   [searchAnimalEventsTool, {}, 'animalandveterinary/event', 450, 450],
-  [searchDeviceClearancesTool, { pathway: '510k' }, 'device/510k', 175, 600],
-  [searchDeviceClearancesTool, { pathway: 'pma' }, 'device/pma', 575, 600],
-  [searchDeviceClearancesTool, { pathway: 'classification' }, 'device/classification', 600, 600],
+  [searchDeviceClearancesTool, { pathway: '510k' }, 'device/510k', 175, 1000],
+  [searchDeviceClearancesTool, { pathway: 'pma' }, 'device/pma', 575, 1000],
+  [searchDeviceClearancesTool, { pathway: 'classification' }, 'device/classification', 600, 1000],
+  [searchDeviceClearancesTool, { pathway: 'udi' }, 'device/udi', 575, 1000],
+  [searchDeviceClearancesTool, { pathway: 'ai_enabled' }, 'device/ai-enabled', 1000, 1000],
   [searchDrugApprovalsTool, {}, 'drug/drugsfda', 375, 1000],
   [searchDrugApprovalsTool, { dataset: 'orangebook' }, 'drug/orangebook', 1000, 1000],
   [searchDrugApprovalsTool, { dataset: 'crl' }, 'transparency/crl', 75, 1000],
+  [searchDrugApprovalsTool, { dataset: 'purplebook' }, 'drug/purplebook', 1000, 1000],
+  [searchDrugApprovalsTool, { dataset: 'rems' }, 'drug/rems', 1000, 1000],
   [searchDrugShortagesTool, {}, 'drug/shortages', 1000, 1000],
   [searchRecallsTool, { category: 'drug' }, 'drug/enforcement', 1000, 1000],
   [searchRecallsTool, { category: 'food' }, 'food/enforcement', 1000, 1000],
@@ -143,6 +147,20 @@ type SearchTool = (typeof SEARCH_TOOLS)[number][0];
 
 /** A table row's title: the tool and the endpoint its input selects, distinct across one tool's datasets. */
 const rowTitle = (tool: { name: string }, kind: string) => `${tool.name} (${kind})`;
+
+/** What every page of a dataset with stated limits opens its notice with. */
+const COVERAGE: Record<string, string> = {
+  'device/ai-enabled':
+    'FDA calls this list not comprehensive, so a device missing from it may still use AI. It covers decisions through 2026-06-01.',
+  'drug/purplebook':
+    'An exclusivity or first-licensure date missing from a record does not mean there is none: FDA has not determined one for every product. A first interchangeable exclusivity can read "Date TBD", which no date range matches. A new biosimilar can lack its reference product, so search proper_name too.',
+  'drug/rems':
+    'A program moved to a shared system handed its requirements to the shared program, which may have ended since: search the drug again with status:current to see whether one is in force. The requirement flags are those of the newest version, whatever the status, and products lists every product ever in the program, withdrawn ones included.',
+};
+
+/** The whole notice of a page of `kind` that discloses `disclosed`, or nothing. */
+const noticeOf = (kind: string, disclosed?: string) =>
+  [COVERAGE[kind], disclosed].filter(Boolean).join(' ') || undefined;
 
 /** Serialized size above which a record is disclosed as oversized (`OVERSIZED_RECORD_BYTES`). */
 const OVERSIZED_BYTES = 24_000;
@@ -248,7 +266,7 @@ describe.each(
     expect(wireText(result).split('\n')[0]).toContain('(returned: 10, skip: 0, limit: 10)');
     expect(structured).not.toHaveProperty('page_bytes');
     expect(structured).not.toHaveProperty('page_omitted');
-    expect(structured.notice).toBeUndefined();
+    expect(structured.notice).toBe(noticeOf(kind));
   });
 
   it('returns the same window when staged, and stages the whole match (#18, #30)', async () => {
@@ -271,7 +289,10 @@ describe.each(
     const result = await run({ limit: 5_000, skip: 7 });
     const structured = wireStructured(result);
     // The next page starts after this one's `cap` records, from the requested offset.
-    const notice = `${clampHead(kind, cap)} The next page starts at skip=${7 + cap}.`;
+    const notice = noticeOf(
+      kind,
+      `${clampHead(kind, cap)} The next page starts at skip=${7 + cap}.`,
+    );
 
     expect(result.isError).toBeFalsy();
     expect(svc.query.mock.calls[0]?.[1]).toMatchObject({ limit: cap, skip: 7 });
@@ -333,7 +354,7 @@ describe.each(
     expect(structured.notice).toContain(
       `Oversized record: this page of 3 records serializes to ${structured.page_bytes} bytes, and at least one record on it exceeds 24000 bytes on its own. The largest record's largest field is blob (30002 bytes).`,
     );
-    expect(oversizedLine(wireText(result))).toBe(structured.notice);
+    expect(structured.notice).toBe(noticeOf(kind, oversizedLine(wireText(result))));
   });
 
   it('carries neither disclosure field when every record serializes under 24,000 bytes', async () => {
@@ -384,13 +405,13 @@ describe.each(
       expect(svc.query).not.toHaveBeenCalled();
     });
 
-    it("returns the selected endpoint's cap without a notice", async () => {
+    it("returns the selected endpoint's cap without a clamp notice", async () => {
       await setSvcMock(makeSvc(cap + 5, 50));
       const structured = wireStructured(await run({ limit: cap }));
 
       expect(structured.results).toHaveLength(cap);
       expect(structured.meta.limit).toBe(cap);
-      expect(structured.notice).toBeUndefined();
+      expect(structured.notice).toBe(noticeOf(kind));
     });
   });
 });
@@ -399,7 +420,7 @@ describe.each(
  * The tools whose endpoint follows another input, each at a selection whose cap
  * sits below the tool's largest — the range where strict mode answers with the
  * typed reason rather than the schema `maximum`. A selection at its tool's
- * largest cap (device classification, NSDE) has no such range.
+ * largest cap (the AI-enabled device list, NSDE) has no such range.
  */
 const MULTI_ENDPOINT_TOOLS = [
   [searchAdverseEventsTool, { category: 'drug' }, 'drug/event', 25],
@@ -465,9 +486,13 @@ const IDENTITY_KEY: Record<string, string> = {
   'device/510k': 'k_number',
   'device/pma': 'pma_number',
   'device/classification': 'product_code',
+  'device/udi': 'public_device_record_key',
+  'device/ai-enabled': 'submission_number',
   'drug/drugsfda': 'application_number',
   'drug/orangebook': 'product_number',
   'transparency/crl': 'file_name',
+  'drug/purplebook': 'application_number',
+  'drug/rems': 'rems_id',
   'drug/shortages': 'package_ndc',
   'drug/enforcement': 'recall_number',
   'food/enforcement': 'recall_number',

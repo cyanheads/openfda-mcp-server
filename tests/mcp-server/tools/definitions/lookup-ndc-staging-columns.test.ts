@@ -542,7 +542,7 @@ describe('openfda_lookup_ndc staging — cross-entry clauses (#100)', DUCKDB_SUI
     const staging = notice.indexOf(
       `Staged 2 of 2 matched records on canvas table "${result.canvas_table}"`,
     );
-    const tie = notice.indexOf('openFDA matches each clause against the whole record');
+    const tie = notice.indexOf('Each clause is tested against the whole record');
     expect(staging).toBeGreaterThanOrEqual(0);
     expect(tie).toBeGreaterThan(staging);
     const sql = notice.match(/`(SELECT \* FROM [^`]+)`/)?.[1] ?? '';
@@ -556,7 +556,7 @@ describe('openfda_lookup_ndc staging — cross-entry clauses (#100)', DUCKDB_SUI
     DATASETS['drug/ndc'] = [];
     const { ctx } = await lookup({ search: TIED, stage: true });
 
-    expect(getEnrichment(ctx).notice).not.toContain('openFDA matches each clause');
+    expect(getEnrichment(ctx).notice).not.toContain('Each clause is tested');
   });
 });
 

@@ -650,7 +650,7 @@ describe('arrays holding one entry per record', () => {
   const NESTED_FILTER = `${OVER_PRODUCTS} ${INGREDIENT_TIE})`;
   const BOTH_FILTER = `${OVER_PRODUCTS} p->>'application_number' ILIKE '%210274%' AND ${INGREDIENT_TIE})`;
   const sentence = (fields: string, array: string, filter: string) =>
-    `openFDA matches each clause against the whole record, so the clauses on ${fields} can be met by different \`${array}\` entries. For one entry meeting them together, call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${filter}\`.`;
+    `Each clause is tested against the whole record, so the clauses on ${fields} can be met by different \`${array}\` entries. For one entry meeting them together, call again with stage: true and query the staged table, aliased t, in openfda_dataframe_query: \`WHERE ${filter}\`.`;
 
   // Characterization: what every caller that marks no array single-entry gets.
   describe('on an array holding many entries', () => {
@@ -748,7 +748,7 @@ describe('arrays holding one entry per record', () => {
           ONE_PRODUCT,
         ),
       ).toBe(
-        `openFDA matches each clause against the whole record, so the clauses on \`products.active_ingredients.name\` and \`products.active_ingredients.strength\` can be met by different \`products.active_ingredients\` entries. For one entry meeting them together, query the staged table in openfda_dataframe_query: \`SELECT * FROM spilled_ab12 t WHERE ${BOTH_FILTER}\`.`,
+        `Each clause is tested against the whole record, so the clauses on \`products.active_ingredients.name\` and \`products.active_ingredients.strength\` can be met by different \`products.active_ingredients\` entries. For one entry meeting them together, query the staged table in openfda_dataframe_query: \`SELECT * FROM spilled_ab12 t WHERE ${BOTH_FILTER}\`.`,
       );
     });
 
@@ -783,7 +783,7 @@ describe('arrayTieNotice', () => {
   const SEARCH = 'drug.active_ingredients.name:"Fluralaner" AND drug.route:"Oral"';
   const FILTER = `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.drug, '["json"]')) AS d) WHERE d->>'route' ILIKE '%Oral%' AND EXISTS (SELECT 1 FROM (SELECT unnest(from_json(d->'active_ingredients', '["json"]')) AS a) WHERE a->>'name' ILIKE '%Fluralaner%'))`;
   const LEAD =
-    'openFDA matches each clause against the whole record, so the clauses on `drug.active_ingredients.name` and `drug.route` can be met by different `drug` entries.';
+    'Each clause is tested against the whole record, so the clauses on `drug.active_ingredients.name` and `drug.route` can be met by different `drug` entries.';
 
   it('sends an inline page back to stage the search', () => {
     expect(arrayTieNotice(SEARCH, 3, ANIMAL, { kind: 'restage' })).toBe(
@@ -849,7 +849,7 @@ describe('arrayTieNotice', () => {
       ANIMAL,
       { kind: 'restage' },
     );
-    expect(notice?.match(/openFDA matches each clause/g)).toHaveLength(2);
+    expect(notice?.match(/Each clause is tested/g)).toHaveLength(2);
     expect(notice).toContain('different `drug` entries');
     expect(notice).toContain('different `reaction` entries');
   });
@@ -857,7 +857,7 @@ describe('arrayTieNotice', () => {
   it('prints no SQL where the clauses state nothing about one entry', () => {
     const search = 'drug.route:/or.*/ AND drug.dosage_form:/tab.*/';
     const lead =
-      'openFDA matches each clause against the whole record, so the clauses on `drug.route` and `drug.dosage_form` can be met by different `drug` entries.';
+      'Each clause is tested against the whole record, so the clauses on `drug.route` and `drug.dosage_form` can be met by different `drug` entries.';
     expect(arrayTieNotice(search, 3, ANIMAL, { kind: 'restage' })).toBe(
       `${lead} For one entry meeting them together, call again with stage: true and compare the \`drug\` entries in openfda_dataframe_query; this search gives no ready SQL condition.`,
     );
@@ -876,7 +876,7 @@ describe('arrayTieNotice', () => {
       const search = 'submissions.submission_type:ORIG AND submissions.submission_status:/A.*/';
       const filter = `EXISTS (SELECT 1 FROM (SELECT unnest(from_json(t.submissions, '["json"]')) AS s) WHERE s->>'submission_type' ILIKE '%ORIG%')`;
       const lead =
-        'openFDA matches each clause against the whole record, so the clauses on `submissions.submission_type` and `submissions.submission_status` can be met by different `submissions` entries. For one entry meeting them together,';
+        'Each clause is tested against the whole record, so the clauses on `submissions.submission_type` and `submissions.submission_status` can be met by different `submissions` entries. For one entry meeting them together,';
       const rest =
         ' That condition leaves out `submissions.submission_status:/A.*/`, which it cannot state, so compare it separately.';
       const on = (route: Parameters<typeof arrayTieNotice>[3]) =>
@@ -1090,7 +1090,7 @@ describe('arrayTieNotice', () => {
   it('says an excluded group is wider than one entry, and prints no SQL for it', () => {
     const search = 'serious_ae:"true" AND NOT (drug.route:"Oral" AND drug.dosage_form:"Tablet")';
     const lead =
-      'openFDA matches each clause against the whole record, so the excluded group on `drug.route` and `drug.dosage_form` can also drop records where different `drug` entries meet them. To drop only records where one entry meets them together, leave that group out of search,';
+      'Each clause is tested against the whole record, so the excluded group on `drug.route` and `drug.dosage_form` can also drop records where different `drug` entries meet them. To drop only records where one entry meets them together, leave that group out of search,';
     expect(arrayTieNotice(search, 3, ANIMAL, { kind: 'restage' })).toBe(
       `${lead} call again with stage: true and compare the \`drug\` entries in openfda_dataframe_query.`,
     );

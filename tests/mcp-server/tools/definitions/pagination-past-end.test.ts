@@ -268,6 +268,7 @@ const CURSOR_TOOLS: ReadonlyArray<readonly [AnyToolDefinition, Record<string, un
   [searchDeviceClearancesTool, { pathway: '510k' }],
   [searchDeviceClearancesTool, { pathway: 'pma' }],
   [searchDeviceClearancesTool, { pathway: 'classification' }],
+  [searchDeviceClearancesTool, { pathway: 'udi' }],
   [lookupNdcTool, { search: 'aspirin' }],
   [lookupNdcTool, { search: 'aspirin', dataset: 'nsde' }],
   [searchDrugApprovalsTool, {}],
@@ -282,8 +283,15 @@ it('CURSOR_TOOLS has a row for exactly the tools that take cursor (#116)', () =>
   );
 });
 
+/** Datasets read from files FDA publishes: `skip` reaches every record, so no page carries a cursor. */
+const FILE_DATASETS = [
+  'openfda_search_device_clearances pathway=ai_enabled',
+  'openfda_search_drug_approvals dataset=purplebook',
+  'openfda_search_drug_approvals dataset=rems',
+];
+
 it('CURSOR_TOOLS has a row for every value of each selector a cursor tool takes (#116)', () => {
-  expect(missingSelectorRows('cursor', CURSOR_TOOLS)).toEqual([]);
+  expect(missingSelectorRows('cursor', CURSOR_TOOLS)).toEqual(FILE_DATASETS);
 });
 
 interface CursorPage extends SearchStructured {

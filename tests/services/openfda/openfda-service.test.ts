@@ -421,7 +421,7 @@ describe('OpenFdaService', () => {
       expect(err.message).toMatch(/pagination limit reached/i);
     });
 
-    // The retry ladder honors `data.retryAfter`, so the rate-limit error keeps it.
+    // The retry ladder honors `data.retryAfter`, so the rate-limit error keeps it, in whole seconds.
     it('carries openFDA’s Retry-After on the rate-limit error', async () => {
       mockFetch.mockResolvedValue({
         ...mockResponse(429, { error: { message: 'Too many requests' } }),
@@ -429,7 +429,7 @@ describe('OpenFdaService', () => {
       });
 
       const err = (await service.query('drug/event', {}, ctx).catch((e: unknown) => e)) as McpError;
-      expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: '30' });
+      expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: 30 });
     });
 
     it('throws McpError on 429', async () => {

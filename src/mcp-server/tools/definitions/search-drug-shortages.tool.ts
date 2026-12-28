@@ -19,14 +19,18 @@ import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cu
 import {
   fieldSelection,
   fieldsDescription,
-  optionalSortExpression,
   pageLimit,
   pageMetaOutput,
   searchNoticeField,
   skipInput,
   sortDescription,
+  sortExpression,
 } from '@/mcp-server/tools/schema-utils.js';
-import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import {
+  optionalSearchInput,
+  SEARCH_ALIASES,
+  SEARCH_SYNTAX_NOTE,
+} from '@/mcp-server/tools/search-expression.js';
 import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
   canvasIdInput,
@@ -91,14 +95,15 @@ const DRUG_SHORTAGES_CANVAS_SCHEMA: ColumnSchema[] = [
 export const searchDrugShortagesTool = tool('openfda_search_drug_shortages', {
   description: `Search FDA drug shortage records. Returns per-package shortage status, availability, therapeutic category, dosage form, manufacturer, and dates. Use to check whether a drug is currently in shortage, find all oncology drugs with supply issues, or retrieve the openfda block (brand_name, product_ndc, rxcui) to chain into openfda_get_drug_label or openfda_lookup_ndc.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
+  inputAliases: SEARCH_ALIASES,
 
   input: z.object({
     search: optionalSearchInput('openfda_search_drug_shortages').describe(
       `openFDA search query, e.g. status:"Current", therapeutic_category:"Oncology", generic_name:"carboplatin", company_name:"pfizer", update_date:[2026-01-01 TO 2026-12-31]. Dates on initial_posting_date, update_date, discontinued_date, and change_date are stored MM/DD/YYYY and written YYYY-MM-DD; one written YYYYMMDD, M/D/YYYY, or YYYY-M-D is rewritten, and a year or month alone means all of it. Omit to browse newest first. ${SEARCH_SYNTAX_NOTE} Call openfda_describe_fields({ endpoint: "drug/shortages" }) for the complete field list.`,
     ),
-    sort: optionalSortExpression('openfda_search_drug_shortages').describe(
-      sortDescription({ newest: NEWEST_FIRST }),
-    ),
+    sort: sortExpression()
+      .optional()
+      .describe(sortDescription({ newest: NEWEST_FIRST })),
     limit: pageLimit('drug/shortages', 'Records per page.'),
     skip: skipInput,
     cursor: cursorInput,

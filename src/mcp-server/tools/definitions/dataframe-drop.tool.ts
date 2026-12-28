@@ -53,7 +53,7 @@ const dataframeDropDefinition = tool('openfda_dataframe_drop', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The canvas_id does not correspond to an active canvas session.',
       recovery:
-        'The canvas expired or never existed, so its tables are already gone; no drop is needed.',
+        'The canvas expired, was closed to make room for another, or never existed, so its tables are gone; no drop is needed.',
     },
     {
       reason: 'missing_table',

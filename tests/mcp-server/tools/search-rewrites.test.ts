@@ -22,6 +22,10 @@ import { linearTiming } from '../../helpers/cpu-timing.js';
 
 const ctx = createMockContext({ errors: [malformedSearchError] });
 
+/** The notice on an `and` sent both ways (#178): the fields, then the search read as AND only and with names only. */
+const BOTH_READINGS =
+  /^Read `and` in (.+?) both as AND between values and as part of a name\. For AND only, write `([^`]+)`; for names only, `([^`]+)`\./;
+
 /** What the pipeline sends for `search`, checked to be a fixed point of it. */
 function sent(search: string, endpoint = 'food/enforcement'): string {
   const once = prepareSearch(endpoint, search, ctx).search;
@@ -417,24 +421,451 @@ describe('settled multi-word values in a field group (#172)', () => {
     },
   );
 
-  it('quotes lowercase and runs on every cataloged storesAnd field with a settled letter case', () => {
-    let checked = 0;
+  it('reads lowercase and as part of a name on every storesAnd field but the five that list values', () => {
+    const names: string[] = [];
+    const joining: string[] = [];
     for (const endpoint of getCatalogedEndpoints()) {
       for (const field of (getFieldGroups(endpoint) ?? []).flatMap((group) => group.fields)) {
         for (const form of [field.path, `${field.path}.exact`]) {
           const entry = caseSensitiveField(endpoint, form);
           if (!entry?.storesAnd || !entry.storedCase) continue;
-          checked += 1;
-          expect(sent(`${form}:(alpha and beta)`, endpoint), `${endpoint} ${form}`).toBe(
-            `${form}:("ALPHA AND BETA")`,
-          );
-          expect(sent(`${form}:(alpha and beta or gamma)`, endpoint), `${endpoint} ${form}`).toBe(
-            `${form}:("ALPHA AND BETA" OR GAMMA)`,
+          const two = prepareSearch(endpoint, `${form}:(alpha and beta)`, ctx);
+          const mixed = `${form}:(alpha and beta or gamma)`;
+          if (two.search === `${form}:("ALPHA AND BETA")`) {
+            names.push(`${endpoint} ${form}`);
+            expect(two.searchNotice, form).toBeUndefined();
+            expect(sent(mixed, endpoint), form).toBe(`${form}:("ALPHA AND BETA" OR GAMMA)`);
+            continue;
+          }
+          joining.push(`${endpoint} ${form}`);
+          expect(two.search).toBe(`${form}:("ALPHA AND BETA" OR (ALPHA AND BETA))`);
+          expect(two.searchNotice, form).toBeDefined();
+          expect(sent(mixed, endpoint), form).toBe(
+            `${form}:(("ALPHA AND BETA" OR (ALPHA AND BETA)) OR GAMMA)`,
           );
         }
       }
     }
-    expect(checked).toBe(16);
+    // `availability` on drug/shortages, the twelfth name field, lists its values instead of a case.
+    expect(names).toHaveLength(11);
+    expect(joining).toEqual([
+      'drug/event patient.drug.activesubstance.activesubstancename.exact',
+      'drug/event patient.drug.openfda.brand_name.exact',
+      'drug/event patient.drug.openfda.generic_name.exact',
+      'drug/ndc active_ingredients.name.exact',
+      'food/event reactions.exact',
+    ]);
+  });
+});
+
+/*
+ * #178 — five fields hold several values per record and store names with `AND` in
+ * them, so `and` between two names can mean either. The search sends both readings,
+ * and the notice writes each alone. Totals are api.fda.gov's on 2026-12-28.
+ */
+describe('lowercase and between two names on a field that lists several values (#178)', () => {
+  const G = 'patient.drug.openfda.generic_name.exact';
+  const B = 'patient.drug.openfda.brand_name.exact';
+  const R = 'reactions.exact';
+
+  /** What `search` sends, and the two searches its notice offers, each checked to go out as it stands with nothing to say. */
+  const read = (endpoint: string, search: string) => {
+    const { search: both, searchNotice: notice = '' } = prepareSearch(endpoint, search, ctx);
+    const [, fields, andOnly, namesOnly] = BOTH_READINGS.exec(notice) ?? [];
+    for (const query of [both, andOnly, namesOnly]) {
+      if (query === undefined) continue;
+      expect(prepareSearch(endpoint, query, ctx)).toEqual({ search: query });
+    }
+    return { andOnly, both, fields, namesOnly, notice };
+  };
+
+  it.each([
+    // As sent, joined, and as one name: 116,184, 0, and 116,184.
+    ['drug/event', G, 'sacubitril and valsartan', '(SACUBITRIL AND VALSARTAN)'],
+    // 20,928, 20,928, and 0; then 34,515, 24,350, and 10,270.
+    ['drug/event', G, 'metformin and glipizide', '(METFORMIN AND GLIPIZIDE)'],
+    ['drug/event', G, 'Metformin And Glipizide', '(METFORMIN AND GLIPIZIDE)'],
+    ['drug/event', G, 'METFORMIN and GLIPIZIDE', '(METFORMIN AND GLIPIZIDE)'],
+    ['drug/event', G, 'lisinopril and hydrochlorothiazide', '(LISINOPRIL AND HYDROCHLOROTHIAZIDE)'],
+    // 61,104, 84,600, 7,477, and 361, none of them stored as one name.
+    ['drug/event', B, 'humira and enbrel', '(HUMIRA AND ENBREL)'],
+    [
+      'drug/event',
+      'patient.drug.activesubstance.activesubstancename.exact',
+      'adalimumab and methotrexate',
+      '(ADALIMUMAB AND METHOTREXATE)',
+    ],
+    ['food/event', R, 'nausea and vomiting', '(NAUSEA AND VOMITING)'],
+    [
+      'drug/ndc',
+      'active_ingredients.name.exact',
+      'acetaminophen and caffeine',
+      '(ACETAMINOPHEN AND CAFFEINE)',
+    ],
+    // Each value of several words is one: 109,933, 12,274, and 98,643; then 4,062, 4,062, and 0.
+    [
+      'drug/event',
+      G,
+      'oxycodone hydrochloride and acetaminophen',
+      '("OXYCODONE HYDROCHLORIDE" AND ACETAMINOPHEN)',
+    ],
+    ['food/event', R, 'abdominal pain and vomiting', '("ABDOMINAL PAIN" AND VOMITING)'],
+    // A comma belongs to the word before it: 21,133, all of them as one name.
+    [
+      'drug/event',
+      G,
+      'acetaminophen, aspirin, and caffeine',
+      '("ACETAMINOPHEN, ASPIRIN," AND CAFFEINE)',
+    ],
+    // A hyphenated word is quoted with the other words of its value, or on its own.
+    ['food/event', R, 'non-cardiac chest pain and nausea', '("NON-CARDIAC CHEST PAIN" AND NAUSEA)'],
+    ['drug/event', G, 'co-trimoxazole and glipizide', '("CO-TRIMOXAZOLE" AND GLIPIZIDE)'],
+    // Three names are one name or three values: 3,897, 3,897, and 0.
+    [
+      'drug/event',
+      G,
+      'metformin and glipizide and aspirin',
+      '(METFORMIN AND GLIPIZIDE AND ASPIRIN)',
+    ],
+  ])('%s sends %s:(%s) as one name or %s', (endpoint, path, words, group) => {
+    const name = `"${words.toUpperCase()}"`;
+    const { both, notice } = read(endpoint, `${path}:(${words})`);
+    expect(both).toBe(`${path}:(${name} OR ${group})`);
+    expect(notice).toBe(
+      `Read \`and\` in \`${path}\` both as AND between values and as part of a name. For AND only, write \`${path}:${group}\`; for names only, \`${path}:${name}\`.`,
+    );
+  });
+
+  // Each search typed, sent, with `and` as AND only, and with names only.
+  it.each([
+    // An escaped term where a value holds a wildcard, in both readings: 2,295.
+    [
+      '(metformin hydro* and glipizide)',
+      '(METFORMIN\\ HYDRO*\\ AND\\ GLIPIZIDE OR (METFORMIN\\ HYDRO* AND GLIPIZIDE))',
+      '(METFORMIN\\ HYDRO* AND GLIPIZIDE)',
+      '(METFORMIN\\ HYDRO*\\ AND\\ GLIPIZIDE)',
+    ],
+    [
+      '(metform* and glipizide)',
+      '(METFORM*\\ AND\\ GLIPIZIDE OR (METFORM* AND GLIPIZIDE))',
+      '(METFORM* AND GLIPIZIDE)',
+      '(METFORM*\\ AND\\ GLIPIZIDE)',
+    ],
+    // Beside another operand the pair has parentheses of its own: 559,043.
+    [
+      '(metformin and glipizide or aspirin)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) OR ASPIRIN)',
+      '((METFORMIN AND GLIPIZIDE) OR ASPIRIN)',
+      '("METFORMIN AND GLIPIZIDE" OR ASPIRIN)',
+    ],
+    [
+      '(aspirin OR metformin and glipizide)',
+      '(ASPIRIN OR ("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)))',
+      '(ASPIRIN OR (METFORMIN AND GLIPIZIDE))',
+      '(ASPIRIN OR "METFORMIN AND GLIPIZIDE")',
+    ],
+    [
+      '(metformin and glipizide "aspirin")',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) "ASPIRIN")',
+      '((METFORMIN AND GLIPIZIDE) "ASPIRIN")',
+      '("METFORMIN AND GLIPIZIDE" "ASPIRIN")',
+    ],
+    // Several names in one group, each both ways.
+    [
+      '(metformin and glipizide or aspirin and caffeine)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) OR ("ASPIRIN AND CAFFEINE" OR (ASPIRIN AND CAFFEINE)))',
+      '((METFORMIN AND GLIPIZIDE) OR (ASPIRIN AND CAFFEINE))',
+      '("METFORMIN AND GLIPIZIDE" OR "ASPIRIN AND CAFFEINE")',
+    ],
+    // Only the `and` between two unquoted names has two readings: 3,897.
+    [
+      '("metformin" and glipizide and aspirin)',
+      '("METFORMIN" AND ("GLIPIZIDE AND ASPIRIN" OR (GLIPIZIDE AND ASPIRIN)))',
+      '("METFORMIN" AND (GLIPIZIDE AND ASPIRIN))',
+      '("METFORMIN" AND "GLIPIZIDE AND ASPIRIN")',
+    ],
+    [
+      '(metformin and glipizide and not aspirin)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND NOT ASPIRIN)',
+      '((METFORMIN AND GLIPIZIDE) AND NOT ASPIRIN)',
+      '("METFORMIN AND GLIPIZIDE" AND NOT ASPIRIN)',
+    ],
+    [
+      '(metformin and glipizide and -aspirin)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND -ASPIRIN)',
+      '((METFORMIN AND GLIPIZIDE) AND -ASPIRIN)',
+      '("METFORMIN AND GLIPIZIDE" AND -ASPIRIN)',
+    ],
+    [
+      '(metformin and glipizide and serious:1)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND serious:1)',
+      '((METFORMIN AND GLIPIZIDE) AND serious:1)',
+      '("METFORMIN AND GLIPIZIDE" AND serious:1)',
+    ],
+    [
+      '(metformin and glipizide and _exists_:serious)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND _exists_:serious)',
+      '((METFORMIN AND GLIPIZIDE) AND _exists_:serious)',
+      '("METFORMIN AND GLIPIZIDE" AND _exists_:serious)',
+    ],
+    [
+      '(metformin and glipizide and [A TO B])',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND [A TO B])',
+      '((METFORMIN AND GLIPIZIDE) AND [A TO B])',
+      '("METFORMIN AND GLIPIZIDE" AND [A TO B])',
+    ],
+    // An `AND` in capitals is an operator, whatever the `and` beside it is.
+    [
+      '(metformin and glipizide AND aspirin)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND ASPIRIN)',
+      '((METFORMIN AND GLIPIZIDE) AND ASPIRIN)',
+      '("METFORMIN AND GLIPIZIDE" AND ASPIRIN)',
+    ],
+    // A sign or `NOT` before a name covers it both ways, as it does before the group.
+    [
+      '(NOT metformin hydrochloride and glipizide)',
+      '(NOT ("METFORMIN HYDROCHLORIDE AND GLIPIZIDE" OR ("METFORMIN HYDROCHLORIDE" AND GLIPIZIDE)))',
+      '(NOT ("METFORMIN HYDROCHLORIDE" AND GLIPIZIDE))',
+      '(NOT "METFORMIN HYDROCHLORIDE AND GLIPIZIDE")',
+    ],
+    [
+      '(-metformin and glipizide)',
+      '(-("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)))',
+      '(-(METFORMIN AND GLIPIZIDE))',
+      '(-"METFORMIN AND GLIPIZIDE")',
+    ],
+    // 539,747, where `(ASPIRIN AND NOT AMOXICILLIN AND "CLAVULANATE POTASSIUM")` is 0.
+    [
+      '(aspirin and not amoxicillin and clavulanate potassium)',
+      '(ASPIRIN AND NOT ("AMOXICILLIN AND CLAVULANATE POTASSIUM" OR (AMOXICILLIN AND "CLAVULANATE POTASSIUM")))',
+      '(ASPIRIN AND NOT (AMOXICILLIN AND "CLAVULANATE POTASSIUM"))',
+      '(ASPIRIN AND NOT "AMOXICILLIN AND CLAVULANATE POTASSIUM")',
+    ],
+    // `not` before a hyphenated word is an operator, as it is with no `and` after it.
+    [
+      '(aspirin and not co-trimoxazole and glipizide)',
+      '(ASPIRIN AND NOT ("CO-TRIMOXAZOLE AND GLIPIZIDE" OR ("CO-TRIMOXAZOLE" AND GLIPIZIDE)))',
+      '(ASPIRIN AND NOT ("CO-TRIMOXAZOLE" AND GLIPIZIDE))',
+      '(ASPIRIN AND NOT "CO-TRIMOXAZOLE AND GLIPIZIDE")',
+    ],
+    [
+      '(not co-trimoxazole and glip*)',
+      '(NOT (CO-TRIMOXAZOLE\\ AND\\ GLIP* OR ("CO-TRIMOXAZOLE" AND GLIP*)))',
+      '(NOT ("CO-TRIMOXAZOLE" AND GLIP*))',
+      '(NOT CO-TRIMOXAZOLE\\ AND\\ GLIP*)',
+    ],
+    // Spaces inside the parentheses go with them.
+    [
+      '( metformin  and glipizide )',
+      '( "METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE) )',
+      '( METFORMIN AND GLIPIZIDE )',
+      '"METFORMIN AND GLIPIZIDE"',
+    ],
+    // A group inside a group, at either end and at each depth.
+    [
+      '((metformin and glipizide) and aspirin)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND ASPIRIN)',
+      '((METFORMIN AND GLIPIZIDE) AND ASPIRIN)',
+      '("METFORMIN AND GLIPIZIDE" AND ASPIRIN)',
+    ],
+    [
+      '(aspirin and (metformin and (glipizide and insulin lispro)))',
+      '(ASPIRIN AND (METFORMIN AND ("GLIPIZIDE AND INSULIN LISPRO" OR (GLIPIZIDE AND "INSULIN LISPRO"))))',
+      '(ASPIRIN AND (METFORMIN AND (GLIPIZIDE AND "INSULIN LISPRO")))',
+      '(ASPIRIN AND (METFORMIN AND "GLIPIZIDE AND INSULIN LISPRO"))',
+    ],
+  ])('sends G:%s as G:%s', (typed, group, values, name) => {
+    const { andOnly, both, namesOnly } = read('drug/event', `${G}:${typed}`);
+    expect(both).toBe(`${G}:${group}`);
+    expect(andOnly).toBe(`${G}:${values}`);
+    expect(namesOnly).toBe(`${G}:${name}`);
+  });
+
+  it.each([
+    [
+      `NOT ${G}:(metformin and glipizide)`,
+      `NOT ${G}:("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE))`,
+      `NOT ${G}:(METFORMIN AND GLIPIZIDE)`,
+      `NOT ${G}:"METFORMIN AND GLIPIZIDE"`,
+    ],
+    [
+      `serious:1 -${G}:(metformin and glipizide)`,
+      `serious:1 -${G}:("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE))`,
+      `serious:1 -${G}:(METFORMIN AND GLIPIZIDE)`,
+      `serious:1 -${G}:"METFORMIN AND GLIPIZIDE"`,
+    ],
+    [
+      `${G}:(metformin and glipizide) and serious:1`,
+      `${G}:("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND serious:1`,
+      `${G}:(METFORMIN AND GLIPIZIDE) AND serious:1`,
+      `${G}:"METFORMIN AND GLIPIZIDE" AND serious:1`,
+    ],
+    [
+      `serious:1 AND (${G}:(metformin and glipizide) OR ${G}:("ASPIRIN"))`,
+      `serious:1 AND (${G}:("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) OR ${G}:("ASPIRIN"))`,
+      `serious:1 AND (${G}:(METFORMIN AND GLIPIZIDE) OR ${G}:("ASPIRIN"))`,
+      `serious:1 AND (${G}:"METFORMIN AND GLIPIZIDE" OR ${G}:("ASPIRIN"))`,
+    ],
+  ])('writes the rest of the query around the name: %s', (search, both, andOnly, namesOnly) => {
+    expect(read('drug/event', search)).toMatchObject({ andOnly, both, namesOnly });
+  });
+
+  it('names each field once, and reads every name of the search one way in each form', () => {
+    expect(
+      read('drug/event', `${B}:(humira and enbrel) AND ${G}:(a and b or c and d)`),
+    ).toMatchObject({
+      andOnly: `${B}:(HUMIRA AND ENBREL) AND ${G}:((A AND B) OR (C AND D))`,
+      fields: `\`${B}\` and \`${G}\``,
+      namesOnly: `${B}:"HUMIRA AND ENBREL" AND ${G}:("A AND B" OR "C AND D")`,
+    });
+  });
+
+  it('leaves out of the notice a field where and is part of a name either way', () => {
+    const country = 'primarysource.reportercountry.exact:(trinidad and tobago)';
+    const { both, fields } = read('drug/event', `${G}:(metformin and glipizide) AND ${country}`);
+    expect(both).toContain('primarysource.reportercountry.exact:("TRINIDAD AND TOBAGO")');
+    expect(fields).toBe(`\`${G}\``);
+  });
+
+  it.each([
+    ['a quoted value before', '("metformin" and glipizide)', '("METFORMIN" AND GLIPIZIDE)'],
+    ['a quoted value after', '(metformin and "glipizide")', '(METFORMIN AND "GLIPIZIDE")'],
+    ['a range', '([A TO B] and glipizide)', '([A TO B] AND GLIPIZIDE)'],
+    ['a regular expression', '(/MET.*/ and glipizide)', '(/MET.*/ AND GLIPIZIDE)'],
+    ['a clause of its own', '(serious:1 and metformin)', '(serious:1 AND METFORMIN)'],
+    ['an existence clause', '(metformin and _exists_:serious)', '(METFORMIN AND _exists_:serious)'],
+    [
+      'a group',
+      '(aspirin and ("metformin" OR "glipizide"))',
+      '(ASPIRIN AND ("METFORMIN" OR "GLIPIZIDE"))',
+    ],
+    ['an excluded value', '(metformin and -glipizide)', '(METFORMIN AND -GLIPIZIDE)'],
+    ['a not', '(metformin and not glipizide)', '(METFORMIN AND NOT GLIPIZIDE)'],
+    ['an uppercase AND', '(metformin AND glipizide)', '(METFORMIN AND GLIPIZIDE)'],
+    ['the one name', '"metformin and glipizide"', '"METFORMIN AND GLIPIZIDE"'],
+  ])('says nothing beside %s, where and has one reading: G:%s', (_name, typed, group) => {
+    const { both, notice } = read('drug/event', `${G}:${typed}`);
+    expect(both).toBe(`${G}:${group}`);
+    expect(notice).toBe('');
+  });
+
+  /*
+   * Operators the caller mixed, and words the group splits, keep their own notice,
+   * whose forms hold the name both ways.
+   */
+  it.each([
+    [
+      '(metformin and glipizide or aspirin AND caffeine)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) OR ASPIRIN AND CAFFEINE)',
+      '("METFORMIN AND GLIPIZIDE" OR ASPIRIN AND CAFFEINE)',
+      'AND and OR have no precedence: here `ASPIRIN` and `CAFFEINE` are required, and `("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE))` is ignored. ',
+    ],
+    [
+      '(oxycodone hydrochloride and acetaminophen or aspirin tablets)',
+      '(("OXYCODONE HYDROCHLORIDE AND ACETAMINOPHEN" OR ("OXYCODONE HYDROCHLORIDE" AND ACETAMINOPHEN)) OR ASPIRIN TABLETS)',
+      '("OXYCODONE HYDROCHLORIDE AND ACETAMINOPHEN" OR "ASPIRIN TABLETS")',
+      'The search splits `ASPIRIN TABLETS` into separate values beside an operator ',
+    ],
+  ])('stands before the notice on the rest of the group: G:%s', (typed, group, names, other) => {
+    const { search, searchNotice = '' } = prepareSearch('drug/event', `${G}:${typed}`, ctx);
+    expect(search).toBe(`${G}:${group}`);
+    const [own = '', , , namesOnly] = BOTH_READINGS.exec(searchNotice) ?? [];
+    expect(namesOnly).toBe(`${G}:${names}`);
+    const rest = searchNotice.slice(own.length + 1);
+    expect(rest.slice(0, other.length)).toBe(other);
+    // Sent again, the search says only the rest, and each form offered there says nothing.
+    expect(prepareSearch('drug/event', search, ctx)).toEqual({ search, searchNotice: rest });
+    const forms = [...rest.matchAll(/`(patient\.[^`]+:[^`]+)`/g)].map(([, form]) => form as string);
+    expect(forms.length).toBeGreaterThan(0);
+    for (const form of forms) {
+      expect(prepareSearch('drug/event', form, ctx)).toEqual({ search: form });
+    }
+  });
+
+  // In URL form, with the `+` on both sides of the word or on one.
+  it.each([
+    [`${G}:(metformin+and+glipizide)`, `${G}:(metformin and glipizide)`],
+    [`${G}:metformin+and+glipizide`, `${G}:(metformin and glipizide)`],
+    [`${G}:(metformin+and glipizide)`, `${G}:(metformin and glipizide)`],
+    [`${G}:(metformin and+glipizide)`, `${G}:(metformin and glipizide)`],
+    [
+      `${G}:(oxycodone+hydrochloride+and+acetaminophen)`,
+      `${G}:(oxycodone hydrochloride and acetaminophen)`,
+    ],
+    [`${G}:(acetaminophen,+aspirin,+and+caffeine)`, `${G}:(acetaminophen, aspirin, and caffeine)`],
+    [`${G}:(metformin+hydro*+and+glipizide)`, `${G}:(metformin hydro* and glipizide)`],
+    [`${G}:(metformin+and+glipizide+and+aspirin)`, `${G}:(metformin and glipizide and aspirin)`],
+    [`${G}:(metformin+and+glipizide+or+aspirin)`, `${G}:(metformin and glipizide or aspirin)`],
+    [`${G}:metformin+and+glipizide+or+aspirin`, `${G}:(metformin and glipizide or aspirin)`],
+    [`${G}:(aspirin or metformin+and+glipizide)`, `${G}:(aspirin or metformin and glipizide)`],
+    [`${G}:(aspirin+or+metformin+and+glipizide)`, `${G}:(aspirin or metformin and glipizide)`],
+    [
+      `${G}:("aspirin"+and+metformin+and+glipizide)`,
+      `${G}:("aspirin" and metformin and glipizide)`,
+    ],
+    [`${G}:(metformin+and+glipizide+and+-aspirin)`, `${G}:(metformin and glipizide and -aspirin)`],
+    [`${G}:(aspirin+or+-metformin+and+glipizide)`, `${G}:(aspirin or -metformin and glipizide)`],
+    [`${G}:(-metformin+and+glipizide)`, `${G}:(-metformin and glipizide)`],
+    [
+      `${G}:(aspirin AND NOT metformin+and+glipizide)`,
+      `${G}:(aspirin AND NOT metformin and glipizide)`,
+    ],
+    [
+      `${G}:(aspirin+and+not+metformin+and+glipizide)`,
+      `${G}:(aspirin and not metformin and glipizide)`,
+    ],
+    [`${G}:(metformin+and+-glipizide)`, `${G}:(metformin and -glipizide)`],
+    [`${G}:(metformin+and+not+glipizide)`, `${G}:(metformin and not glipizide)`],
+    [`${G}:(not+metformin+and+glipizide)`, `${G}:(not metformin and glipizide)`],
+    [`${G}:(a/b+and+c-d)`, `${G}:(a/b and c-d)`],
+    [`${G}:(a+and+b+or+c+and+d)+and+serious:1`, `${G}:(a and b or c and d) and serious:1`],
+    [`NOT ${G}:metformin+and+glipizide`, `NOT ${G}:(metformin and glipizide)`],
+  ])('reads %s as %s, notice included', (plus, spaced) => {
+    expect(prepareSearch('drug/event', plus, ctx)).toEqual(
+      prepareSearch('drug/event', spaced, ctx),
+    );
+  });
+
+  // A `+` also shows where a name ends, which spaces do not.
+  it.each([
+    [
+      '(aspirin metformin+and+glipizide)',
+      '(ASPIRIN ("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)))',
+    ],
+    [
+      '(metformin+and+glipizide+and aspirin)',
+      '(("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND ASPIRIN)',
+    ],
+    [
+      '(-metformin+and+glipizide "aspirin")',
+      '(-("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) "ASPIRIN")',
+    ],
+    [
+      'metformin+and+glipizide+and serious:1',
+      '("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND serious:1',
+    ],
+    // A slash that joins no hyphenated or slashed term is escaped, or it would open a regular expression.
+    ['(a.b/c+and+d)', '(A.B\\/C\\ AND\\ D OR (A.B\\/C AND D))'],
+    ['(a/b*+and+d)', '(A\\/B*\\ AND\\ D OR (A\\/B* AND D))'],
+  ])('keeps the name a + marks: G:%s is sent as G:%s', (typed, group) => {
+    expect(read('drug/event', `${G}:${typed}`).both).toBe(`${G}:${group}`);
+  });
+
+  it.each([
+    // Searched by word: 27,359. Letter case left open: the word stays, with its own notice.
+    [
+      'drug/event',
+      'patient.drug.openfda.generic_name:(metformin and glipizide)',
+      '(metformin AND glipizide)',
+    ],
+    ['drug/ndc', 'generic_name.exact:(metformin and glipizide)', '(metformin and glipizide)'],
+    // A few brands are stored in mixed case, so one typed that way goes as typed.
+    ['drug/drugsfda', 'products.brand_name.exact:(Tylenol and Codeine)', '(Tylenol and Codeine)'],
+    ['drug/drugsfda', 'products.brand_name.exact:(tylenol and codeine)', '("TYLENOL AND CODEINE")'],
+  ])('leaves other fields as they were: %s %s', (endpoint, search, group) => {
+    const once = sent(search, endpoint);
+    expect(once).toBe(`${search.slice(0, search.indexOf('('))}${group}`);
+    expect(prepareSearch(endpoint, search, ctx).searchNotice ?? '').not.toContain('Read `and`');
   });
 });
 
@@ -777,6 +1208,7 @@ describe('a + beside and, or, not, or to on a field matched only as stored (#168
     ['drug/drugsfda', 'sponsor_name'],
     ['drug/orangebook', 'products.brand_name.exact'],
     ['drug/shortages', 'status'],
+    ['food/event', 'reactions.exact'],
   ])('settles in one pass over sequences of tokens joined by +: %s %s', (endpoint, path) => {
     const moved: string[] = [];
     let ran = 0;
@@ -984,7 +1416,7 @@ describe('a value with no letter or digit', () => {
     const none = rejection('food/enforcement', 'reason_for_recall:"..."');
     expect(none?.data).toMatchObject({ reason: 'malformed_search' });
     expect(none?.message).toBe(
-      'reason_for_recall holds "...", a value with no letter or digit. openFDA searches this field by word, so the value matches nothing, and openFDA can drop the clause and answer without it. To fix it, remove the clause, search for a word, or write reason_for_recall:* for any value.',
+      'reason_for_recall holds "...", a value with no letter or digit. This field is searched by word, so the value matches nothing, and the search can run without the clause. To fix it, remove the clause, search for a word, or write reason_for_recall:* for any value.',
     );
   });
 
@@ -1082,6 +1514,21 @@ describe('the pipeline is idempotent', () => {
     ')',
     '"pfizer"',
   ];
+  /** `reactions.exact` on food/event joins its values at `and` (#178). */
+  const JOINED_TOKENS = [
+    'and',
+    'not',
+    'AND',
+    'or',
+    '-pain',
+    'nausea',
+    'vomit*',
+    'non-cardiac',
+    '"chills"',
+    'reactions.exact:(',
+    '(',
+    ')',
+  ];
   const STORED_VALUES_TOKENS = [
     'to',
     'be',
@@ -1094,12 +1541,14 @@ describe('the pipeline is idempotent', () => {
     ')',
   ];
 
+  // Synchronous throughout: a time limit could not stop it and would only measure how busy the machine is.
   it.each([
     ['drug/event', TOKENS],
     ['device/510k', CASED_TOKENS],
     ['drug/drugsfda', STORES_AND_TOKENS],
     ['drug/shortages', STORED_VALUES_TOKENS],
-  ])('over every sequence of four boundary tokens on %s', (endpoint, tokens) => {
+    ['food/event', JOINED_TOKENS],
+  ])('over every sequence of four boundary tokens on %s', { timeout: 0 }, (endpoint, tokens) => {
     const moved: string[] = [];
     const run = (search: string) => {
       try {
@@ -1120,6 +1569,77 @@ describe('the pipeline is idempotent', () => {
       if (once !== undefined && run(once) !== once) moved.push(`${parts.join(' ')} → ${once}`);
     }
     expect(moved).toEqual([]);
+  });
+
+  /*
+   * The same for the two queries a notice on `and` offers (#178), over every sequence of
+   * five tokens inside one group: each goes out unchanged, and neither they nor the query
+   * as sent are read two ways again.
+   */
+  it('over both one-reading queries of every group of five tokens on food/event', {
+    timeout: 0,
+  }, () => {
+    const tokens = ['and', 'not', 'or', '-pain', 'nausea', 'vomit*', 'non-cardiac'];
+    const say = (search: string) => {
+      try {
+        return prepareSearch('food/event', search, ctx);
+      } catch {
+        return;
+      }
+    };
+    const failed: string[] = [];
+    let offered = 0;
+    for (let n = 0; n < tokens.length ** 5; n += 1) {
+      const parts: string[] = [];
+      for (let i = 0, rest = n; i < 5; i += 1, rest = Math.floor(rest / tokens.length)) {
+        parts.push(tokens[rest % tokens.length] as string);
+      }
+      if (!parts.includes('and')) continue;
+      const search = `reactions.exact:(${parts.join(' ')})`;
+      const once = say(search);
+      const forms = BOTH_READINGS.exec(once?.searchNotice ?? '')?.slice(2);
+      if (!once || !forms) continue;
+      offered += 1;
+      for (const query of [once.search, ...forms]) {
+        const again = say(query);
+        if (again?.search !== query || again.searchNotice?.includes('Read `and`')) {
+          failed.push(`${search} → ${query} → ${again?.search}`);
+        }
+      }
+      if (new Set([once.search, ...forms]).size < 3) failed.push(`${search} offers what it sends`);
+    }
+    expect(failed).toEqual([]);
+    expect(offered).toBeGreaterThan(2_000);
+  });
+
+  /*
+   * Where `and` is all there is to read, the query as sent and the two offered bring no
+   * notice of any kind the second time.
+   */
+  it.each([
+    [['nausea', 'vomit*', 'non-cardiac', 'abdominal pain', 'pain, severe']],
+    [['nausea', 'vomit*', 'non-cardiac', '"chills"', 'NOT rash', '-pain']],
+  ])('with nothing left to say, over up to four of %j joined by and', { timeout: 0 }, (values) => {
+    const failed: string[] = [];
+    let offered = 0;
+    let groups = values;
+    for (let length = 2; length <= 4; length += 1) {
+      groups = groups.flatMap((group) => values.map((value) => `${group} and ${value}`));
+      for (const group of groups) {
+        const once = prepareSearch('food/event', `reactions.exact:(${group})`, ctx);
+        const forms = BOTH_READINGS.exec(once.searchNotice ?? '')?.slice(2);
+        if (!forms) continue;
+        offered += 1;
+        for (const query of [once.search, ...forms]) {
+          const again = prepareSearch('food/event', query, ctx);
+          if (again.search !== query || again.searchNotice !== undefined) {
+            failed.push(`${group} → ${query} → ${again.search} ${again.searchNotice}`);
+          }
+        }
+      }
+    }
+    expect(failed).toEqual([]);
+    expect(offered).toBeGreaterThan(700);
   });
 });
 
@@ -1191,13 +1711,57 @@ describe('search rewrite timing', { timeout: 0 }, () => {
     const run = (search: string) => prepareSearch('drug/drugsfda', search, ctx);
     const small = build(SIZES[0]!);
     expect(run(small).searchNotice).toBeDefined();
-    let ratio = 0;
     for (const size of SIZES.slice(1)) {
       const { t5k, t320k: tSize } = linearTiming(run, small, build(size));
-      expect(tSize, `${size} characters`).toBeLessThan(500_000);
-      ratio = tSize / t5k;
+      expect(tSize / t5k, `${size} characters`).toBeLessThan((4 * size) / SIZES[0]!);
     }
-    expect(ratio).toBeLessThan(256);
+  });
+
+  /** #178 names joined by `and`, on `food/event` where `reactions.exact` lists several. */
+  const joinedShapes: [string, (n: number) => string][] = [
+    ['one group of names', (n) => `reactions.exact:(${'a and '.repeat(n / 6)}b)`],
+    ['names of several words', (n) => `reactions.exact:(${'a b and '.repeat(n / 8)}c)`],
+    ['one long name', (n) => `reactions.exact:(${'a '.repeat(n / 2)}and b)`],
+    ['one long word', (n) => `reactions.exact:(${'a'.repeat(n)} and b)`],
+    ['a wildcard in each name', (n) => `reactions.exact:(${'a b* and '.repeat(n / 9)}c)`],
+    ['hyphenated names', (n) => `reactions.exact:(${'a-b c and '.repeat(n / 10)}d)`],
+    [
+      'one hyphenated chain ending in a wildcard',
+      (n) => `reactions.exact:(not ${'a-'.repeat(n / 2)}a* and b)`,
+    ],
+    [
+      'not before each hyphenated name',
+      (n) => `reactions.exact:(${'a and not b-c and '.repeat(n / 18)}c and d)`,
+    ],
+    ['nothing but and', (n) => `reactions.exact:(${'and '.repeat(n / 4)})`],
+    ['many short groups', (n) => 'reactions.exact:(a and b) '.repeat(n / 26)],
+    [
+      'many names in one group',
+      (n) => `reactions.exact:(${'nausea and pain or '.repeat(n / 19)}rash)`,
+    ],
+    [
+      'the shape sent, beside a name',
+      (n) => `reactions.exact:(${'("A AND B" OR (A AND B)) OR '.repeat(n / 28)}c and d)`,
+    ],
+    [
+      'names in nested groups',
+      (n) => `reactions.exact:${'(a b and c d and e f and '.repeat(n / 26)}g${')'.repeat(n / 26)}`,
+    ],
+    ['names in URL form', (n) => `reactions.exact:(${'a+b+and+'.repeat(n / 8)}c)`],
+    ['many terms in URL form', (n) => 'reactions.exact:a+and+b '.repeat(n / 24)],
+    ['slashes in URL form', (n) => `reactions.exact:(${'a/'.repeat(n / 2)}b*+and+c)`],
+    ['one long line ending in a break', (n) => `reactions.exact:(${'a and '.repeat(n / 6)}b)\ny`],
+    ['breaks throughout', (n) => `reactions.exact:(${'a and\r\n'.repeat(n / 7)}b)`],
+  ];
+
+  it.each(joinedShapes)('prepareSearch on food/event stays linear on %s', (_name, build) => {
+    const run = (search: string) => prepareSearch('food/event', search, ctx);
+    const small = build(SIZES[0]!);
+    expect(run(small).searchNotice).toContain('Read `and` in `reactions.exact`');
+    for (const size of SIZES.slice(1)) {
+      const { t5k, t320k: tSize } = linearTiming(run, small, build(size));
+      expect(tSize / t5k, `${size} characters`).toBeLessThan((4 * size) / SIZES[0]!);
+    }
   });
 
   it.each(plusShapes)('readOperatorPluses stays linear on %s', (_name, build) => {

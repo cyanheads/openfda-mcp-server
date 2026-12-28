@@ -431,7 +431,7 @@ describe('a date in every position (#155)', () => {
         .filter((field) => field.type === 'date')
         .map(({ path }) => [endpoint, path] as const),
     );
-    expect(fields).toHaveLength(66);
+    expect(fields).toHaveLength(78);
     for (const [endpoint, path] of fields) {
       expect(sent(`${path}:2024`, endpoint)).toBe(
         endpoint === 'drug/shortages'

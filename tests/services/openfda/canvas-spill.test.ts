@@ -1181,6 +1181,95 @@ describe('spillSearch — the inline cut against the plain path (#104)', () => {
 });
 
 /*
+ * #185 — a VARCHAR column holds a list as comma-joined text. The canvas writes an
+ * array handed to one as JSON text, so the drain joins it first. The dataset runs
+ * past the probe page, so every value is staged from the probe rows, which are also
+ * the inline page, and again from a later drain page.
+ */
+describe('spillSearch — a list bound for a VARCHAR column (#185)', () => {
+  const LIST_SCHEMA = [
+    { name: 'id', type: 'VARCHAR' as const, nullable: true },
+    { name: 'category', type: 'VARCHAR' as const, nullable: true },
+    { name: 'parts', type: 'JSON' as const, nullable: true },
+  ];
+
+  /** What a record carries in `category`, and what the canvas is handed for it. */
+  const VALUES: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+    ['one entry', { category: ['Oncology'] }, { category: 'Oncology' }],
+    [
+      'two entries',
+      { category: ['Rheumatology', 'Oncology'] },
+      { category: 'Rheumatology,Oncology' },
+    ],
+    ['an empty list', { category: [] }, { category: '' }],
+    ['a nested list', { category: [['a', 'b'], 'c'] }, { category: 'a,b,c' }],
+    ['a list holding null', { category: ['a', null, 'b'] }, { category: 'a,,b' }],
+    ['a bare string', { category: 'Oncology' }, { category: 'Oncology' }],
+    ['null', { category: null }, { category: null }],
+    ['no category', {}, {}],
+    // Joined, these would read "[object Object]"; the canvas stores them as JSON text.
+    ['an object', { category: { a: 1 } }, { category: { a: 1 } }],
+    ['a list holding an object', { category: [{ a: 1 }] }, { category: [{ a: 1 }] }],
+    ['a nested list holding one', { category: [[{ a: 1 }]] }, { category: [[{ a: 1 }]] }],
+    ['a list in a JSON column', { parts: ['a', 'b'] }, { parts: ['a', 'b'] }],
+    // A field the table has no column for is the canvas's to ignore.
+    ['a list in no column', { other: ['a', 'b'] }, { other: ['a', 'b'] }],
+  ];
+  const TOTAL = 150;
+  const recordAt = (i: number): Record<string, unknown> => ({
+    id: `r${i}`,
+    ...structuredClone(VALUES[i % VALUES.length]?.[1]),
+  });
+
+  /** Stages the dataset; returns the inline page and the rows the canvas was handed. */
+  async function stage() {
+    await setSvcMock({
+      query: async (_endpoint: string, params: { limit?: number; skip?: number }) => {
+        const { skip = 0, limit = 1000 } = params;
+        const results = Array.from({ length: Math.min(limit, TOTAL - skip) }, (_, i) =>
+          recordAt(skip + i),
+        );
+        return { meta: { total: TOTAL, skip, limit, lastUpdated: '2026-12-01' }, results };
+      },
+    });
+    const staged: Record<string, unknown>[] = [];
+    await setCanvasMock({
+      acquire: async () => ({
+        canvasId: 'cv_lists000',
+        isNew: true,
+        registerTable: async (name: string, source: AsyncIterable<Record<string, unknown>>) => {
+          for await (const row of source) staged.push(row);
+          return { tableName: name, rowCount: staged.length, columns: [] };
+        },
+      }),
+    });
+    const spill = await spillSearch({
+      endpoint: 'drug/shortages',
+      schema: LIST_SCHEMA,
+      ctx: createMockContext(),
+      limit: VALUES.length,
+      skip: 0,
+    });
+    return { spill, staged };
+  }
+
+  it.each(VALUES.map(([name, , handed], index) => [name, handed, index] as const))(
+    'hands the canvas %s as %j, from the probe page and a later one',
+    async (_name, handed, index) => {
+      const { staged } = await stage();
+      expect(staged).toHaveLength(TOTAL);
+      const later = index + VALUES.length * Math.ceil(100 / VALUES.length);
+      for (const i of [index, later]) expect(staged[i]).toEqual({ id: `r${i}`, ...handed });
+    },
+  );
+
+  it('leaves every list on the inline page as the array openFDA sent', async () => {
+    const { spill } = await stage();
+    expect(spill.preview).toEqual(VALUES.map((_, i) => recordAt(i)));
+  });
+});
+
+/*
  * #73, #92 — `meta.limit` is the page size applied to the request, as the call
  * resolved it. The staged response must report what the plain path reports for
  * the same request, so a short or empty window never reads as a smaller limit.
@@ -1380,7 +1469,7 @@ describe('canvasOutputShape', () => {
       'upstream_error',
     ]);
     expect(canvasOutputShape.truncated_by.description).toBe(
-      'Why staging stopped short of meta.total (upstream_end: openFDA served no more records). Only when truncated is.',
+      'Why staging stopped short of meta.total (upstream_end: the source served no more). Only when truncated is.',
     );
     // The time budget is a third cause; a list of two in truncated's description would be wrong.
     expect(canvasOutputShape.truncated.description).not.toMatch(/size budget|ceiling/);

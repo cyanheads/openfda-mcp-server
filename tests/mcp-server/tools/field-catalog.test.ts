@@ -16,6 +16,7 @@ import {
   getCatalogedEndpoints,
   getFieldGroups,
   isCatalogedNonDateField,
+  isFileEndpoint,
   letterCase,
   OBJECT_ARRAY_PATHS,
   perRecordIdGuidance,
@@ -89,7 +90,7 @@ describe('field catalog', () => {
           ? [{ name: `${endpoint} ${field.path}`, values: field.storedValues }]
           : [],
       );
-      expect(lists).toHaveLength(37);
+      expect(lists).toHaveLength(40);
       for (const { name, values } of lists) {
         expect(values.length, name).toBeGreaterThan(0);
         expect(new Set(values.map((value) => value.toLowerCase())).size, name).toBe(values.length);
@@ -159,6 +160,31 @@ describe('field catalog', () => {
       expect(entryAt('device/510k', 'product_code')?.storesAnd).toBeUndefined();
     });
 
+    /*
+     * #178 — probed 2026-12-28. On these five, common values share a record with
+     * another (11 to 14 of the pairs tried) and none of the pairs is stored as one
+     * name. The words a `field:( … )` search joins go out in uppercase, so each has
+     * to store only that.
+     */
+    it('reads and as joining two values on the five fields that list several per record', () => {
+      const joining = getCatalogedEndpoints().flatMap((endpoint) =>
+        (getFieldGroups(endpoint) ?? [])
+          .flatMap((group) => group.fields)
+          .filter((field) => field.andJoins)
+          .map((field) => {
+            expect(field, field.path).toMatchObject({ storedCase: 'upper', storesAnd: true });
+            return `${endpoint} ${field.path}`;
+          }),
+      );
+      expect(joining.toSorted()).toEqual([
+        'drug/event patient.drug.activesubstance.activesubstancename',
+        'drug/event patient.drug.openfda.brand_name',
+        'drug/event patient.drug.openfda.generic_name',
+        'drug/ndc active_ingredients.name',
+        'food/event reactions',
+      ]);
+    });
+
     it('finds the entry by the form that matches only as stored', () => {
       const found = (endpoint: string, expression: string) =>
         caseSensitiveField(endpoint, expression)?.path;
@@ -187,6 +213,61 @@ describe('field catalog', () => {
       ['drug/shortages', 'generic_name', '.exact: as stored'],
     ])('words %s %s as %j', (endpoint, path, expected) => {
       expect(letterCase(entryAt(endpoint, path) as FieldEntry)).toBe(expected);
+    });
+  });
+
+  /**
+   * #184 — the fields a device lookup reads. Forms and letter case probed live
+   * 2026-12-28; each limit is one a caller would otherwise read as an answer.
+   */
+  describe('device/udi (#184)', () => {
+    it.each<[string, Countable, Sortable, string, string[]]>([
+      ['mri_safety', 'exact', 'exact', '.exact: as stored', ['"MR Conditional"', 'no finding']],
+      ['device_description', 'exact', 'exact', '.exact: as stored', []],
+      ['device_sizes.type', 'exact', 'exact', '.exact: as stored', ['"Stent Diameter"']],
+      [
+        'device_sizes.value',
+        'bare',
+        'bare',
+        'as stored',
+        ['[3 TO 4] also matches 30', '"12" misses 12.0', 'device_sizes.text'],
+      ],
+      ['device_sizes.unit', 'bare', 'bare', 'as stored', ['"Millimeter"', 'never "mm"']],
+      ['device_sizes.text', 'none', 'none', 'any', ['half of the records with sizes']],
+      ['identifiers.type', 'bare', 'bare', 'as stored', ['"Unit of Use"', '"Direct Marking"']],
+      ['identifiers.id', 'bare', 'bare', 'as stored', ['14 digits', 'scan', 'unit-of-use']],
+      [
+        'premarket_submissions.submission_number',
+        'bare',
+        'bare',
+        'upper',
+        ['31% of records', 'does not mean the device was never cleared'],
+      ],
+      ['public_device_record_key', 'bare', 'bare', 'lower', []],
+      ['version_or_model_number', 'exact', 'exact', '.exact: as stored', ['catalog_number']],
+      [
+        'commercial_distribution_status',
+        'exact',
+        'exact',
+        '.exact: as stored',
+        ['still sold', 'also matches', '.exact'],
+      ],
+      ['record_status', 'bare', 'bare', 'as stored', ['withdrawn', 'every record']],
+    ])(
+      '%s counts %s, sorts %s, matches %s, and notes %j',
+      (path, countable, sortable, letters, fragments) => {
+        const entry = entryAt('device/udi', path) as FieldEntry;
+        expect(entry).toMatchObject({ countable, sortable });
+        expect(letterCase(entry)).toBe(letters);
+        for (const fragment of fragments) expect(entry.note).toContain(fragment);
+      },
+    );
+
+    it('sorts the licensed GMDN name in no form, and says records leave it out', () => {
+      const verdict = sortVerdict('device/udi', 'gmdn_terms.name.exact');
+      expect(verdict.kind).toBe('none');
+      expect(countVerdict('device/udi', 'gmdn_terms.name.exact')).toEqual({ kind: 'countable' });
+      expect(entryAt('device/udi', 'gmdn_terms.name')?.note).toContain('Licensed');
     });
   });
 
@@ -824,6 +905,8 @@ describe('field catalog', () => {
         'drug/ndc packaging',
         'live leaves package_ndc, description, marketing_start_date, sample; uncataloged',
       ],
+      ['device/udi storage', 'live leaves type, high, low, special_conditions; uncataloged'],
+      ['device/udi customer_contacts', 'live leaves phone, email, ext; uncataloged'],
     ]);
     const tablePairs = () =>
       Object.entries(OBJECT_ARRAY_PATHS).flatMap(([endpoint, paths]) =>
@@ -840,7 +923,7 @@ describe('field catalog', () => {
      * (`application_number`, `approver_center`) hold strings, and 100 other/nsde
      * rows, which are flat. Both stay out of the table.
      */
-    it('lists the arrays of the six #100 endpoints, Orange Book, and cosmetic reports', () => {
+    it('lists the arrays of the six #100 endpoints, Orange Book, cosmetic reports, UDI, and REMS', () => {
       expect(OBJECT_ARRAY_PATHS).toEqual({
         'drug/drugsfda': [
           'submissions',
@@ -856,6 +939,15 @@ describe('field catalog', () => {
         'drug/ndc': ['active_ingredients', 'packaging'],
         'drug/orangebook': ['products', 'products.active_ingredients', 'patents', 'exclusivity'],
         'cosmetic/event': ['products'],
+        'device/udi': [
+          'identifiers',
+          'product_codes',
+          'premarket_submissions',
+          'device_sizes',
+          'storage',
+          'customer_contacts',
+        ],
+        'drug/rems': ['products'],
       });
       expect(OBJECT_ARRAY_PATHS['transparency/crl']).toBeUndefined();
       expect(OBJECT_ARRAY_PATHS['other/nsde']).toBeUndefined();
@@ -1019,7 +1111,7 @@ describe('field catalog', () => {
       expect(sortExpression(sample('patient.patientweight', 'none'))).toBeNull();
     });
 
-    it('records exactly the 19 fields whose single-key sortability diverges from countability', () => {
+    it('records exactly the 20 openFDA fields whose single-key sortability diverges from countability', () => {
       const divergent: Array<[string, string, Countable, Sortable]> = [
         ['drug/event', 'patient.patientweight', 'bare', 'none'],
         ['drug/event', 'patient.patientonsetage', 'bare', 'none'],
@@ -1038,6 +1130,8 @@ describe('field catalog', () => {
         ['device/udi', 'is_otc', 'bare', 'none'],
         ['device/udi', 'is_single_use', 'bare', 'none'],
         ['device/udi', 'sterilization.is_sterile', 'bare', 'none'],
+        // openFDA sorts it as .exact; the service refuses to (#184).
+        ['device/udi', 'gmdn_terms.name', 'exact', 'none'],
         ['animalandveterinary/event', 'serious_ae', 'bare', 'none'],
         ['other/substance', 'structure.molecular_weight', 'bare', 'none'],
       ];
@@ -1048,7 +1142,9 @@ describe('field catalog', () => {
         });
       }
       const cataloged = allEntries()
-        .filter(({ field }) => field.countable !== field.sortable)
+        .filter(
+          ({ endpoint, field }) => !isFileEndpoint(endpoint) && field.countable !== field.sortable,
+        )
         .map(({ endpoint, field }) => `${endpoint} ${field.path}`)
         .sort();
       expect(cataloged).toEqual(divergent.map(([endpoint, path]) => `${endpoint} ${path}`).sort());
@@ -1366,6 +1462,7 @@ describe('field catalog', () => {
       ['animalandveterinary/event', 'unique_aer_id_number', 'bare', 'openfda_search_animal_events'],
       ['tobacco/problem', 'report_id', 'bare', 'openfda_search_tobacco_reports'],
       ['other/nsde', 'package_ndc11', 'bare', 'openfda_lookup_ndc'],
+      ['device/udi', 'public_device_record_key', 'bare', 'openfda_search_device_clearances'],
       ['other/substance', 'unii', 'bare', undefined],
     ];
 
@@ -1384,7 +1481,7 @@ describe('field catalog', () => {
       ['cosmetic/event', 'legacy_report_id'],
     ];
 
-    it('marks exactly the 14 live-verified primary per-record identifiers', () => {
+    it('marks exactly the 15 live-verified primary per-record identifiers', () => {
       const marked = allEntries()
         .filter(({ field }) => field.uniquePerRecord)
         .map(({ endpoint, field }) => `${endpoint} ${field.path}`)
@@ -1403,7 +1500,10 @@ describe('field catalog', () => {
       }
       expect(ENDPOINT_SEARCH_ROUTES['other/substance']).toBeUndefined();
       expect(ENDPOINT_SEARCH_ROUTES['device/registrationlisting']).toBeUndefined();
-      expect(ENDPOINT_SEARCH_ROUTES['device/udi']).toBeUndefined();
+      expect(ENDPOINT_SEARCH_ROUTES['device/udi']).toEqual({
+        tool: 'openfda_search_device_clearances',
+        selector: 'pathway: "udi"',
+      });
       expect(ENDPOINT_SEARCH_ROUTES['device/covid19serology']).toBeUndefined();
 
       const searchRequired = Object.entries(ENDPOINT_SEARCH_ROUTES)
@@ -1672,6 +1772,129 @@ describe('field catalog', () => {
       expect(entry?.note).toContain('not the applicant');
       expect(entry?.note).toContain('not its own submissions');
       expect(entry?.note).toContain('include');
+    });
+  });
+
+  // #181, #182, #183 — datasets read from files FDA publishes.
+  describe('file datasets (#181, #182, #183)', () => {
+    const pathsOf = (endpoint: string, type: FieldEntry['type']) =>
+      fieldsOf(endpoint)
+        .filter((field) => field.type === type)
+        .map(({ path }) => path)
+        .sort();
+
+    it('lists the Purple Book fields, the unused exclusivity column left out', () => {
+      expect(fieldsOf('drug/purplebook')).toHaveLength(28);
+      expect(pathsOf('drug/purplebook', 'date')).toEqual([
+        'approval_date',
+        'first_interchangeable_exclusivity_expiration_date',
+        'first_licensure_date',
+        'interchangeable_approval_date',
+        'orphan_exclusivity_expiration_date',
+        'ref_product_exclusivity_expiration_date',
+      ]);
+      expect(pathsOf('drug/purplebook', 'string')).toEqual([
+        'applicant',
+        'application_number',
+        'bla_number',
+        'center',
+        'dosage_form',
+        'interchangeable_supplement_number',
+        'license_number',
+        'license_type',
+        'licensure',
+        'marketing_status',
+        'monthly_change',
+        'patent_list_provided',
+        'product_number',
+        'product_presentation',
+        'proper_name',
+        'proprietary_name',
+        'ref_product_proper_name',
+        'ref_product_proprietary_name',
+        'route',
+        'strength',
+        'submission_type',
+        'supplement_number',
+      ]);
+    });
+
+    it('lists the REMS fields, the products under their list', () => {
+      expect(fieldsOf('drug/rems')).toHaveLength(25);
+      expect(pathsOf('drug/rems', 'date')).toEqual([
+        'approval_date',
+        'products.added_date',
+        'products.approval_date',
+        'products.withdrawal_date',
+        'version_date',
+      ]);
+      expect(pathsOf('drug/rems', 'boolean')).toEqual([
+        'communication_plan',
+        'dispenser_certification',
+        'elements_to_assure_safe_use',
+        'implementation_system',
+        'medication_guide',
+        'patient_enrollment',
+        'prescriber_certification',
+        'prescriber_training',
+        'shared_system',
+      ]);
+      expect(pathsOf('drug/rems', 'string')).toEqual([
+        'goals',
+        'products.application_number',
+        'products.application_type',
+        'products.dosage_form',
+        'products.established_name',
+        'products.label_set_id',
+        'products.trade_name',
+        'rems_id',
+        'rems_name',
+        'status',
+        'website',
+      ]);
+    });
+
+    it('lists the AI-enabled device fields', () => {
+      expect(fieldsOf('device/ai-enabled').map(({ path, type }) => `${path} ${type}`)).toEqual([
+        'submission_number string',
+        'decision_date date',
+        'device_name string',
+        'company string',
+        'panel string',
+        'product_code string',
+      ]);
+    });
+
+    it('gives every field one rule: no count, either sort form, any letter case', () => {
+      const entries = allEntries().filter(({ endpoint }) => isFileEndpoint(endpoint));
+      expect(entries).toHaveLength(59);
+      for (const { endpoint, field } of entries) {
+        const name = `${endpoint} ${field.path}`;
+        expect(countVerdict(endpoint, field.path).kind, name).toBe('none');
+        expect(sortExpression(field), name).toBe(field.path);
+        expect(sortVerdict(endpoint, `${field.path}.exact`), name).toEqual({ kind: 'sortable' });
+        expect(letterCase(field), name).toBe('any');
+      }
+    });
+
+    it('routes each to its search tool, and marks no other endpoint as a file', () => {
+      expect(getCatalogedEndpoints().filter(isFileEndpoint)).toEqual([
+        'drug/purplebook',
+        'drug/rems',
+        'device/ai-enabled',
+      ]);
+      expect(ENDPOINT_SEARCH_ROUTES['drug/purplebook']).toEqual({
+        tool: 'openfda_search_drug_approvals',
+        selector: 'dataset: "purplebook"',
+      });
+      expect(ENDPOINT_SEARCH_ROUTES['drug/rems']).toEqual({
+        tool: 'openfda_search_drug_approvals',
+        selector: 'dataset: "rems"',
+      });
+      expect(ENDPOINT_SEARCH_ROUTES['device/ai-enabled']).toEqual({
+        tool: 'openfda_search_device_clearances',
+        selector: 'pathway: "ai_enabled"',
+      });
     });
   });
 });

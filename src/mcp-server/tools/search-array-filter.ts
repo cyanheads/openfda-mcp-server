@@ -19,6 +19,7 @@ import {
   type QueryNode,
   unescaped,
 } from '@/mcp-server/tools/search-clauses.js';
+import { type WordPattern, wordPatterns } from '@/services/fda-files/words.js';
 
 /** Whether `path` is `array` itself or sits under it. */
 export function within(path: string, array: string): boolean {
@@ -107,6 +108,25 @@ function likePattern(term: string): string {
 const wordsPattern = (pattern: string) =>
   `%${pattern}%`.replace(/[^A-Za-z0-9%_]+/g, '%').replace(/%{2,}/g, '%');
 
+/** In a DuckDB pattern: what ends a word, and what `*` stands for within one. */
+const WORD_END = String.raw`[^\pL\pN]`;
+const REST_OF_WORD = String.raw`[\pL\pN.,]*`;
+
+/**
+ * The condition that `value` holds a term's words whole and in a row, as the search over an FDA data file reads it:
+ * `NDA` leaves out `ANDA`, which a substring match would not.
+ */
+function holdsWords(value: string, term: string, quoted: boolean): string {
+  const word = (pattern: WordPattern) =>
+    [pattern]
+      .flat()
+      .map((part) => part.replaceAll('.', String.raw`\.`))
+      .join(REST_OF_WORD);
+  const readings = wordPatterns(term, quoted).map((words) => words.map(word).join(`${WORD_END}+`));
+  const pattern = `(^|${WORD_END})(${readings.join('|')})(${WORD_END}|$)`;
+  return `regexp_matches(${value}, ${sqlString(pattern)}, 'i')`;
+}
+
 const NUMBER = /^-?\d+(?:\.\d+)?$/;
 
 /** openFDA reads this as the same day as `YYYYMMDD`, the form nearly every date inside an array is stored in. */
@@ -134,7 +154,9 @@ const storedDay = (value: string) => `rpad(replace(${value}, '-', ''), 8, '01')`
  * another way, or be a list of strings. A value on an `.exact` form or a field
  * openFDA matches whole (`comparison`) compares as written,
  * in any case, since openFDA ignores case on some `.exact` fields
- * (`patient.reaction.reactionmeddrapt.exact`). A day or a range of days on a
+ * (`patient.reaction.reactionmeddrapt.exact`). A value that can stand in no list
+ * compares from end to end, and a word on an FDA data file as a whole word
+ * ({@link holdsWords}). A day or a range of days on a
  * date field compares by day, any other range numerically, and
  * `_exists_`/`_missing_` test for a value. A `%` or `_` in a value stays as
  * written, so it matches as a SQL wildcard, wider than the literal character.
@@ -154,7 +176,7 @@ function clauseCondition(
   if (node.field === '_missing_') return plain(`${value} IS NULL`);
   const clause = node.value;
   const undashed = (text: string) => (DASHED_DAY.test(text) ? text.replaceAll('-', '') : text);
-  const compared = comparison(node.leaf);
+  const compared = comparison(node.field);
   const date = compared === 'day';
   if (clause.kind === 'term') {
     const text = search.slice(clause.span.start, clause.span.end);
@@ -162,8 +184,11 @@ function clauseCondition(
     if (date && DAY.test(day)) return plain(`${storedDay(value)} = '${day}'`);
     if (date && text !== '*') return;
     const pattern = clause.quoted ? unescaped(text) : likePattern(text);
-    const byWord = compared === 'words' && !node.field.endsWith('.exact');
-    return plain(`${value} ILIKE ${sqlString(byWord ? wordsPattern(pattern) : `%${pattern}%`)}`);
+    if (compared === 'row') return plain(holdsWords(value, text, clause.quoted));
+    if (compared === 'whole') return plain(`${value} ILIKE ${sqlString(pattern)}`);
+    return plain(
+      `${value} ILIKE ${sqlString(compared === 'words' ? wordsPattern(pattern) : `%${pattern}%`)}`,
+    );
   }
   if (clause.kind !== 'range' || clause.bounds.length !== (clause.open ? 1 : 2)) return;
   const bounds = clause.bounds.map(({ quoted, span }) => {

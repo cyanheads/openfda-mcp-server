@@ -89,7 +89,7 @@ const STAGED =
 
 /** The array-tie notice's head; its route and SQL condition follow, matched per route. */
 const TIE_HEAD =
-  'openFDA matches each clause against the whole record, so the clauses on `patient.drug.medicinalproduct` and `patient.drug.drugindication` can be met by different `patient.drug` entries. For one entry meeting them together, ';
+  'Each clause is tested against the whole record, so the clauses on `patient.drug.medicinalproduct` and `patient.drug.drugindication` can be met by different `patient.drug` entries. For one entry meeting them together, ';
 
 /** `text` as a regular expression that matches it literally. */
 const literally = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -194,6 +194,27 @@ describe('enrichSearchPage — letter case on an empty page', () => {
   ])('says nothing about letter case when %s', async (_when, search, total) => {
     const { structured } = await surfaces(inlineCall(search, total));
     expect(structured.notice ?? '').not.toContain('letter case');
+  });
+});
+
+describe('enrichSearchPage — a "+" inside a phrase on an empty page', () => {
+  // openFDA keeps the plus as text. The search over an FDA data file reads it as a space.
+  it.each([
+    ['device/510k', 'explains it', 'A "+" inside a quoted phrase is a literal plus sign'],
+    ['device/ai-enabled', 'says nothing of it', undefined],
+    ['drug/purplebook', 'says nothing of it', undefined],
+  ] as const)('on %s %s', async (endpoint, _what, hint) => {
+    const { page, response } = inline(0, 0, 0);
+    const { structured } = await surfaces({
+      query: { endpoint, search: 'device_name:"syngo+CT"', sort: undefined },
+      page,
+      size: UNCLAMPED,
+      noMatch,
+      response,
+      searchAfter: undefined,
+    });
+    if (hint) expect(structured.notice).toContain(hint);
+    else expect(structured.notice).toBe(EMPTY);
   });
 });
 

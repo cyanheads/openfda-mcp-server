@@ -6,7 +6,8 @@
  * Also records the paths that hold arrays of objects per endpoint
  * ({@link OBJECT_ARRAY_PATHS}), which of them hold one entry per record
  * ({@link SINGLE_ENTRY_ARRAYS}), and each search-backed endpoint's tool route
- * ({@link ENDPOINT_SEARCH_ROUTES}).
+ * ({@link ENDPOINT_SEARCH_ROUTES}). The datasets read from files FDA publishes
+ * are in `field-catalog-files.ts`, and every lookup here covers them too.
  * @module mcp-server/tools/field-catalog
  */
 
@@ -27,6 +28,7 @@ import {
   REPORTER_QUALIFICATIONS,
   TREATMENT_DURATION_UNITS,
 } from '@/mcp-server/tools/drug-event-codes.js';
+import { FILE_FIELD_CATALOG, type FileEndpoint } from '@/mcp-server/tools/field-catalog-files.js';
 
 /** The label a catalog note quotes for one code; throws on a code the table lacks, like {@link codeList}. */
 function deviceCode(codes: ReadonlyMap<string, string>, code: string): string {
@@ -97,10 +99,21 @@ export type StoredCase = 'upper' | 'lower' | 'never-lower';
 
 /** A single searchable field entry. */
 export interface FieldEntry {
+  /**
+   * True on a {@link storesAnd} field whose records list several values each, so a
+   * lowercase `and` between two names can also join them: `(metformin and glipizide)`
+   * can mean reports with both drugs. The search asks for both readings.
+   */
+  andJoins?: true;
   /** The forms that match a value only in the letter case openFDA stores. */
   caseSensitive: CaseSensitive;
   /** How the field aggregates in openfda_count_values. */
   countable: Countable;
+  /**
+   * True on a field of an FDA data file that takes one of a few values, all of them held. A search for any other is
+   * an error naming those: `status:active` answered with zero programs would read as "no REMS".
+   */
+  fewValues?: true;
   /** One-line description of what this field contains. */
   note: string;
   /** Dotted field path as used in openFDA search queries. */
@@ -116,7 +129,8 @@ export interface FieldEntry {
   storedValues?: readonly string[];
   /**
    * True when a value of a field whose letter case is settled can hold the word `AND`
-   * (`SMITH AND NEPHEW`), so one between two words is not known to join two values.
+   * (`SMITH AND NEPHEW`), so one between two words is read as part of a name, and only
+   * as that unless {@link andJoins} is set.
    */
   storesAnd?: true;
   /** Data type reported by openFDA. */
@@ -264,6 +278,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           caseSensitive: 'exact',
           storedCase: 'upper',
           storesAnd: true,
+          andJoins: true,
           note: 'Active substance name reported for the drug (e.g. "ASPIRIN")',
         },
         {
@@ -298,6 +313,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           caseSensitive: 'exact',
           storedCase: 'upper',
           storesAnd: true,
+          andJoins: true,
           note: 'OpenFDA brand name',
         },
         {
@@ -308,6 +324,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           caseSensitive: 'exact',
           storedCase: 'upper',
           storesAnd: true,
+          andJoins: true,
           note: 'OpenFDA generic name',
         },
         {
@@ -866,6 +883,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           caseSensitive: 'exact',
           storedCase: 'upper',
           storesAnd: true,
+          andJoins: true,
           note: 'Active ingredient name',
         },
         {
@@ -1769,6 +1787,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           caseSensitive: 'exact',
           storedCase: 'upper',
           storesAnd: true,
+          andJoins: true,
           note: 'Reported reactions — an array of MedDRA terms (e.g. "DIARRHOEA"), not comma-separated text',
         },
         {
@@ -3345,7 +3364,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           countable: 'exact',
           sortable: 'exact',
           caseSensitive: 'exact',
-          note: 'Manufacturer catalog number',
+          note: 'Manufacturer catalog number, which many records leave out',
         },
         {
           path: 'version_or_model_number',
@@ -3353,7 +3372,107 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           countable: 'exact',
           sortable: 'exact',
           caseSensitive: 'exact',
-          note: 'Version or model number',
+          note: 'Version or model number (e.g. "W1DR01"). Can differ from catalog_number, so try both. A hyphen, space, or period in it can be written as any of the three, but not left out',
+        },
+        {
+          path: 'device_description',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          caseSensitive: 'exact',
+          note: 'Device description from the labeler, often with its size',
+        },
+        {
+          path: 'mri_safety',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          caseSensitive: 'exact',
+          storedValues: [
+            'Labeling does not contain MRI Safety Information',
+            'MR Conditional',
+            'MR Unsafe',
+            'MR Safe',
+          ],
+          note: 'MRI safety on the labeling: "MR Safe", "MR Conditional", "MR Unsafe", or "Labeling does not contain MRI Safety Information", which is no finding either way and is on 90% of records',
+        },
+      ],
+    },
+    {
+      label: 'Sizes',
+      fields: [
+        {
+          path: 'device_sizes.type',
+          type: 'string',
+          countable: 'exact',
+          sortable: 'exact',
+          caseSensitive: 'exact',
+          note: 'What a size measures (e.g. "Stent Diameter", "Length"). "Device Size Text, specify" marks one written in device_sizes.text',
+        },
+        {
+          path: 'device_sizes.value',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          caseSensitive: 'bare',
+          note: 'Size in device_sizes.unit, stored as text: [3 TO 4] also matches 30, and "12" misses 12.0. Free-text sizes are in device_sizes.text',
+        },
+        {
+          path: 'device_sizes.unit',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: [
+            'Millimeter',
+            'Inch',
+            'Centimeter',
+            'degree',
+            'French',
+            'Milliliter',
+            'Gauge',
+            'Gram',
+            'Kilogram',
+            'Meter',
+            'Pound',
+            'Feet',
+            'Micrometer',
+            'Pound per Square Inch',
+            'Centiliter',
+            'Liter',
+            'Fluid Ounce',
+            'Microliter',
+            'Yard',
+            'Gallon',
+            'Milligram',
+            'KiloPascal',
+            'Square inch',
+            'Square centimeter',
+            'Quart',
+            'Atmosphere',
+            'Square meter',
+            'Nanometer',
+            'Pint',
+            'Femtometer',
+            'Square millimeter',
+            'millibar',
+            'Microgram',
+            'Decimeter',
+            'Deciliter',
+            'Cubic Inch',
+            'Kilometer',
+            'Picometer',
+            'Hertz',
+          ],
+          note: 'Unit of the size, spelled out ("Millimeter", never "mm")',
+        },
+        {
+          path: 'device_sizes.text',
+          type: 'string',
+          countable: 'none',
+          sortable: 'none',
+          caseSensitive: 'none',
+          note: 'Size written as free text, on about half of the records with sizes (e.g. "Pad Width - cm 10.5")',
         },
       ],
     },
@@ -3366,7 +3485,23 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           countable: 'bare',
           sortable: 'bare',
           caseSensitive: 'bare',
-          note: 'Device Identifier (DI) value',
+          note: 'Device identifier (DI) in the barcode: 14 digits for GS1, letters and digits for HIBCC and ICCBBA. A whole scan, or a number typed unpadded, in printed parts (0 41167 08045 0), or in lowercase, is sent as stored. Many records can share a unit-of-use number',
+        },
+        {
+          path: 'identifiers.type',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          caseSensitive: 'bare',
+          storedValues: [
+            'Primary',
+            'Package',
+            'Unit of Use',
+            'Secondary',
+            'Previous',
+            'Direct Marking',
+          ],
+          note: 'What the identifier marks: "Primary", "Package", "Unit of Use", "Secondary", "Previous", or "Direct Marking"',
         },
         {
           path: 'identifiers.issuing_agency',
@@ -3404,12 +3539,32 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           note: 'Device class: "1", "2", "3", "U" (unclassified), "N" (not classified), or "f" (HDE)',
         },
         {
+          path: 'premarket_submissions.submission_number',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'upper',
+          note: 'Submission number the labeler gave (K, P, DEN, H, BK, or N, e.g. "P980035"). On 31% of records and missing from 47% of Class III ones, so a missing number does not mean the device was never cleared',
+        },
+        {
+          path: 'public_device_record_key',
+          type: 'string',
+          countable: 'bare',
+          sortable: 'bare',
+          caseSensitive: 'bare',
+          storedCase: 'lower',
+          uniquePerRecord: true,
+          note: 'Key of the record, one per device version',
+        },
+        {
           path: 'gmdn_terms.name',
           type: 'string',
           countable: 'exact',
-          sortable: 'exact',
+          // openFDA sorts it as .exact; the service refuses to, since next_cursor would carry the term.
+          sortable: 'none',
           caseSensitive: 'exact',
-          note: 'GMDN term name for the device type',
+          note: 'GMDN term name for the device type. Licensed, so records leave it out; it can be searched',
         },
       ],
     },
@@ -3422,7 +3577,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           countable: 'exact',
           sortable: 'exact',
           caseSensitive: 'exact',
-          note: '"In Commercial Distribution" or "Not in Commercial Distribution"',
+          note: 'Whether the device is still sold: "In Commercial Distribution" or "Not in Commercial Distribution". The first also matches the second unless searched on .exact',
         },
         {
           path: 'record_status',
@@ -3431,7 +3586,7 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
           sortable: 'bare',
           caseSensitive: 'bare',
           storedValues: ['Published'],
-          note: 'GUDID record status (e.g. "Published")',
+          note: 'GUDID record status: "Published" on every record, devices withdrawn from sale included',
         },
         {
           path: 'is_rx',
@@ -4296,13 +4451,20 @@ const FIELD_CATALOG: Record<string, FieldGroup[]> = {
       ],
     },
   ],
+
+  ...FILE_FIELD_CATALOG,
 };
+
+/** Whether `endpoint` names a dataset read from a file FDA publishes. No request to openFDA may carry such a name. */
+export function isFileEndpoint(endpoint: string): endpoint is FileEndpoint {
+  return Object.hasOwn(FILE_FIELD_CATALOG, endpoint);
+}
 
 /**
  * Per-endpoint dotted paths whose value is an array of objects, read from live
- * records (2026-11-22). openFDA tests each search clause against the whole
- * record, so AND-ed clauses on fields under one of these arrays can be met by
- * different elements. A nested array is listed by its full path after its
+ * records (2026-11-22; `drug/rems` and `device/udi` 2026-12-28). Each search clause is tested
+ * against the whole record, so AND-ed clauses on fields under one of these
+ * arrays can be met by different elements. A nested array is listed by its full path after its
  * parent (`submissions`, `submissions.application_docs`). `transparency/crl`
  * and `other/nsde` were read too and hold none (their arrays carry strings, or
  * the record is flat); any other endpoint absent here has not been surveyed,
@@ -4323,6 +4485,16 @@ export const OBJECT_ARRAY_PATHS: Readonly<Record<string, readonly string[]>> = {
   'drug/ndc': ['active_ingredients', 'packaging'],
   'drug/orangebook': ['products', 'products.active_ingredients', 'patents', 'exclusivity'],
   'cosmetic/event': ['products'],
+  // `gmdn_terms` is an array too: the service leaves it off every record, so no staged column holds it.
+  'device/udi': [
+    'identifiers',
+    'product_codes',
+    'premarket_submissions',
+    'device_sizes',
+    'storage',
+    'customer_contacts',
+  ],
+  'drug/rems': ['products'],
 };
 
 /**
@@ -4342,8 +4514,8 @@ export const SINGLE_ENTRY_ARRAYS: Readonly<Record<string, readonly string[]>> = 
  * `openfda_count_values` (array-tie staging routes and per-record ID guidance)
  * and `openfda-service.ts` (`not_aggregatable` wrong-form recovery) so tool
  * names and selectors stay in one place. Count-only endpoints
- * (`device/registrationlisting`, `device/udi`, `device/covid19serology`,
- * `other/substance`) are absent.
+ * (`device/registrationlisting`, `device/covid19serology`, `other/substance`)
+ * are absent.
  */
 export interface EndpointSearchRoute {
   /** Whether the search tool requires a non-empty `search` parameter. */
@@ -4378,6 +4550,7 @@ export const ENDPOINT_SEARCH_ROUTES: Readonly<Record<string, EndpointSearchRoute
     tool: 'openfda_search_device_clearances',
     selector: 'pathway: "classification"',
   },
+  'device/udi': { tool: 'openfda_search_device_clearances', selector: 'pathway: "udi"' },
   'animalandveterinary/event': { tool: 'openfda_search_animal_events' },
   'tobacco/problem': { tool: 'openfda_search_tobacco_reports' },
   'other/nsde': {
@@ -4386,6 +4559,15 @@ export const ENDPOINT_SEARCH_ROUTES: Readonly<Record<string, EndpointSearchRoute
     searchRequired: true,
   },
   'transparency/crl': { tool: 'openfda_search_drug_approvals', selector: 'dataset: "crl"' },
+  'drug/purplebook': {
+    tool: 'openfda_search_drug_approvals',
+    selector: 'dataset: "purplebook"',
+  },
+  'drug/rems': { tool: 'openfda_search_drug_approvals', selector: 'dataset: "rems"' },
+  'device/ai-enabled': {
+    tool: 'openfda_search_device_clearances',
+    selector: 'pathway: "ai_enabled"',
+  },
 };
 
 /** Each endpoint's entries by path, the one index every lookup below reads. */
@@ -4429,18 +4611,26 @@ export function isCatalogedDatePath(endpoint: string, path: string): boolean {
   return catalogField(endpoint, path)?.type === 'date';
 }
 
-/** How openFDA compares a search value with a stored one: by day, as one whole value, or word by word. */
-export type Comparison = 'day' | 'value' | 'words';
+/**
+ * How a search value is compared with a stored one: by `day`, word by word (`words`), or as one `value`, which can
+ * stand in a list of strings. `whole` is a value no list can hold, compared from end to end, and `row` the words of
+ * a bare value on an FDA data file, which stand whole and in a row.
+ */
+export type Comparison = 'day' | 'row' | 'value' | 'whole' | 'words';
 
 /** Text openFDA splits into words when it indexes it, so a bare search on it matches by word. */
 export const isWordIndexed = (field: FieldEntry): boolean =>
   field.type === 'string' && (field.countable === 'exact' || field.countable === 'none');
 
-/** The {@link Comparison} on a field's bare path. An uncataloged field counts as `words`, the widest. */
-export function comparisonOf(endpoint: string, path: string): Comparison {
-  const field = findCatalogField(endpoint, path)?.field;
+/** The {@link Comparison} on a field as a search writes it, bare or `.exact`. An uncataloged field counts as `words`, the widest. */
+export function comparisonOf(endpoint: string, expression: string): Comparison {
+  const field = findCatalogField(endpoint, expression)?.field;
   if (field?.type === 'date') return 'day';
-  return !field || isWordIndexed(field) ? 'words' : 'value';
+  const byWord = !expression.endsWith('.exact') && (!field || isWordIndexed(field));
+  if (isFileEndpoint(endpoint)) return byWord ? 'row' : 'whole';
+  if (byWord) return 'words';
+  // Every field of an entry on a device identifier record is one string (18,806 records, 2026-12-28).
+  return endpoint === 'device/udi' ? 'whole' : 'value';
 }
 
 /**
@@ -4591,12 +4781,12 @@ export function caseSensitiveField(endpoint: string, expression: string): FieldE
 }
 
 /**
- * Whether a lowercase `or` (and `and` unless the field is marked `storesAnd`)
- * between the words of a `field:( … )` group on `expression` can be part of the
- * value. A keyword or `.exact` form is matched by its whole value, so openFDA
- * reads unquoted words side by side as one:
+ * Whether a lowercase `or` or `and` between the words of a `field:( … )` group on
+ * `expression` can be part of the value. A keyword or `.exact` form is matched by
+ * its whole value, so openFDA reads unquoted words side by side as one:
  * `proprietary_name:(Oxycodone And Acetaminophen)`. False where the words are
- * read one by one, and where the catalog settles the field's letter case.
+ * read one by one, and where the catalog settles the field's letter case, whose
+ * `storesAnd` and `andJoins` rule on `and`.
  */
 export function storesLowercaseWords(endpoint: string, expression: string): boolean {
   const isExact = expression.endsWith('.exact');

@@ -670,4 +670,78 @@ describe('openfda_describe_fields', () => {
       }
     }
   });
+
+  // #181, #182, #183 — what a caller has to know before reading one of FDA's files.
+  describe('file datasets (#181, #182, #183)', () => {
+    const FILES = ['drug/purplebook', 'drug/rems', 'device/ai-enabled'];
+
+    it.each([
+      ['drug/purplebook', 'license_type', 'license_type:"351(k)" covers both'],
+      ['drug/purplebook', 'license_type', 'It belongs to a presentation, not a BLA'],
+      ['drug/purplebook', 'marketing_status', 'other than safety, purity, and potency'],
+      ['drug/purplebook', 'marketing_status', 'A revoked license can still read "Rx"'],
+      ['drug/purplebook', 'ref_product_proprietary_name', 'Pebrilzo, BLA761501'],
+      ['drug/purplebook', 'strength', 'can lack a multiplication sign'],
+      ['drug/purplebook', 'first_licensure_date', 'Absent does not mean none'],
+      ['drug/purplebook', 'orphan_exclusivity_expiration_date', 'does not mean no exclusivity'],
+      ['drug/rems', 'status', 'search the drug again with status:current'],
+      [
+        'device/ai-enabled',
+        'submission_number',
+        'pma_number:"P130020" AND supplement_number:"S005"',
+      ],
+      ['device/ai-enabled', 'submission_number', 'k_number on pathway "510k"'],
+      ['device/ai-enabled', 'device_name', 'may still use AI'],
+      ['device/ai-enabled', 'company', 'not always spelled as applicant'],
+      ['device/ai-enabled', 'panel', '"Clinical Toxcicology", misspelled'],
+    ])('%s says on both surfaces of %s: %s', async (endpoint, path, fact) => {
+      const result = await runToolContract(describeFieldsTool, { endpoint });
+      const { groups } = result.structuredContent as {
+        groups: { fields: { note: string; path: string }[] }[];
+      };
+      const note = groups.flatMap((g) => g.fields).find((f) => f.path === path)?.note;
+      expect(note).toContain(fact);
+      expect(textOfResult(result)).toContain(fact);
+    });
+
+    it('says in the group headings what the REMS flags and products cover', async () => {
+      const text = textOfResult(
+        await runToolContract(describeFieldsTool, { endpoint: 'drug/rems' }),
+      );
+      expect(text).toContain('newest version (pair with status');
+      expect(text).toContain('every product that was ever in the program');
+    });
+
+    it.each(FILES)('gives %s tips that are true of a file', async (endpoint) => {
+      const { queryTips } = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint }),
+        ctx,
+      );
+      expect(queryTips).not.toMatch(/openFDA|countAs|sortAs/);
+      expect(queryTips).toContain('A field not listed here is an error, not zero matches.');
+      expect(queryTips).toContain('openfda_count_values does not take this dataset');
+      expect(queryTips).toContain('GROUP BY in openfda_dataframe_query');
+    });
+
+    it('renders the tips on content[] with no character read as Markdown', async () => {
+      const result = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint: 'drug/rems' }),
+        ctx,
+      );
+      const html = renderCommonMark(textOf(describeFieldsTool.format!(result)));
+      const rendered = html
+        .slice(html.indexOf('Query tips:'))
+        .replace(/<[^>]*>/g, '')
+        .replaceAll('&quot;', '"');
+      expect(rendered).toContain(result.queryTips);
+    });
+
+    it('keeps the openFDA tips on an openFDA endpoint', async () => {
+      const { queryTips } = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ endpoint: 'drug/orangebook' }),
+        ctx,
+      );
+      expect(queryTips).toContain('openFDA gives AND and OR no precedence');
+    });
+  });
 });

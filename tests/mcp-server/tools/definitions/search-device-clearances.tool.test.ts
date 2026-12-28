@@ -11,8 +11,9 @@ import { searchDeviceClearancesTool } from '@/mcp-server/tools/definitions/searc
 import { invalidCursorError } from '@/mcp-server/tools/pagination-cursor.js';
 import { paginationLimitReachedError } from '@/mcp-server/tools/schema-utils.js';
 import { setCanvas } from '@/services/canvas/canvas-accessor.js';
-import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
+import { getOpenFdaService, type OpenFdaService } from '@/services/openfda/openfda-service.js';
 import { cutRecords, pageProjection } from '@/services/openfda/record-projection.js';
+import { AI_DEVICE_CSV, AI_DEVICE_URL, aiDeviceCsv } from '../../../fixtures/ai-enabled-devices.js';
 import {
   LIVE_510K,
   LIVE_CLASSIFICATION,
@@ -22,6 +23,7 @@ import {
   SPARSE_PMA,
 } from '../../../fixtures/device-records.js';
 import { textOf } from '../../../helpers/content.js';
+import { csv, refused, stubFileSite } from '../../../helpers/fda-files.js';
 
 const mockQuery = vi.fn();
 
@@ -117,6 +119,7 @@ describe('openfda_search_device_clearances', () => {
     ['510k', 'device/510k', 10, 175],
     ['pma', 'device/pma', 25, 575],
     ['classification', 'device/classification', 25, 600],
+    ['udi', 'device/udi', 25, 575],
   ] as const)(
     'pages the %s pathway on %s at default %i and cap %i',
     async (pathway, endpoint, fallback, cap) => {
@@ -188,7 +191,7 @@ describe('openfda_search_device_clearances', () => {
         'Omit to browse newest first (unsorted on classification).',
       );
       expect(shape.sort.description).toContain(
-        'With neither search nor sort, records come newest first by decision_date:desc (classification records carry no date, so a classification browse is unsorted).',
+        'With neither search nor sort, records come newest first by decision_date:desc (publish_date:desc on udi; classification records carry no date, so a classification browse is unsorted).',
       );
     });
   });
@@ -768,7 +771,7 @@ describe('openfda_search_device_clearances — classification pathway (#96)', ()
       resetServerConfig();
     });
 
-    it('accepts 600 on classification and refuses 601 at argument validation', async () => {
+    it('accepts 600 on classification and refuses 601', async () => {
       serve(ROWS);
       const ok = await runToolContract(searchDeviceClearancesTool, {
         pathway: 'classification',
@@ -799,12 +802,223 @@ describe('openfda_search_device_clearances — classification pathway (#96)', ()
     });
   });
 
-  it('rejects a pathway outside the three at argument validation', async () => {
+  it('rejects a pathway it does not have at argument validation', async () => {
     const result = await runToolContract(searchDeviceClearancesTool, {
       pathway: 'de_novo',
     } as never);
     expect(result.isError).toBe(true);
     expect(mockQuery).not.toHaveBeenCalled();
+  });
+});
+
+/* The real service answers from rows of FDA's file, and a request to openFDA rejects. */
+describe('openfda_search_device_clearances — AI-enabled device list (#183)', () => {
+  const COVERAGE =
+    'FDA calls this list not comprehensive, so a device missing from it may still use AI. It covers decisions through 2026-09-30.';
+  const EXAMPLE = 'panel:"Cardiovascular" AND decision_date:[20260101 TO 20261231]';
+
+  let service: OpenFdaService;
+
+  const call = (input: Omit<z.input<typeof searchDeviceClearancesTool.input>, 'pathway'> = {}) =>
+    runToolContract(searchDeviceClearancesTool, { pathway: 'ai_enabled', ...input });
+
+  const pageOf = (result: Awaited<ReturnType<typeof call>>) =>
+    result.structuredContent as {
+      error?: { data?: Record<string, unknown>; message: string };
+      meta: { lastUpdated: string; limit: number; total: number };
+      notice: string;
+      results: Record<string, unknown>[];
+    };
+
+  const numbersOf = (result: Awaited<ReturnType<typeof call>>) =>
+    pageOf(result).results.map((record) => record.submission_number);
+
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import('@/services/openfda/openfda-service.js')>(
+      '@/services/openfda/openfda-service.js',
+    );
+    service = new actual.OpenFdaService({ baseUrl: 'https://api.fda.gov' });
+    vi.mocked(getOpenFdaService).mockReturnValue(service);
+    stubFileSite({ [AI_DEVICE_URL]: csv(AI_DEVICE_CSV) });
+  });
+
+  afterEach(() => {
+    setCanvas(undefined);
+    vi.unstubAllGlobals();
+  });
+
+  it('returns each matched record whole on both surfaces, and says what the list covers', async () => {
+    const result = await call({ search: EXAMPLE });
+    const { meta, notice, results } = pageOf(result);
+
+    expect(meta).toEqual({ total: 3, skip: 0, limit: 25, lastUpdated: '2026-09-30' });
+    expect(numbersOf(result)).toEqual(['K254302', 'K261729', 'DEN250057']);
+    expect(results[1]).toEqual({
+      submission_number: 'K261729',
+      decision_date: '2026-09-17',
+      device_name: 'EnSite™ X EP System',
+      company: 'Abbott Medical',
+      panel: 'Cardiovascular',
+      product_code: 'DQK',
+    });
+    expect(notice).toBe(COVERAGE);
+
+    const text = contractText(result);
+    expect(text).toContain(
+      '### K261729: EnSite™ X EP System\n**Decision date:** 2026-09-17\n**Company:** Abbott Medical\n**Panel:** Cardiovascular\n**Product code:** DQK\n',
+    );
+    expect(text).toContain(`> ${COVERAGE}`);
+  });
+
+  it('renders a record with blank cells as what it holds, and one with no number whole', async () => {
+    stubFileSite({
+      [AI_DEVICE_URL]: csv(
+        aiDeviceCsv(['01/02/2026,K000001,,,Radiology,', '01/01/2026,,Unnumbered,Maker,,']),
+      ),
+    });
+    const result = await call();
+    expect(pageOf(result).results).toEqual([
+      { submission_number: 'K000001', decision_date: '2026-01-02', panel: 'Radiology' },
+      { decision_date: '2026-01-01', device_name: 'Unnumbered', company: 'Maker' },
+    ]);
+    const text = contractText(result);
+    expect(text).toContain(
+      '### K000001\n**Decision date:** 2026-01-02\n**Panel:** Radiology\n\n### Record\n',
+    );
+    expect(text).toContain('"company": "Maker"');
+    expect(text).not.toContain('N/A');
+  });
+
+  it('browses the newest decision first, whatever order the file has', async () => {
+    stubFileSite({
+      [AI_DEVICE_URL]: csv(
+        aiDeviceCsv([
+          '01/05/2020,K000001,One,Maker,Radiology,QIH',
+          ',K000002,Two,Maker,Radiology,QIH',
+          '11/30/2026,K000003,Three,Maker,Radiology,QIH',
+        ]),
+      ),
+    });
+    expect(numbersOf(await call())).toEqual(['K000003', 'K000001', 'K000002']);
+    expect(numbersOf(await call({ search: 'company:maker' }))).toEqual([
+      'K000001',
+      'K000002',
+      'K000003',
+    ]);
+  });
+
+  it('keeps submission_number on a fields page, as its heading', async () => {
+    const result = await call({ search: EXAMPLE, fields: ['product_code'], limit: 1 });
+    expect(pageOf(result).results).toEqual([{ submission_number: 'K254302', product_code: 'QYE' }]);
+    expect(pageOf(result).notice).toContain(COVERAGE);
+    expect(contractText(result)).toContain(
+      '### submission_number: K254302\n**Product code:** QYE\n',
+    );
+  });
+
+  it.each([
+    [
+      'nothing matched',
+      { search: 'device_name:"no such device"' },
+      'No matching AI-enabled devices found. Try one word of device_name or company.',
+      'No device records found.',
+    ],
+    [
+      'the page starts past the end',
+      { skip: 16 },
+      'No records at skip=16: 16 matched',
+      '16 matched, but skip=16 is past the end',
+    ],
+  ])('says what the list covers when %s', async (_case, input, hint, body) => {
+    const result = await call(input);
+    const { meta, notice, results } = pageOf(result);
+    expect(results).toEqual([]);
+    expect(meta.lastUpdated).toBe('2026-09-30');
+    expect(notice).toContain(hint);
+    expect(notice).toContain(COVERAGE);
+    const text = contractText(result);
+    expect(text).toContain(body);
+    expect(text).toContain(COVERAGE);
+  });
+
+  it.each([
+    ['k_number:K254302', 'k_number'],
+    ['applicant:siemens', 'applicant'],
+    ['openfda.device_name:catheter', 'openfda.device_name'],
+  ])('answers %s, a field of another pathway, by naming its own', async (search, field) => {
+    const result = await call({ search });
+    expect(result.isError).toBe(true);
+    const { error } = pageOf(result);
+    expect(error?.data).toMatchObject({ reason: 'query_error', endpoint: 'device/ai-enabled' });
+    const message = `device/ai-enabled has no field "${field}" to search. Its fields: submission_number, decision_date, device_name, company, panel, product_code.`;
+    expect(error?.message).toBe(message);
+    expect(contractText(result)).toContain(message);
+  });
+
+  it('fails with the declared reason when FDA refuses the file, never as an empty page', async () => {
+    stubFileSite({ [AI_DEVICE_URL]: refused });
+    const result = await call();
+    expect(result.isError).toBe(true);
+    const { error } = pageOf(result);
+    expect(error?.message).toContain('Could not read the list of AI-enabled devices');
+    expect(error?.data).toMatchObject({
+      reason: 'upstream_error',
+      retryable: true,
+      recovery: { hint: expect.stringContaining(AI_DEVICE_URL) },
+    });
+  });
+
+  it('refuses a search past the length a file takes, with advice of its own', async () => {
+    const numbers = Array.from({ length: 900 }, (_, i) => `K${200_000 + i}`).join(' OR ');
+    const result = await call({ search: `submission_number:(${numbers})` });
+    expect(result.isError).toBe(true);
+    const { error } = pageOf(result);
+    expect(error?.message).toContain('device/ai-enabled takes at most 8000');
+    expect(error?.data).toMatchObject({
+      reason: 'query_too_long',
+      recovery: { hint: expect.not.stringContaining('openFDA') },
+    });
+  });
+
+  it('clamps a larger limit to the 1,000-record cap', async () => {
+    const result = await call({ limit: 5_000 });
+    expect(pageOf(result).meta).toMatchObject({ limit: 1_000, total: 16 });
+    expect(pageOf(result).notice).toContain(
+      'limit=5000 is above the 1000-record cap for device/ai-enabled',
+    );
+  });
+
+  it('stages every field of every matched record, and says what the list covers', async () => {
+    const registered = stubCanvas();
+    const result = await call({ search: EXAMPLE, stage: true, limit: 1 });
+    expect(registered).toHaveLength(1);
+    expect(registered[0]?.schema.map(({ name, type }) => `${name} ${type}`)).toEqual([
+      'submission_number VARCHAR',
+      'decision_date VARCHAR',
+      'device_name VARCHAR',
+      'company VARCHAR',
+      'panel VARCHAR',
+      'product_code VARCHAR',
+    ]);
+    expect(registered[0]?.rows.map((row) => row.submission_number)).toEqual([
+      'K254302',
+      'K261729',
+      'DEN250057',
+    ]);
+    expect(numbersOf(result)).toEqual(['K254302']);
+    expect(pageOf(result).notice).toContain(COVERAGE);
+    expect(contractText(result)).toContain(COVERAGE);
+  });
+
+  it('leaves the records later calls share as they were read', async () => {
+    const read = async () =>
+      (await service.query('device/ai-enabled', { limit: 100 }, createMockContext())).results;
+    const before = structuredClone(await read());
+    stubCanvas();
+    await call({ fields: ['company'], include: ['openfda'] });
+    await call({ stage: true, fields: ['company'] });
+    await call({ sort: 'company:asc' });
+    expect(await read()).toEqual(before);
   });
 });
 

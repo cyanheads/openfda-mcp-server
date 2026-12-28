@@ -470,29 +470,30 @@ describe('the guard refuses each character openFDA refuses (#103)', () => {
     ['!', 'Remove it; to exclude a clause, write NOT before it.'],
     ['|', 'Remove it; to join alternatives, write OR between them.'],
     ['?', 'Remove it; for a wildcard, write * (it matches any run of characters).'],
-    ['^', 'Remove it; openFDA has no ^ boost operator.'],
-    ['~', 'Remove it; openFDA has no ~ fuzzy or proximity operator.'],
+    ['^', 'Remove it; there is no ^ boost operator.'],
+    ['~', 'Remove it; there is no ~ fuzzy or proximity operator.'],
     [';', 'Remove it or put a space in its place.'],
     ['#', 'Remove it or put a space in its place.'],
     ['$', 'Remove it or put a space in its place.'],
     ['`', 'Remove it or put a space in its place.'],
   ])('tells the caller what to write instead of %j', (char, advice) => {
     expect(guard(`a:x${char}y`)?.message).toBe(
-      `Search query holds "${char}" at position 4, a character openFDA refuses anywhere in a query, quoted or escaped. ${advice}`,
+      `Search query holds "${char}" at position 4, a character no search takes, quoted or escaped. ${advice}`,
     );
   });
 
   it('says a non-ASCII character has no place in a query at all', () => {
     expect(guard(`brand_name:"Ozempic${cp(0xae)}"`)?.message).toBe(
-      'Search query holds U+00AE at position 20, a character openFDA refuses anywhere in a query, quoted or escaped. openFDA accepts only printable ASCII in a query: remove it or put a space in its place.',
+      'Search query holds U+00AE at position 20, a character no search takes, quoted or escaped. A search takes only printable ASCII: remove it or put a space in its place.',
     );
   });
 
   /*
-   * openFDA stores accented names unaccented: openfda.brand_name:"Neoral" answers
-   * 1 on drug/label, while "N oral" and "Noral" answer 0. A character whose
-   * canonical decomposition, combining marks dropped, is ASCII letters gets that
-   * spelling as its advice; the guard still rejects the query.
+   * openFDA stores most accented names unaccented: openfda.brand_name:"Neoral"
+   * answers 1 on drug/label, while "N oral" and "Noral" answer 0. Some keep the
+   * accent: device_name:ProtegeAI answers 2 on device/510k, prot*g*ai 7. A
+   * character whose canonical decomposition, combining marks dropped, is ASCII
+   * letters gets both spellings as its advice; the guard still rejects the query.
    */
   it.each([
     [0xe9, 'U+00E9', 'e'],
@@ -503,7 +504,7 @@ describe('the guard refuses each character openFDA refuses (#103)', () => {
     const error = guard(`openfda.brand_name:"N${cp(codePoint)}oral"`);
     expect(error?.data).toMatchObject({ reason: 'malformed_search' });
     expect(error?.message).toBe(
-      `Search query holds ${name} at position 22, a character openFDA refuses anywhere in a query, quoted or escaped. openFDA accepts only printable ASCII in a query: write "${letter}" in its place.`,
+      `Search query holds ${name} at position 22, a character no search takes, quoted or escaped. A search takes only printable ASCII: write "${letter}" in its place. Some names keep the accent: * in the letter's place, outside quotes, finds those too.`,
     );
   });
 
@@ -518,7 +519,7 @@ describe('the guard refuses each character openFDA refuses (#103)', () => {
     [0x301, 'U+0301'],
   ])('keeps the remove-or-space advice for code point %i (%s)', (codePoint, name) => {
     expect(guard(`a:"x${cp(codePoint)}"`)?.message).toBe(
-      `Search query holds ${name} at position 5, a character openFDA refuses anywhere in a query, quoted or escaped. openFDA accepts only printable ASCII in a query: remove it or put a space in its place.`,
+      `Search query holds ${name} at position 5, a character no search takes, quoted or escaped. A search takes only printable ASCII: remove it or put a space in its place.`,
     );
   });
 
@@ -553,7 +554,7 @@ describe('the guard refuses each character openFDA refuses (#103)', () => {
   });
 
   it('advertises the refused characters and values in its when and recovery', () => {
-    expect(malformedSearchError.when).toMatch(/character openFDA refuses/);
+    expect(malformedSearchError.when).toMatch(/character no search takes/);
     expect(malformedSearchError.when).toContain('a date that does not exist');
     expect(malformedSearchError.recovery).toMatch(/character or value the message names/);
   });
@@ -870,6 +871,28 @@ describe('letter case, after every other rewrite (#156)', () => {
       'products.brand_name.exact:(telmisartan and hydrochlorothiazide)',
       'products.brand_name.exact:("TELMISARTAN AND HYDROCHLOROTHIAZIDE")',
     ],
+    // #177 — a listed value in an inner group, with a longer one after it: 33,599 → 33,605,
+    // 390,614 → 390,744, and 17 → 33.
+    [
+      'cosmetic/event',
+      'report_type:((non-expedited (periodic)) OR expedited (15-day))',
+      'report_type:(("Non-Expedited (Periodic)") OR "Expedited (15-Day)")',
+    ],
+    [
+      'cosmetic/event',
+      'report_type:(expedited (15-day) OR (non-expedited (periodic)) OR expedited (15-day))',
+      'report_type:("Expedited (15-Day)" OR ("Non-Expedited (Periodic)") OR "Expedited (15-Day)")',
+    ],
+    [
+      'device/event',
+      'patient.sequence_number_outcome:((death or not applicable) OR life threatening)',
+      'patient.sequence_number_outcome:((Death OR "Not Applicable") OR "Life Threatening")',
+    ],
+    [
+      'drug/shortages',
+      'therapeutic_category:(((medical imaging) OR inborn errors) OR total parenteral nutrition)',
+      'therapeutic_category:((("Medical Imaging") OR "Inborn Errors") OR "Total Parenteral Nutrition")',
+    ],
   ])('on %s sends %j as %j, and the same again', (endpoint, search, expected) => {
     expect(sent(endpoint, search)).toBe(expected);
     expect(sent(endpoint, expected)).toBe(expected);
@@ -888,6 +911,78 @@ describe('letter case, after every other rewrite (#156)', () => {
     ['an uncataloged path', 'drug/shortages', 'status_code:"current"'],
   ])('leaves %s as written', (_what, endpoint, search) => {
     expect(sent(endpoint, search)).toBe(search);
+  });
+});
+
+/*
+ * #184 — `search-barcodes.test.ts` tables what each barcode goes out as. These hold
+ * where the step stands: ahead of the refused-character check and of every step
+ * that would read a scan's characters as syntax.
+ */
+describe('a barcode on identifiers.id, before every other rewrite (#184)', () => {
+  const ctx = createMockContext({ errors: [malformedSearchError] });
+  const GS = String.fromCharCode(0x1d);
+  const STENT = 'identifiers.id:"08717648227325"';
+  const prepared = (search: string) => prepareSearch('device/udi', search, ctx);
+
+  it.each([
+    ['identifiers.id:(01)08717648227325(17)280328', STENT],
+    ['identifiers.id:"(01)08717648227325(17)280328"', STENT],
+    [`identifiers.id:010871764822732510LOT-1${GS}17280328`, STENT],
+    [`identifiers.id:"010871764822732510LOT-1${GS}17280328"`, STENT],
+    ['identifiers.id:+B614AB20001/$$+722C00129/16D20220126C', 'identifiers.id:"B614AB20001"'],
+    // Beside clauses the later steps rewrite.
+    [
+      'identifiers.id:+B614AB20001/$$+722C00129/16D+and+is_rx:TRUE',
+      'identifiers.id:"B614AB20001" AND is_rx:true',
+    ],
+    [
+      "identifiers.id:'(01)08717648227325' and mri_safety:'MR Conditional'",
+      `${STENT} AND mri_safety:"MR Conditional"`,
+    ],
+    [
+      'identifiers.id:(041167080450 or (01)08717648227325(17)280328) publish_date:2018',
+      'identifiers.id:(("00041167080450" OR "041167080450") OR "08717648227325") publish_date:[20180101 TO 20181231]',
+    ],
+    [
+      'identifiers.id:(01)08717648227325 AND catalog_number:1550325-12',
+      `${STENT} AND catalog_number:"1550325-12"`,
+    ],
+  ])('sends %j as %j, says so, and changes nothing when sent again', (search, sent) => {
+    const first = prepared(search);
+    expect(first.search).toBe(sent);
+    expect(first.searchNotice).toContain(
+      'Sent each barcode on identifiers.id as device/udi stores it',
+    );
+    const again = prepared(sent);
+    expect(again.search).toBe(sent);
+    expect(again.searchNotice ?? '').not.toContain('barcode');
+  });
+
+  it.each([
+    // The rewrite before it changes the length, and the position is still the caller's.
+    ['identifiers.id:(01)08717648227325(17)280328 AND brand_name:"a$b"', '"$" at position 62'],
+    ['brand_name:"a;b" AND identifiers.id:+B614AB20001/$$+7', '";" at position 14'],
+    ['identifiers.id:(01)SKU$12(17)280328', '"$" at position 23'],
+    // A secondary barcode names no device.
+    ['identifiers.id:"+$$7G580I22120AXA"', '"$" at position 18'],
+    // The same scan on another field is refused as before.
+    ['catalog_number:"+B614AB20001/$$+7"', '"$" at position 30'],
+  ])('refuses %j, naming the character where the caller wrote it', (search, named) => {
+    expect(() => prepared(search)).toThrow(named);
+  });
+
+  it('gives the notice for a bare scan with no device number, sent whole', () => {
+    const { search, searchNotice } = prepared('identifiers.id:(01)N/A(17)280328 AND is_rx:true');
+    expect(search).toBe('identifiers.id:"(01)N/A(17)280328" AND is_rx:true');
+    expect(searchNotice).toBe(
+      'Found no device number in `"(01)N/A(17)280328"`, so it went out as one value.',
+    );
+  });
+
+  it('leaves the same search alone on every other endpoint', () => {
+    const search = 'identifiers.id:"(01)08717648227325(17)280328"';
+    expect(prepareSearch('device/event', search, ctx)).toEqual({ search, searchNotice: undefined });
   });
 });
 

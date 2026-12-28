@@ -21,18 +21,21 @@ import {
 } from '@/mcp-server/tools/format-utils.js';
 import { cursorInput, cursorOutputShape } from '@/mcp-server/tools/pagination-cursor.js';
 import {
-  blankAsUnset,
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldSelection,
   fieldsDescription,
-  optionalSortExpression,
   pageLimit,
   pageMetaOutput,
   searchNoticeField,
   skipInput,
   sortDescription,
+  sortExpression,
 } from '@/mcp-server/tools/schema-utils.js';
-import { SEARCH_SYNTAX_NOTE, searchInput } from '@/mcp-server/tools/search-expression.js';
+import {
+  SEARCH_ALIASES,
+  SEARCH_SYNTAX_NOTE,
+  searchInput,
+} from '@/mcp-server/tools/search-expression.js';
 import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
   canvasIdInput,
@@ -182,20 +185,21 @@ function nsdeRecordLines(r: Record<string, unknown>): string[] {
 export const lookupNdcTool = tool('openfda_lookup_ndc', {
   description: `Look up drugs in the NDC (National Drug Code) Directory. Identify drug products by NDC code, find active ingredients, packaging details, or manufacturer info. Set dataset to nsde to resolve an 11-digit NDC or a package whose marketing ended. Pair with openfda_get_drug_label using the returned openfda.spl_set_id (as set_id) or brand_name to read the package insert.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
+  inputAliases: { ...SEARCH_ALIASES, ndc: 'search' },
 
   input: z.object({
     search: searchInput().describe(
       `openFDA search query, e.g. product_ndc:"0363-0218", brand_name:"aspirin", generic_name:"metformin", labeler_name:"walgreen", active_ingredients.name:"ASPIRIN". With dataset nsde each field takes one spelling: package_ndc11:"00093171201" (11 digits), package_ndc:"0093-1712-01" (hyphenated; "0093-1712" reaches every package of the product), proprietary_name:"Warfarin Sodium" (the whole name, case-sensitive). ${SEARCH_SYNTAX_NOTE}`,
     ),
-    dataset: blankAsUnset(z.enum(['ndc', 'nsde']).default('ndc'), {
-      field: 'dataset',
-      tool: 'openfda_lookup_ndc',
-    }).describe(
-      'ndc: the NDC Directory, currently listed products with their packaging. nsde: the NDC SPL Data Elements file, one flat row per package keyed by its 11-digit package_ndc11, ended packages included.',
-    ),
-    sort: optionalSortExpression('openfda_lookup_ndc').describe(
-      sortDescription({ example: 'marketing_start_date:desc' }),
-    ),
+    dataset: z
+      .enum(['ndc', 'nsde'])
+      .default('ndc')
+      .describe(
+        'ndc: the NDC Directory, currently listed products with their packaging. nsde: the NDC SPL Data Elements file, one flat row per package keyed by its 11-digit package_ndc11, ended packages included.',
+      ),
+    sort: sortExpression()
+      .optional()
+      .describe(sortDescription({ example: 'marketing_start_date:desc' })),
     limit: pageLimit('drug/ndc', 'Records per page; a record grows with its packaging list.'),
     skip: skipInput,
     cursor: cursorInput,

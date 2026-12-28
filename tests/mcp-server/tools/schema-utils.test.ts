@@ -19,19 +19,24 @@ import {
   CONJOINED_ARRAY_NOTICE_TOPIC,
   fieldsDescription,
   limitAboveCapError,
+  notSortableError,
   OPENFDA_MAX_SKIP,
   PAGE_SIZES,
   type PageSize,
   pageLimit,
   pageLimitBy,
   pageMetaOutput,
+  pageMetaWithFilesOutput,
   pageSizeNotice,
   paginationLimitReachedError,
+  queryError,
+  queryTooLongError,
   resolvePageSize,
   SKIP_DESCRIPTION,
   searchNoticeField,
   skipInput,
   sortDescription,
+  upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { LEFT_OUT_NOTICE_TOPIC } from '@/services/openfda/record-projection.js';
 
@@ -69,12 +74,16 @@ describe('PAGE_SIZES', () => {
       'device/510k': { default: 10, cap: 175 },
       'device/pma': { default: 25, cap: 575 },
       'device/classification': { default: 25, cap: 600 },
+      'device/udi': { default: 25, cap: 575 },
       'animalandveterinary/event': { default: 25, cap: 450 },
       'drug/shortages': { default: 25, cap: 1000 },
       'tobacco/problem': { default: 25, cap: 1000 },
       'drug/ndc': { default: 25, cap: 1000 },
       'other/nsde': { default: 25, cap: 1000 },
       'drug/label': { default: 5, cap: 1000 },
+      'drug/purplebook': { default: 25, cap: 1000 },
+      'drug/rems': { default: 10, cap: 1000 },
+      'device/ai-enabled': { default: 25, cap: 1000 },
       count: { default: 100, cap: 1000 },
     });
   });
@@ -411,20 +420,20 @@ describe('the advertised limit schema', () => {
 /* --- shared descriptions (#109) --- */
 
 describe('sortDescription', () => {
-  it('states the grammar, cataloged form handling, and the index order of an unsorted search', () => {
+  it('states the grammar, cataloged form handling, and the stored order of an unsorted search', () => {
     expect(sortDescription()).toBe(
-      "A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated. Bare or .exact works for cataloged fields. A search without sort returns openFDA's index order, not relevance.",
+      'A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated. Bare or .exact works for cataloged fields. A search without sort returns stored order, not relevance.',
     );
   });
 
-  it('places the example after the grammar and the newest-first default before the index order', () => {
+  it('places the example after the grammar and the newest-first default before the stored order', () => {
     expect(
       sortDescription({
         example: 'report_date:desc,status.exact:asc',
         newest: 'report_date:desc (event_date_initiated:desc on the device recall endpoint)',
       }),
     ).toBe(
-      "A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated, e.g. report_date:desc,status.exact:asc. With neither search nor sort, records come newest first by report_date:desc (event_date_initiated:desc on the device recall endpoint). Bare or .exact works for cataloged fields. A search without sort returns openFDA's index order, not relevance.",
+      'A field path with :asc or :desc (any letter case; :ascending and :descending also work), several comma-separated, e.g. report_date:desc,status.exact:asc. With neither search nor sort, records come newest first by report_date:desc (event_date_initiated:desc on the device recall endpoint). Bare or .exact works for cataloged fields. A search without sort returns stored order, not relevance.',
     );
   });
 
@@ -478,6 +487,35 @@ describe('pageMetaOutput', () => {
       required: ['total', 'skip', 'limit', 'lastUpdated'],
       additionalProperties: false,
     });
+  });
+
+  it('says what lastUpdated means for a file, and nothing else, on a tool that pages FDA data files', () => {
+    const { properties, ...rest } = z.toJSONSchema(pageMetaOutput);
+    expect(z.toJSONSchema(pageMetaWithFilesOutput)).toEqual({
+      ...rest,
+      properties: {
+        ...properties,
+        lastUpdated: {
+          type: 'string',
+          description:
+            'Dataset last updated date or, for an FDA data file, the newest date or month it covers',
+        },
+      },
+    });
+  });
+});
+
+describe('the errors openFDA and an FDA data file both raise', () => {
+  it.each([queryError, queryTooLongError, notSortableError])(
+    '$reason blames neither source',
+    ({ when }) => {
+      expect(when).not.toMatch(/openFDA|HTTP/);
+    },
+  );
+
+  it('upstream_error covers both sources', () => {
+    expect(upstreamError.when).toContain('openFDA answered 5xx');
+    expect(upstreamError.when).toContain('an FDA data file could not be read');
   });
 });
 

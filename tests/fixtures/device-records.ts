@@ -300,3 +300,249 @@ export const SPARSE_CLASSIFICATION: Record<string, unknown> = {
   device_name: 'Example Device Type',
   device_class: '3',
 };
+
+/**
+ * Stand-in for the `gmdn_terms` block `device/udi` returns: its keys, with invented
+ * values, since the real codes, names, and definitions are licensed.
+ */
+export const GMDN_BLOCK = [
+  {
+    code: 'LICENSED-CODE',
+    name: 'LICENSED-NAME',
+    definition: 'LICENSED-DEFINITION',
+    implantable: 'true',
+    code_status: 'LICENSED-STATUS',
+  },
+];
+
+/**
+ * Live `device/udi` records captured 2026-12-28 (dataset `last_updated`
+ * 2026-12-01): a stent (paired sizes, two storage conditions, no submission
+ * number), a pacemaker (two product codes, one submission number under three
+ * supplements), and a dressing (nested package identifiers, sizes as text).
+ * Every one carries {@link GMDN_BLOCK} where the live record has its own.
+ */
+export const LIVE_UDI: Record<string, unknown>[] = [
+  {
+    has_donation_id_number: 'false',
+    mri_safety: 'MR Conditional',
+    record_status: 'Published',
+    is_labeled_as_nrl: 'false',
+    is_rx: 'true',
+    commercial_distribution_status: 'In Commercial Distribution',
+    device_description:
+      'XIENCE Sierra™ Everolimus Eluting Coronary Stent System 3.25 mm x 12 mm / Rapid-Exchange',
+    public_device_record_key: '7ab43751-54e9-4e7e-8462-24102c950bc7',
+    has_serial_number: 'false',
+    storage: [
+      {
+        type: 'Storage Environment Temperature',
+        high: { unit: 'Degrees Celsius', value: '25' },
+        low: { unit: 'Degrees Celsius', value: '15' },
+      },
+      {
+        type: 'Special Storage Condition, Specify',
+        special_conditions: 'Store in a dry, dark, cool place. Protect from light.',
+      },
+    ],
+    public_version_date: '2025-07-25',
+    commercial_distribution_end_date: '2028-03-28',
+    sterilization: { is_sterile: 'true', is_sterilization_prior_use: 'false' },
+    is_direct_marking_exempt: 'false',
+    public_version_number: '8',
+    labeler_duns_number: '964569052',
+    is_labeled_as_no_nrl: 'false',
+    identifiers: [{ id: '08717648227325', type: 'Primary', issuing_agency: 'GS1' }],
+    is_single_use: 'true',
+    is_otc: 'false',
+    version_or_model_number: '1550325-12',
+    has_manufacturing_date: 'false',
+    brand_name: 'XIENCE Sierra™',
+    is_combination_product: 'true',
+    is_kit: 'false',
+    product_codes: [
+      {
+        code: 'NIQ',
+        name: 'Coronary drug-eluting stent',
+        openfda: {
+          device_name: 'Coronary Drug-Eluting Stent',
+          medical_specialty_description: 'Unknown',
+          regulation_number: '',
+          device_class: '3',
+        },
+      },
+    ],
+    device_count_in_base_package: '1',
+    is_pm_exempt: 'false',
+    has_lot_or_batch_number: 'true',
+    customer_contacts: [{ phone: '+1(800)227-9902', email: 'AV.CUSTOMERCARE@AV.ABBOTT.COM' }],
+    catalog_number: '1550325-12',
+    company_name: 'ABBOTT VASCULAR INC.',
+    public_version_status: 'Update',
+    has_expiration_date: 'true',
+    is_hct_p: 'false',
+    gmdn_terms: GMDN_BLOCK,
+    publish_date: '2018-06-01',
+    device_sizes: [
+      { type: 'Stent Length', value: '12', unit: 'Millimeter' },
+      { type: 'Stent Diameter', value: '3.25', unit: 'Millimeter' },
+    ],
+  },
+  {
+    has_donation_id_number: 'false',
+    mri_safety: 'MR Conditional',
+    record_status: 'Published',
+    is_labeled_as_nrl: 'false',
+    is_rx: 'true',
+    commercial_distribution_status: 'In Commercial Distribution',
+    device_description: 'IPG W1DR01 AZURE XT DR MRI USA',
+    public_device_record_key: 'e1d5b2d3-eabc-4367-aa7b-5d45fd01afcf',
+    has_serial_number: 'true',
+    storage: [
+      {
+        type: 'Storage Environment Temperature',
+        high: { unit: 'Degrees Fahrenheit', value: '131' },
+        low: { unit: 'Degrees Fahrenheit', value: '0' },
+      },
+    ],
+    public_version_date: '2025-01-30',
+    sterilization: { is_sterile: 'true', is_sterilization_prior_use: 'false' },
+    is_direct_marking_exempt: 'false',
+    public_version_number: '4',
+    labeler_duns_number: '006261481',
+    is_labeled_as_no_nrl: 'false',
+    identifiers: [{ id: '00763000316846', type: 'Primary', issuing_agency: 'GS1' }],
+    is_single_use: 'true',
+    is_otc: 'false',
+    version_or_model_number: 'W1DR01',
+    has_manufacturing_date: 'false',
+    brand_name: 'Azure™ XT DR MRI SureScan™',
+    is_combination_product: 'false',
+    is_kit: 'false',
+    product_codes: [
+      {
+        code: 'LWP',
+        name: 'Implantable pulse generator, pacemaker (non-CRT)',
+        openfda: {
+          device_name: 'Implantable Pulse Generator, Pacemaker (Non-Crt)',
+          medical_specialty_description: 'Unknown',
+          regulation_number: '',
+          device_class: '3',
+        },
+      },
+      {
+        code: 'NVZ',
+        name: 'Pulse generator, permanent, implantable',
+        openfda: {
+          device_name: 'Pulse Generator, Permanent, Implantable',
+          medical_specialty_description: 'Unknown',
+          regulation_number: '',
+          device_class: '3',
+        },
+      },
+    ],
+    premarket_submissions: [
+      { submission_number: 'P980035', supplement_number: '667' },
+      { submission_number: 'P980035', supplement_number: '694' },
+      { submission_number: 'P980035', supplement_number: '788' },
+    ],
+    device_count_in_base_package: '1',
+    is_pm_exempt: 'false',
+    has_lot_or_batch_number: 'false',
+    customer_contacts: [{ phone: '+1(800)633-8766', email: 'Corporate.UDI@medtronic.com' }],
+    company_name: 'MEDTRONIC, INC.',
+    public_version_status: 'Update',
+    has_expiration_date: 'false',
+    is_hct_p: 'false',
+    gmdn_terms: GMDN_BLOCK,
+    publish_date: '2021-01-08',
+  },
+  {
+    has_donation_id_number: 'false',
+    mri_safety: 'MR Unsafe',
+    record_status: 'Published',
+    is_labeled_as_nrl: 'false',
+    is_rx: 'true',
+    commercial_distribution_status: 'In Commercial Distribution',
+    public_device_record_key: 'cd4ab973-c7c4-48d6-851e-c62912cc3ab5',
+    has_serial_number: 'false',
+    storage: [
+      {
+        type: 'Special Storage Condition, Specify',
+        special_conditions: 'Do not use if package is damaged and consult IFU. Do not resterilize.',
+      },
+    ],
+    public_version_date: '2022-12-08',
+    sterilization: {
+      is_sterile: 'true',
+      is_sterilization_prior_use: 'false',
+      sterilization_methods: ['Dry Heat Sterilization', 'Ethylene Oxide'],
+    },
+    is_direct_marking_exempt: 'false',
+    public_version_number: '1',
+    labeler_duns_number: '305524696',
+    is_labeled_as_no_nrl: 'true',
+    identifiers: [
+      {
+        id: '05708932730570',
+        type: 'Package',
+        issuing_agency: 'GS1',
+        unit_of_use_id: '05708932730563',
+        quantity_per_package: '24',
+        package_status: 'In Commercial Distribution',
+        package_type: 'Shipper Box',
+      },
+      { id: '05708932730587', type: 'Primary', issuing_agency: 'GS1' },
+    ],
+    is_single_use: 'true',
+    is_otc: 'false',
+    version_or_model_number: '39639',
+    has_manufacturing_date: 'false',
+    brand_name: 'Biatain Silicone Ag',
+    is_combination_product: 'true',
+    is_kit: 'false',
+    product_codes: [
+      {
+        code: 'FRO',
+        name: 'Dressing, wound, drug',
+        openfda: {
+          device_name: 'Dressing, Wound, Drug',
+          medical_specialty_description: 'Unknown',
+          regulation_number: '',
+          device_class: 'U',
+        },
+      },
+    ],
+    premarket_submissions: [{ submission_number: 'K191536', supplement_number: '000' }],
+    device_count_in_base_package: '1',
+    is_pm_exempt: 'false',
+    has_lot_or_batch_number: 'true',
+    customer_contacts: [{ phone: '+1(800)533-0464', email: 'healthcarecs@coloplast.com' }],
+    catalog_number: '39639',
+    company_name: 'Coloplast A/S',
+    public_version_status: 'New',
+    has_expiration_date: 'true',
+    is_hct_p: 'false',
+    gmdn_terms: GMDN_BLOCK,
+    publish_date: '2022-11-30',
+    device_sizes: [
+      { type: 'Length', value: '6', unit: 'Inch' },
+      { type: 'Device Size Text, specify', text: 'Dressing Shape Square' },
+      { type: 'Length', value: '15', unit: 'Centimeter' },
+      { type: 'Device Size Text, specify' },
+    ],
+  },
+];
+
+/** A `device/udi` record without a description, sizes, catalog number, submissions, storage, or contacts. */
+export const SPARSE_UDI: Record<string, unknown> = {
+  public_device_record_key: '0f0e0d0c-0000-4000-8000-000000000001',
+  brand_name: 'Icy Hot SmartRelief',
+  version_or_model_number: '08045',
+  company_name: 'CHATTEM, INC.',
+  mri_safety: 'Labeling does not contain MRI Safety Information',
+  commercial_distribution_status: 'Not in Commercial Distribution',
+  identifiers: [{ id: '00041167080450', type: 'Primary', issuing_agency: 'GS1' }],
+  product_codes: [],
+  publish_date: '2016-09-24',
+};

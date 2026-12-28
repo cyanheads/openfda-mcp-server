@@ -571,14 +571,14 @@ describe('openfda_search_drug_approvals (edge cases)', () => {
     expect(text).toContain('Prescription');
   });
 
-  it('format renders the metadata header, then "No drug application records found.", for empty results (#68)', () => {
+  it('format renders the metadata header, then "No drug records found.", for empty results (#68)', () => {
     const content = searchDrugApprovalsTool.format!({
       meta: { total: 0, skip: 0, limit: 10, lastUpdated: '2026-07-31' },
       results: [],
     });
 
     expect(textOf(content)).toBe(
-      '**0 total results** (returned: 0, skip: 0, limit: 10) | Data updated: 2026-07-31\n\nNo drug application records found.',
+      '**0 total results** (returned: 0, skip: 0, limit: 10) | Data updated: 2026-07-31\n\nNo drug records found.',
     );
   });
 
@@ -1268,7 +1268,7 @@ describe('search delimiter precheck (#38)', () => {
     const search = 'a:"x" or b:"y" and c:"z"';
     const sent = 'a:"x" OR b:"y" AND c:"z"';
     const notice =
-      'openFDA gives AND and OR no precedence: here `b:"y"` and `c:"z"` are required, and `a:"x"` is ignored. Write `(a:"x" OR b:"y") AND c:"z"` or `a:"x" OR (b:"y" AND c:"z")`.';
+      'AND and OR have no precedence: here `b:"y"` and `c:"z"` are required, and `a:"x"` is ignored. Write `(a:"x" OR b:"y") AND c:"z"` or `a:"x" OR (b:"y" AND c:"z")`.';
 
     it.each([
       ['openfda_search_recalls', searchRecallsTool, { category: 'food' }, 1],
@@ -1349,7 +1349,7 @@ describe('search delimiter precheck (#38)', () => {
     };
     expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(error.message).toBe(
-      'Search query holds ";" at position 20, a character openFDA refuses anywhere in a query, quoted or escaped. Remove it or put a space in its place.',
+      'Search query holds ";" at position 20, a character no search takes, quoted or escaped. Remove it or put a space in its place.',
     );
     expect(error.data).toMatchObject({
       reason: 'malformed_search',

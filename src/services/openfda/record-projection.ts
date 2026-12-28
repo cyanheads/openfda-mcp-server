@@ -22,6 +22,7 @@
 import { Buffer } from 'node:buffer';
 import { z } from '@cyanheads/mcp-ts-core';
 import { markdown } from '@cyanheads/mcp-ts-core/utils';
+import { isGmdnPath } from '@/services/openfda/gmdn-terms.js';
 
 /** A `fields` projection: the paths one call cuts its records to. */
 interface FieldsProjection {
@@ -436,8 +437,10 @@ export function omissionLine(result: OmissionFields): string | null {
  * endpoint's `include` takes — or, where the endpoint leaves nothing out, with
  * that fact, since the record may well carry the path. An entry that does ask
  * for one is named when no record on the page carries it; a `fields` page leaves
- * that to {@link projectionNotice}, which checks every joined path. Entries are
- * caller text and ride as code spans; the table's paths ride as text.
+ * that to {@link projectionNotice}, which checks every joined path. An entry
+ * naming the licensed GMDN block is told so, unless `fields` names the block and
+ * the projection notice already has. Entries are caller text and ride as code
+ * spans; the table's paths ride as text.
  */
 export function includeNotice(
   endpoint: string,
@@ -446,10 +449,13 @@ export function includeNotice(
 ): string | undefined {
   if (!include?.length) return;
   const leftOut = leftOutAt(endpoint);
-  const asked = [...new Set(include)].map((entry) => ({
-    entry,
-    paths: includedPaths(leftOut, entry),
-  }));
+  const entries = [...new Set(include)];
+  const withheld = entries.filter(
+    (entry) => isGmdnPath(entry) && !page.projected_fields?.some(isGmdnPath),
+  );
+  const asked = entries
+    .filter((entry) => !isGmdnPath(entry))
+    .map((entry) => ({ entry, paths: includedPaths(leftOut, entry) }));
   const ignored = asked.filter(({ paths }) => paths.length === 0).map(({ entry }) => entry);
   const absent =
     page.projected_fields || page.results.length === 0
@@ -464,6 +470,7 @@ export function includeNotice(
   const notices = [
     ignored.length > 0 ? `include ignored ${codeSpans(ignored)}: ${takes}` : '',
     absent.length > 0 ? notCarriedNotice([...new Set(absent)]) : '',
+    withheld.length > 0 ? withheldNotice(withheld) : '',
   ];
   return notices.filter(Boolean).join(' ') || undefined;
 }
@@ -488,7 +495,9 @@ export function includeDescription(
  * did not project.
  *
  * An absent path is reported rather than rejected: openFDA records are sparse, so
- * a path missing from one page is not proof it is misspelled. One sentence source
+ * a path missing from one page is not proof it is misspelled. A path in the
+ * licensed GMDN block is absent by this server's doing, so it is reported as
+ * withheld instead. One sentence source
  * for both surfaces, like the oversized-record notice — {@link projectionLine}
  * renders it into `content[]` and the handler puts it on `enrichment.notice`.
  *
@@ -504,8 +513,21 @@ export function projectionNotice(
   const paths = result.projected_fields;
   if (!paths) return;
   const projected = `Records projected to the requested fields (${codeSpans(paths)}) plus each record's identity key; every other field is left out on request.`;
-  const absent = result.results.length > 0 ? pathsNotCarried(result.results, paths) : [];
-  return absent.length === 0 ? projected : `${projected} ${notCarriedNotice(absent)}`;
+  const withheld = paths.filter(isGmdnPath);
+  const asked = paths.filter((path) => !isGmdnPath(path));
+  const absent = result.results.length > 0 ? pathsNotCarried(result.results, asked) : [];
+  return [
+    projected,
+    absent.length > 0 ? notCarriedNotice(absent) : '',
+    withheld.length > 0 ? withheldNotice(withheld) : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+/** The sentence naming requested paths of the licensed GMDN block, which no record carries at any time. */
+function withheldNotice(paths: readonly string[]): string {
+  return `${codeSpans(paths)} withheld: GMDN terms are licensed from The GMDN Agency, so this server leaves them off every record. A search on gmdn_terms still filters.`;
 }
 
 /** The sentence naming requested paths no record on the page carries. */

@@ -49,14 +49,18 @@ import {
   fieldSelection,
   fieldsDescription,
   limitAboveCapError,
-  optionalSortExpression,
   pageLimitBy,
   pageMetaOutput,
   searchNoticeField,
   skipInput,
   sortDescription,
+  sortExpression,
 } from '@/mcp-server/tools/schema-utils.js';
-import { optionalSearchInput, SEARCH_SYNTAX_NOTE } from '@/mcp-server/tools/search-expression.js';
+import {
+  optionalSearchInput,
+  SEARCH_ALIASES,
+  SEARCH_SYNTAX_NOTE,
+} from '@/mcp-server/tools/search-expression.js';
 import { runSearchPage, searchPageErrors } from '@/mcp-server/tools/search-page.js';
 import {
   canvasIdInput,
@@ -239,6 +243,7 @@ function cosmeticLines(r: Record<string, unknown>): string[] {
 export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
   description: `Search adverse event reports across drugs, food, devices, and cosmetics. Use to investigate safety signals, find reports for a specific product, or explore reactions by demographics.${STAGING_WORKFLOW}`,
   annotations: { readOnlyHint: true },
+  inputAliases: SEARCH_ALIASES,
 
   input: z.object({
     category: z
@@ -247,9 +252,11 @@ export const searchAdverseEventsTool = tool('openfda_search_adverse_events', {
     search: optionalSearchInput('openfda_search_adverse_events').describe(
       `openFDA search query, e.g. patient.drug.medicinalproduct:"aspirin", patient.reaction.reactionmeddrapt:"nausea" AND serious:"1". Omit both search and sort to browse the newest reports first. ${SEARCH_SYNTAX_NOTE}`,
     ),
-    sort: optionalSortExpression('openfda_search_adverse_events').describe(
-      `${sortDescription({ newest: NEWEST_FIRST_NOTE })} Sortable date fields are category-specific: drug → receivedate (or receiptdate), food → date_created (or date_started), device → date_received (or date_of_event), cosmetic → initial_received_date (or latest_received_date).`,
-    ),
+    sort: sortExpression()
+      .optional()
+      .describe(
+        `${sortDescription({ newest: NEWEST_FIRST_NOTE })} Sortable date fields are category-specific: drug → receivedate (or receiptdate), food → date_created (or date_started), device → date_received (or date_of_event), cosmetic → initial_received_date (or latest_received_date).`,
+      ),
     limit: pageLimitBy(
       'category',
       [
