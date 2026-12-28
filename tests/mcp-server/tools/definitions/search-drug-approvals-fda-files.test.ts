@@ -236,10 +236,10 @@ describe.each([
   });
 
   it('answers a skip past the ceiling openFDA has as a page past the end', async () => {
-    const { failed, page } = await call({ dataset: 'rems', skip: 30_000 });
+    const { failed, page } = await call({ dataset, skip: 30_000 });
     expect(failed).toBe(false);
     expect(page.results).toEqual([]);
-    expect(page.notice).toMatch(/^No records at skip=30000: \d+ matched/);
+    expect(page.notice).toMatch(new RegExp(`^No records at skip=30000: ${total} matched`));
   });
 
   it('clamps a limit above its cap', async () => {
@@ -330,6 +330,23 @@ describe('a staged file dataset', DUCKDB_SUITE, () => {
       'Alvimopan Shared System REMS',
       'Lenalidomide',
     ]);
+  });
+
+  it('tells a caller who compares a REMS flag with text that the flag is no text', async () => {
+    const { page } = await call({ dataset: 'rems', limit: 1, stage: true });
+    await expect(
+      queryStagedRows(
+        TENANT,
+        page.canvas_id ?? '',
+        `SELECT rems_id FROM ${page.canvas_table} WHERE dispenser_certification = 'certified'`,
+      ),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining("Could not convert string 'certified' to BOOL"),
+      data: {
+        reason: 'invalid_query',
+        recovery: { hint: expect.stringContaining('REMS flags are BOOLEAN') },
+      },
+    });
   });
 
   it('gives SQL that finds the program where one product meets both clauses', async () => {

@@ -40,12 +40,12 @@ const SQL_REJECTION_DETAIL: Record<string, string> = {
 
 /**
  * Recovery for a SELECT that prepared and then failed on a staged value. Staged
- * scalars are VARCHAR, so the common case is a CAST meeting a value that does
- * not convert — the invalid_query contract hint (check names, fix the SQL) does
- * not name that fix.
+ * scalars are VARCHAR but for the REMS flags, so the common case is a CAST
+ * meeting a value that does not convert — the invalid_query contract hint (check
+ * names, fix the SQL) does not name that fix.
  */
 const SQL_EXECUTION_HINT =
-  'Staged scalars are text: wrap the conversion in TRY_CAST, or filter out the rows the message names before converting them.';
+  'Staged scalars are text: wrap the conversion in TRY_CAST, or filter out the rows the message names before converting them. REMS flags are BOOLEAN: compare them with true or false.';
 
 /**
  * Recovery when the read-only gate blocks a lateral table function (most
