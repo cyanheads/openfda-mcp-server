@@ -1,6 +1,6 @@
 # openfda-mcp-server: design
 
-This server gives language-model agents read-only access to the [openFDA API](https://open.fda.gov/apis/). This file holds what the code cannot show: what each tool is for, how openFDA behaves where the code depends on it, and the decisions in force with their reasons.
+This server gives language-model agents read-only access to the [openFDA API](https://open.fda.gov/apis/) and to a few [datasets FDA publishes as files](#decisions-datasets-read-from-fda-files). This file holds what the code cannot show: what each tool is for, how openFDA behaves where the code depends on it, and the decisions in force with their reasons.
 
 Parameters, output fields, and error texts are in the tool definitions (`src/mcp-server/tools/definitions/`). Environment variables are in the README's [Configuration](../README.md#configuration) section. Calling advice for agents is in `skills/openfda-guide/SKILL.md`.
 
@@ -8,7 +8,7 @@ A measured figure carries its date. The datasets grow, so a later reading will d
 
 - [Purpose and tools](#purpose-and-tools)
 - [How openFDA behaves](#how-openfda-behaves)
-- Decisions: [search](#decisions-search) · [paging and size](#decisions-paging-and-size) · [drug profile](#decisions-drug-profile) · [counts and the field catalog](#decisions-counts-and-the-field-catalog) · [labels](#decisions-labels) · [other search tools](#decisions-other-search-tools) · [rendering](#decisions-rendering) · [staging](#decisions-datacanvas-staging) · [mirror](#decisions-local-bulk-mirror) · [errors](#decisions-errors)
+- Decisions: [search](#decisions-search) · [paging and size](#decisions-paging-and-size) · [drug profile](#decisions-drug-profile) · [counts and the field catalog](#decisions-counts-and-the-field-catalog) · [labels](#decisions-labels) · [other search tools](#decisions-other-search-tools) · [FDA files](#decisions-datasets-read-from-fda-files) · [rendering](#decisions-rendering) · [staging](#decisions-datacanvas-staging) · [mirror](#decisions-local-bulk-mirror) · [errors](#decisions-errors)
 - [References](#references)
 
 ---
@@ -22,7 +22,7 @@ The callers are agents answering questions about FDA-regulated products: whether
 - **A zero reads as a safety finding.** openFDA often answers a misread query with HTTP 200 and the wrong records, or with none. The server says what it searched, how openFDA read the query, and what it left out.
 - **`content[]` and `structuredContent` carry the same data.** Clients forward one or the other to the model, so neither is cut alone.
 
-The 24 endpoints share one query interface (`search`, `count`, `sort`, `limit`, `skip`), so one service, `src/services/openfda/openfda-service.ts`, sends every request. Each tool adds its defaults, its guards, and its rendering.
+The 24 endpoints share one query interface (`search`, `count`, `sort`, `limit`, `skip`), so one service, `src/services/openfda/openfda-service.ts`, sends every openFDA request. Each tool adds its defaults, its guards, and its rendering.
 
 ### Tool map
 
@@ -33,25 +33,24 @@ The 24 endpoints share one query interface (`search`, `count`, `sort`, `limit`, 
 | `openfda_search_recalls` | Enforcement reports for drugs, food, and devices, and the device recall database with root causes | `drug/enforcement`, `food/enforcement`, `device/enforcement`, `device/recall` |
 | `openfda_count_values` | Top values, distributions, and trends over a whole match, on any endpoint | all 24 |
 | `openfda_get_drug_label` | Label text by section | `drug/label` |
-| `openfda_search_drug_approvals` | Drugs@FDA applications, Orange Book patents and exclusivities, Complete Response Letters | `drug/drugsfda`, `drug/orangebook`, `transparency/crl` |
-| `openfda_search_device_clearances` | 510(k) clearances, PMA approvals, and the product-code classification registry | `device/510k`, `device/pma`, `device/classification` |
+| `openfda_search_drug_approvals` | Drugs@FDA applications, Orange Book patents and exclusivities, Complete Response Letters, Purple Book biologics and their biosimilars, REMS programs | `drug/drugsfda`, `drug/orangebook`, `transparency/crl`; the last two are FDA files, `drug/purplebook` and `drug/rems` |
+| `openfda_search_device_clearances` | 510(k) clearances, PMA approvals, the product-code classification registry, FDA's list of AI-enabled devices, and any device by its barcode or model number | `device/510k`, `device/pma`, `device/classification`, `device/udi`; the list is an FDA file, `device/ai-enabled` |
 | `openfda_lookup_ndc` | Currently listed drug products, or any package by its 11-digit NDC, ended ones included | `drug/ndc`, `other/nsde` |
 | `openfda_search_animal_events` | Adverse event reports for veterinary products | `animalandveterinary/event` |
 | `openfda_search_drug_shortages` | Shortage status, reason, and timeline per presentation | `drug/shortages` |
 | `openfda_search_tobacco_reports` | Problem reports on tobacco products and e-cigarettes | `tobacco/problem` |
-| `openfda_describe_fields` | The searchable fields of an endpoint, and the form in which each counts, sorts, and matches | none, reads the catalog |
+| `openfda_describe_fields` | The searchable fields of an endpoint or FDA file, and the form in which each counts, sorts, and matches | none, reads the catalog |
 | `openfda_dataframe_describe` | Tables and columns on a DataCanvas | none |
 | `openfda_dataframe_query` | Read-only SQL over staged tables | none |
 | `openfda_dataframe_drop` | Delete one staged table; off unless the operator enables it | none |
 
 ### Endpoints that only count
 
-Four endpoints are reachable through `openfda_count_values` and have no search tool. Give one a search tool when a use for its individual records appears. openFDA serves a few endpoints that no tool reaches, such as `other/historicaldocument` (2026-12-25).
+Three endpoints are reachable through `openfda_count_values` and have no search tool. Give one a search tool when a use for its individual records appears. openFDA serves a few endpoints that no tool reaches, such as `other/historicaldocument` (2026-12-25).
 
 | Endpoint | Why no search tool |
 |:---------|:-------------------|
 | `device/registrationlisting` | Useful mostly for facility lookups; 510(k), PMA, and recall records answer more questions |
-| `device/udi` | 4.9 million very granular device identifiers; most device questions are answered by 510(k) or classification records |
 | `device/covid19serology` | Narrow domain |
 | `other/substance` | Reference data; a count answers which substances exist |
 
@@ -59,8 +58,8 @@ Four endpoints are reachable through `openfda_count_values` and have no search t
 
 - **Each rule a description states is written once, and shared text stays short.** A client loads the whole tool catalog before its first call, so a rule repeated on ten tools is paid for ten times and drifts. Shared builders hold the text (`sortDescription`, `fieldsDescription`, `SKIP_DESCRIPTION`, `SEARCH_SYNTAX_NOTE`, `stageInput`, `canvasIdInput`). A description repeated on two or more tools stays within 300 bytes and a shared clause within 120, and `tests/mcp-server/tools/definitions/wire-contract.test.ts` enforces both along with a ceiling on the total.
 - **A description keeps only what prevents a silent wrong answer.** A rule the server enforces by rejecting or normalizing the input is left out, since the enforcement tells the caller.
-- **Common wrong parameter names are accepted and never advertised.** `drug_name` and `name` read as `drug`, `field` as `count`, and `sql` as `query` (`inputAliases`). An alias sent beside its parameter is rejected.
-- **An empty string on an optional string or enum input counts as omitted.** Form-based clients send `""` for an unset field. A blank `search` gets a notice, a whitespace-only string is still rejected, and `OPENFDA_BLANK_AS_UNSET=false` rejects `""` too.
+- **Common wrong parameter names are accepted and never advertised.** `query`, `_query`, and `_search` read as `search` on every tool that takes one, `ndc` as `search` on `openfda_lookup_ndc`, `drug_name` and `name` as `drug`, `field` as `count`, and `sql` as `query` on `openfda_dataframe_query` (`inputAliases`). An alias sent beside its parameter is rejected, except that `search` wins over `_query` and `_search`. Those two are listed because the framework drops an undeclared `_` name, which would answer a filtered question with the whole dataset.
+- **An empty string on an optional input counts as omitted.** Form-based clients send `""` for an unset field. The framework reads it that way, and `src/index.ts` passes it `OPENFDA_BLANK_AS_UNSET`, so `false` rejects `""`. A whitespace-only string is always rejected. `search` alone has a wrapper of its own (`blankSearchAsUnset`), because a blank one gets a notice. The `openfda.input.blank_as_unset` metric therefore counts `search` only, once per parse, so a call the framework repairs adds more than one; `mcp.input.coerced` counts the calls that needed a blank removed elsewhere.
 
 ---
 
@@ -83,12 +82,16 @@ openFDA is a REST API over Elasticsearch. The facts below were read from live re
 - **`AND` and `OR` have no precedence.** openFDA uses Lucene's classic parser, which reads `a AND b OR c` as `+a +b c`: `c` is ignored, and the total is that of `a AND b` (241 drug recalls either way, 2026-12-25).
 - **Each clause is tested against the whole record.** Two `AND`-ed clauses on fields under one array can be met by different entries: `submissions.submission_type:"ORIG" AND submissions.review_priority:"PRIORITY"` matches an application with an `ORIG` submission and a separate `PRIORITY` one. A `NOT` or `_missing_:` clause is met only when no entry holds the value.
 - **On the enforcement endpoints an ungrouped `OR` loses records.** `drug/enforcement`, `food/enforcement`, and `device/enforcement` share one index, and openFDA appends its own product-type clause to `search`. A top-level `A OR B` then matches only `B`: food `cheese OR milk` answers 1,688 ungrouped and 3,165 inside parentheses (2026-12-25). On the other endpoints, and for a query with no top-level `OR`, parentheses change nothing.
+- **A barcode on `identifiers.id` goes out as `device/udi` stores it** (`search-barcodes.ts`), here and on `openfda_count_values`. The field holds the device number alone and matches it whole, so a scan, a number without its leading zeros, or a lowercase one matches nothing as typed. A bare `(01)…(17)…` is worse: openFDA reads the parentheses as a group and answers with 34,858 unrelated devices (2026-12-28). The step reads the caller's text before anything that parses it, because a scan holds `( ) + / $`. An unpadded or lowercase number also goes out as typed, since about 1,100 records keep a 12- or 13-digit number and nine a lowercase one. Only `01…` without parentheses needs a check digit that fits. Elsewhere the digit settles nothing, and 212 devices are stored under a number whose digit is wrong (`00008315920000`). `(01)` with 12 or 13 digits is padded too: device event reports write it that way over 220,000 times. A number in the parts a box prints (`0 41167 08045 0`) is joined where its digit fits, which an NDC or a phone number seldom does. Text around a number stays as typed.
+  - **The scans are the ones [FDA lists per issuing agency](https://www.fda.gov/media/96648/download)**: GS1 with the number anywhere in it, HIBCC (`+…/$$…`), and ICCBBA (`=/…`, and `=)…` on blood bags).
+  - **A HIBCC number typed with `+` alone can end in a check character, which is not stored.** The number without it also goes out only where HIBCC's sum gives that character. Dropping the last character of every such number would add another device to the answer: it does for 7 of 1,490 stored ones.
 - **openFDA's documentation writes a space as `+`** because it shows the URL form. Sent decoded, a `+` inside a phrase is a literal plus: `reactionmeddrapt.exact:"INJECTION+SITE+PAIN"` matches 0 reports and the spaced phrase 299,526 (2026-10-26). A `+` can be data (`brand_name.exact:"Bausch + Lomb"` on `device/udi`, `device_name.exact:Knee+` on `device/510k`), and a leading `+field:` is Lucene's required operator.
 - **An unquoted hyphen splits a term on a text field.** The analyzer reads `recall_number:D-0123-2024` as `D OR 0123 OR 2024`, which matches 18,219 of 18,237 drug recalls where the quoted form matches 1 (2026-12-25). Keyword and date fields are not split.
 - **An unquoted slash is refused or splits.** openFDA rejects `nirmatrelvir/ritonavir` and can read `a/b/c` as several terms, since `/` opens a regular expression.
 - **Quotes on a text field ask for a phrase**, which can sit inside a longer stored value. The analyzer drops punctuation inside it. `*` is the only wildcard, and it is literal inside quotes.
 - **Loose forms change the match with no error.** Single quotes around a value and a comparator split from its value (`> 100`) both leave words that are searched in every field. A lowercase `to` in a range answers HTTP 500.
-- **Some characters are refused anywhere in a query**, inside a phrase and after a backslash alike: `!`, `#`, `$`, `;`, `?`, `^`, `|`, `~`, the backtick, every whitespace character but the space, and everything outside printable ASCII. The reply is HTTP 400 `Search not supported`, which echoes the whole query and never names the character. There is no boost or fuzzy operator. Names are stored without accents.
+- **Some characters are refused anywhere in a query**, inside a phrase and after a backslash alike: `!`, `#`, `$`, `;`, `?`, `^`, `|`, `~`, the backtick, every whitespace character but the space, and everything outside printable ASCII. The reply is HTTP 400 `Search not supported`, which echoes the whole query and never names the character. There is no boost or fuzzy operator.
+- **Most names are stored without accents, and some keep them.** A plain letter misses the ones that do: `device_name:ProtegeAI` matches 2 on `device/510k` and `device_name:prot*g*ai` 7, `brand_name:Protege` misses the `Protégé` records on `device/udi`, and `products.name_brand:creme` misses `CRÈME` on `food/event` (2026-12-28). Since the accent itself is refused, `*` in its place is the only way to them, and only outside quotes. No accented drug name turned up on the drug endpoints.
 - **A clause on a text field with no letter or digit is dropped.** The rest of the query answers without it, so `recalling_firm:"..."` returns every recall. Beside a word it changes nothing: `(Smith & Nephew)` and `(Smith Nephew)` match the same device recalls.
 - **A trailing backslash escapes whatever openFDA appends.** On `drug/enforcement`, `recalling_firm:pfizer\` swallows the space before the product-type clause and answers HTTP 200 with 18,856 records, other product types included, where `recalling_firm:pfizer` has 155. Where nothing is appended it is a parser error.
 
@@ -148,7 +151,7 @@ What a delimiter means depends on where it stands, and a backslash escapes the n
 
 openFDA adds a harmonized `openfda` object (brand and generic names, manufacturer, RxCUI, NDC, pharmacologic class) where it linked a record to a product.
 
-- Drug events hold it under `patient.drug` and device events under `device`. Food, cosmetic, animal, tobacco, Orange Book, Complete Response Letter, and NSDE records have none.
+- Drug events hold it under `patient.drug`, device events under `device`, and UDI records under `product_codes`, where it describes the product code. Food, cosmetic, animal, tobacco, Orange Book, Complete Response Letter, and NSDE records have none.
 - **Coverage is partial**, so an `openfda.*` miss is no proof of absence. It is filled on 3,097 of 18,043 drug enforcement reports (2026-10-26), 12,526 of 29,452 Drugs@FDA applications (2026-11-10), and 1,437 of 1,596 shortage records (2026-12-11).
 - `openfda.is_original_packager` is stored only as true, on 65,436 of the 87,575 labels that have a block (2026-11-10). Repackagers' labels lack it.
 - On Drugs@FDA the block drops a biologic's suffix: `TRASTUZUMAB` for `TRASTUZUMAB-PKRB`.
@@ -177,8 +180,8 @@ openFDA adds a harmonized `openfda` object (brand and generic names, manufacture
 
 A caller's `search` runs through `prepareSearch` (`src/mcp-server/tools/search-expression.ts`) before any request. It rejects what openFDA would misread, rewrites forms that have one reading, and sends the rest with a notice. Inline pages, staging, cursors, mirror lookups, echoes, and count notices all use the string it returns.
 
-- **Every `search` is sent inside one pair of parentheses.** That makes `OR` a union on the enforcement endpoints and changes nothing elsewhere. `buildUrl` in `openfda-service.ts` adds them, so echoes and the mirror gate keep the string without them.
-- **Field names and boolean structure are left to openFDA.** It names an unknown field in its own error, and `openfda_describe_fields` covers discovery. The service forwards the string it is given, which `tests/services/openfda/openfda-service-security.test.ts` asserts.
+- **Every `search` sent to openFDA goes inside one pair of parentheses.** That makes `OR` a union on the enforcement endpoints and changes nothing elsewhere. `buildUrl` in `openfda-service.ts` adds them, so echoes and the mirror gate keep the string without them.
+- **On an openFDA endpoint, field names and boolean structure are left to openFDA.** It names an unknown field in its own error, and `openfda_describe_fields` covers discovery. The service forwards the string it is given, which `tests/services/openfda/openfda-service-security.test.ts` asserts.
 - **An empty result carries guidance.** Its notice names the endpoint's own product field, a few cataloged field paths, and any clause whose letter case could be the reason. This reaches agents that never call `openfda_describe_fields`.
 
 ### Rejected before the request
@@ -192,8 +195,8 @@ Each of these fails as `malformed_search`, with the character, position, or valu
 
 ### Rewritten to the one form openFDA reads
 
-- **Only a form with one reading is rewritten** (`search-rewrites.ts`): single quotes around a value, a lowercase `to` in a range, a comparator split from its value, and `and`, `or`, or `not` where it can only be an operator.
-- **Lowercase operator words are capitalized by position.** `and` and `or` are capitalized between two operands, unless both are unquoted words (`Johnson and Johnson`). `not` is capitalized before a clause, a group, or a quoted value, and after `AND` or `OR`. Anywhere else it stays a word, because `product NOT sterile` would return the opposite records.
+- **Only a form with one reading is rewritten** (`search-rewrites.ts`): single quotes around a value, a lowercase `to` in a range, a comparator split from its value, and `and`, `or`, or `not` where it can only be an operator. The one exception is `and` between two names on five fields that list several values per record, which is sent both ways with a notice (next section).
+- **Lowercase operator words are capitalized by position.** `and` and `or` are capitalized between two operands, unless both are unquoted words (`Johnson and Johnson`). In a `field:( … )` group they are capitalized there too, unless the field can store the word (next section). `not` is capitalized before a clause, a group, or a quoted value, and after `AND` or `OR`. Anywhere else it stays a word, because `product NOT sterile` would return the opposite records.
 - **Curly quotes and typographic dashes are folded to ASCII where their position allows one reading**, with a notice: double quotes always, an apostrophe between letters, a dash between letters or digits. In any other position they are refused characters.
 - **A `+` becomes a space only where it separates** (`spaceSeparatorPluses`, `search-plus.ts`): beside an operator word, after a closing delimiter, or before the next `field:`. Reading every `+` as a space would break values that hold one and turn a leading `+field:` from required to optional (435,387 records became 12,065,512). A query written with the required operator keeps it.
 - **A `+` inside a phrase is never rewritten**, since it can be data. An empty result with one gets a hint that shows the spaced phrase.
@@ -207,11 +210,19 @@ These rules apply to a keyword field or `.exact` form that the field catalog rec
 - **A value is sent in its stored case where the catalog settles that case and the value cannot match as written** (`rewriteLetterCase`, `search-letter-case.ts`). On a `never-lower` field only an all-lowercase value with no wildcard changes, since a mixed-case one may be stored that way. Queries the server suggests follow the same rule, and there a mixed-case name is offered both ways.
 - **Ranges, comparisons, regular expressions, and existence clauses go as written**, because case changes what a comparison matches.
 - **A case the catalog does not settle is named after an empty result, never guessed.** Inside a whole-value `field:( … )` group, `letterCaseHint` groups contiguous unquoted words as one run (`sponsor_name:(Fake Pharma Corp)`) instead of naming each word separately.
-- **Settled multi-word `storedValues` inside `field:( … )` rewrite to their quoted stored form** (`rewriteGroupStoredValues`, `search-letter-case.ts`): `status:(To Be Discontinued OR Current)` becomes `status:("To Be Discontinued" OR Current)` and `patient.sequence_number_outcome:(death or not applicable)` becomes `patient.sequence_number_outcome:(Death OR "Not Applicable")`.
-- **A lowercase `and`, `or`, or `not` in a `field:( … )` group stays a word where a stored value can hold it in lowercase** (`storesLowercaseWords`, `field-catalog.ts`), and lowercase `and` between unquoted words also stays part of the value on a field marked `storesAnd`: `sponsor_name:(smith and nephew)` becomes `sponsor_name:("SMITH AND NEPHEW")` and `products.brand_name.exact:(telmisartan and hydrochlorothiazide)` becomes `products.brand_name.exact:("TELMISARTAN AND HYDROCHLOROTHIAZIDE")` (never quoting `"AND"` alone), while `or` and `and not` remain operators and notices that split a `storesAnd` name at uppercase `AND` also offer the whole quoted name. `proprietary_name:(Oxycodone and Acetaminophen)` goes out as written with a notice.
+- **Settled multi-word `storedValues` inside `field:( … )` rewrite to their quoted stored form**, at any depth of nested groups (`rewriteGroupStoredValues`, `search-letter-case.ts`): `status:(To Be Discontinued OR Current)` becomes `status:("To Be Discontinued" OR Current)` and `patient.sequence_number_outcome:(death or not applicable)` becomes `patient.sequence_number_outcome:(Death OR "Not Applicable")`.
+- **A lowercase `and`, `or`, or `not` in a `field:( … )` group stays a word where a stored value can hold it in lowercase** (`storesLowercaseWords`, `field-catalog.ts`), and lowercase `and` between unquoted words also stays part of the value on a field marked `storesAnd`, the five below aside: `sponsor_name:(smith and nephew)` becomes `sponsor_name:("SMITH AND NEPHEW")` and `products.brand_name.exact:(telmisartan and hydrochlorothiazide)` becomes `products.brand_name.exact:("TELMISARTAN AND HYDROCHLOROTHIAZIDE")` (never quoting `"AND"` alone), while `or` and `and not` remain operators and notices that split a `storesAnd` name at uppercase `AND` also offer the whole quoted name. `proprietary_name:(Oxycodone and Acetaminophen)` goes out as written with a notice.
+- **On five `storesAnd` fields a lowercase `and` between two unquoted names is sent both ways, with a notice** (`andJoins` in the catalog; `joinNames`, `search-rewrites.ts`): `(metformin and glipizide)` becomes `("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE))`. The five are the `.exact` forms of `patient.drug.activesubstance.activesubstancename`, `patient.drug.openfda.brand_name`, and `patient.drug.openfda.generic_name` on `drug/event`, `active_ingredients.name` on `drug/ndc`, and `reactions` on `food/event`. Their records list several values each, so `and` can join two drugs, and they store combination products under names with `AND`. On the other 12 a record usually holds one name, a combination product's included.
+  - Either reading alone can answer 0 where the other holds every report, and a caller who reads only the total would take it as the answer. `sacubitril and valsartan` is 116,184 reports as one name and none joined; `metformin and glipizide` is 20,928 joined and none as one name (2026-12-28).
+  - Reports with the combination product and reports with both drugs are together the answer to "both drugs": 34,515 for `lisinopril and hydrochlorothiazide`, 24,350 of them joined and 10,270 as one name. The notice writes the whole search each way alone, for a caller who wants one of the two.
+  - Each value of several words is sent as one, since openFDA would split it beside `AND`: `("OXYCODONE HYDROCHLORIDE" AND ACETAMINOPHEN)`. A hyphenated word belongs to its value, so the step runs before the one that quotes such words.
+  - The two readings are one operand. They take parentheses of their own beside another operand, and after a sign or `NOT`, which then covers both: `(aspirin and not amoxicillin and clavulanate potassium)` is 539,747 reports, and 0 with `NOT` on amoxicillin alone.
+  - Beside a quoted value, a clause, a range, or a group, or before an excluded value, `and` has one reading and gets no notice.
+  - Three names are sent as one name or as three values. A stored pair beside a third is neither: `(sacubitril and valsartan and aspirin)` answers 0, where `("SACUBITRIL AND VALSARTAN" AND ASPIRIN)` answers 5,317.
+  - Reading a comma before `and` as a sign of one name was rejected, as a second rule for a case that sending both already covers.
 - **Open-vocabulary multi-word runs beside an operator or modifier on a whole-value field stay as written with a notice** (`search-reading.ts`), including case-insensitive `.exact` forms such as `patient.reaction.reactionmeddrapt.exact`. openFDA splits bare space-separated single-word codes beside `OR` (`product_code:(DXN MNH OR LZG)` matches 1,622 records, identical to `DXN OR MNH OR LZG`), so auto-quoting them would drop working calls; the notice offers the quoted or escaped-wildcard form.
 - **The `+` around a lowercase operator word marks where a value ends** (`readOperatorPluses`, `search-plus.ts`). It is read before letter case is applied, which would otherwise turn `product_code:(dxn+or+mnh)` into one value that matches nothing.
-  - `or` separates two values, and `not` after `and` or `or` negates the next. `and` separates them unless the field is marked `storesAnd`: 17 of the 138 fields with a settled case store names such as `SMITH AND NEPHEW` (2026-12-25). `to` is always text, and so is the whole of a term that opens with `not`.
+  - `or` separates two values, and `not` after `and` or `or` negates the next. `and` separates them unless the field is marked `storesAnd`: 17 of the 138 fields with a settled case store names such as `SMITH AND NEPHEW` (2026-12-25). On the five that also list several values, a term with `and` between names goes on as its spaced form, in a group of its own where it stands beside another operand, for `joinNames` to read both ways. `to` is always text, and so is the whole of a term that opens with `not`.
   - The words of one value become a phrase, or a term with escaped spaces when it holds a `*`.
   - Parentheses are added where a value would otherwise leave its field (`product_code:dxn+or+mnh`), or where openFDA would ignore an operand beside an `AND` (`product_code:(lzg or dxn+and+mnh)`). A term joined by `or`, or one under `NOT`, has a second reading there and gets none.
   - A term with a value whose case is open stays as typed, because half of it would match and the total would look complete. So does a term on a field searched by word, or on an uncataloged path, where the word can be text (`salt+and+vinegar`).
@@ -236,10 +247,10 @@ A matched search with two required clauses under one array gets a notice that na
 
 - **The per-entry answer is a notice with SQL.** The server cannot make openFDA match per entry, but a staged table holds each array as a `JSON` column, so one `EXISTS` condition answers it. The lateral `UNNEST` form is avoided because the SQL gate refuses it. `openfda_count_values` names the endpoint's search tool instead, since a count has no table.
 - **A pair counts only when every match must meet both clauses**, as the classic parser reads the group: `a AND b OR c` still pairs `a` and `b`, while an optional operand openFDA ignores beside a required one (and any subgroup under it) neither pairs inside itself nor propagates clauses upward. Clauses joined only by `OR`, the same field twice, two arrays, and a negated clause beside a positive one raise nothing.
-- **Every comparison in the SQL is at least as wide as openFDA's.** Terms use `ILIKE` on their words, because stored values hold more words, other punctuation, lists, or another case. Dates compare by day as text, with partial dates padded to their first day. A required clause dropped no entry that meets it in 1,200 random searches over live records. The known exception is a number written another way (`5.0` for a stored `5`).
+- **Every comparison in the SQL is at least as wide as openFDA's.** Terms use `ILIKE` on their words, because stored values hold more words, other punctuation, lists, or another case. Dates compare by day as text, with partial dates padded to their first day. A substring is too wide where no stored value is a list: on `device/udi` a value compares from end to end, since `device_sizes.value:"3"` would also find `3.25`, and on an FDA data file by whole words, since `products.application_type:NDA` would also find every `ANDA`. A required clause dropped no entry that meets it in 1,200 random searches over live records. The known exception is a number written another way (`5.0` for a stored `5`).
 - **A clause the SQL cannot state is left out only where that widens it, and is named.** A caller who runs the SQL alone would otherwise take the extra entries as matches. A negated clause that every match satisfies is left out as well, since the wider comparison could drop an entry openFDA let through: `NOT exclusivity.exclusivity_code:"NP"` would drop one coded `NPP`.
 - **A pair inside `NOT (a AND b)` gets a sentence and no SQL.** openFDA also drops records whose different entries meet the two, and negating the wider condition would drop records that belong.
-- **`OBJECT_ARRAY_PATHS` lists what has been surveyed** (`field-catalog.ts`): eight endpoints with arrays, and `transparency/crl` and `other/nsde` with none. An endpoint missing from it has not been read. `drug/orangebook` `products` holds one entry per record, so two of its own fields raise nothing, while a pair under `products.active_ingredients` does.
+- **`OBJECT_ARRAY_PATHS` lists what has been surveyed** (`field-catalog.ts`): ten datasets with arrays, and `transparency/crl` and `other/nsde` with none. An endpoint missing from it has not been read. `drug/orangebook` `products` holds one entry per record, so two of its own fields raise nothing, while a pair under `products.active_ingredients` does.
 
 ### Queries the server builds from a drug name
 
@@ -297,6 +308,7 @@ A matched search with two required clauses under one array gets a notice that na
 - **Reports sort by the date FDA first received them:** `receivedate` on drug and `initial_received_date` on cosmetic events. `latest_received_date` would lead with follow-ups to old reports.
 - **Shortages sort on `update_date`**, which puts a new posting near the top as well.
 - **Drugs@FDA sorts by latest submission status date, supplements included.** That is not the approval date, and the description says so.
+- **Device identifier records sort on `publish_date`**, which every record has. `public_version_date` would lead with edits to old devices.
 - **Labels, NDC records, and classification have no default sort.** Labels and NDC lookups require a `search`, and a classification record carries no date.
 - **No tie-breaker is added**, since openFDA keeps ties in a stable order across pages (checked 2026-11-10).
 
@@ -346,7 +358,7 @@ The selection searches the typed name: NDAs and BLAs by ingredient, and any appl
 
 An application ranks as its best product. The first tier where two differ decides:
 
-1. A brand name equal to the input (tier 2), else opening with the input followed by whitespace (tier 1) — neither when the input consists solely of the product's ingredient words and connectives.
+1. A brand name equal to the input, else one opening with it when some match's brand is the input and then a space. No brand counts when any match lists the input as an ingredient: every typed word is an ingredient word of one of its products, or a connective.
 2. One ingredient, or several when the key names a combination.
 3. Ingredients with no biologic suffix (`-aacf`), one of them opening with the key's words unless the key names a combination.
 4. `reference_drug: "Yes"`.
@@ -354,7 +366,9 @@ An application ranks as its best product. The first tier where two differ decide
 6. Prescription or over-the-counter, over discontinued, over tentative or none.
 7. The lowest application number, the original filing.
 
-- **Tier 1 requires trailing whitespace, not a hyphen.** That keeps hyphenated compounds such as `CORTROPHIN-ZINC` (`NDA009854`, discontinued) below `PURIFIED CORTROPHIN GEL` (`NDA008975`, marketed) while promoting space-qualified lines such as `LOESTRIN FE 1/20` (`NDA017354`) and `OGESTREL 0.5/50-21` (`ANDA075406`). `nameMatch` stays on `startsWithWords` so sole hyphenated brands (`TOPROL-XL`, `DURAGESIC-100`) still classify as `'brand'`.
+- **Whether a brand counts is read off the whole page of matches, once per call.** A product can be named for an ingredient it does not list: `NDA020079` is `METHOTREXATE SODIUM` and lists only salts and dextrose, so checking each product against its own ingredients would rank it above every methotrexate application. When the page is cut at 100, the application that lists the name can lie past the cut. Brands then count, and the notice says how many matches were ranked.
+- **A brand that opens with the name ranks above one that only contains it.** For `Loestrin`, `LOESTRIN FE 1/20` (`NDA017354`) comes before `LO LOESTRIN FE` (`NDA022501`).
+- **A brand with a hyphen after the name counts only beside one with a space there.** `ISOVUE-250` (`NDA018735`) then ranks level with `ISOVUE READI` (`NDA220583`), and a later tier decides. With no spaced brand matched, `CORTROPHIN-ZINC` (`NDA009854`, discontinued) stays below `PURIFIED CORTROPHIN GEL` (`NDA008975`, marketed). Rejected: counting every hyphen, which puts `CORTROPHIN-ZINC` first, and counting one only before a digit, which misses `NAPHCON-A`. `nameMatch` stays on `startsWithWords`, so a sole hyphenated brand (`TOPROL-XL`, `DURAGESIC-100`) still classifies as `'brand'`.
 - **The ranking reads `products[]`, never the `openfda` block**, which is missing on most applications and drops a biologic's suffix.
 - **`reference_drug` ranks after the ingredient tiers** because no BLA carries it.
 - **More than 100 matches raises a notice**, since the drug's own application may lie beyond them.
@@ -378,7 +392,7 @@ Each section is picked by a rule and names its product. The first record of an a
 
 ### The field catalog
 
-`field-catalog.ts` lists searchable fields for all 24 endpoints. It feeds `openfda_describe_fields`, the empty-result hints, the letter-case and date rewrites, and the count and sort errors.
+`field-catalog.ts` lists searchable fields for all 24 endpoints, and takes those of the three FDA files from `field-catalog-files.ts`. It feeds `openfda_describe_fields`, the empty-result hints, the letter-case and date rewrites, and the count and sort errors.
 
 - **Count form, sort form, and letter case are recorded per field from live probes.** `fields.yaml` cannot give them, and count and sort forms differ on 19 fields. Probing at runtime was rejected: `Nothing to count` can be about the data instead of the field, and an unscoped count takes seconds on the large indexes. An index remap needs a new probe.
 - **A runtime probe is only a fallback.** An expression outside the catalog that answers `Nothing to count` under a `search` is asked once more without it.
@@ -392,7 +406,7 @@ Each section is picked by a rule and names its product. The first record of an a
 - **A period that is still open is marked partial**, with the newest date counted in it, because records can stop months before the dataset's update date.
 - **A tally that matched records with no value for the field is empty, not an error.**
 - **Rows with no value or no numeric count are left out, and the notice says how many.**
-- **Counting a per-record identifier is allowed with a notice.** The catalog marks 14 such fields, `safetyreportid` among them. The notice points to the search tool's total, which is what the caller usually wants.
+- **Counting a per-record identifier is allowed with a notice.** The catalog marks 15 such fields, `safetyreportid` among them. The notice points to the search tool's total, which is what the caller usually wants.
 - **A truncated staged table points here**, since a `GROUP BY` over it describes only the staged rows.
 
 ---
@@ -414,11 +428,76 @@ A label page is one or more documents, so `openfda_get_drug_label` is sized by s
 
 ## Decisions: other search tools
 
-- **One approvals tool serves three datasets.** They share every input and answer one kind of question, so a `dataset` selector replaces three near-identical tools. It defaults to Drugs@FDA.
+- **One approvals tool serves five datasets.** They share every input and answer one kind of question, so a `dataset` selector replaces five near-identical tools. It defaults to Drugs@FDA. [Two are files FDA publishes](#decisions-datasets-read-from-fda-files).
 - **An empty NDC Directory page names the NSDE search.** An 11-digit NDC, an unhyphenated one, and an ended package all miss in the Directory and are found in NSDE. An unhyphenated 10-digit NDC is ambiguous, because the padding zero can belong to any segment, so its three spellings are named. The match refuses a letter, digit, underscore, or hyphen on either side, which keeps it off dates, UPCs, and UUIDs.
 - **A search on a masked animal brand name is explained, not rewritten.** Every record stores `MSK`, so a brand filter returns a zero that reads as a clean safety record. The description, the catalog, and the empty-result notice point to the ingredient name without `.exact`, and to the registration number. `content[]` labels the value as masked, and `structuredContent` keeps it.
 - **Code meanings live in one module that the catalog also reads** (`drug-event-codes.ts`, `device-codes.ts`), so `openfda_describe_fields` and the rendered report cannot disagree. `content[]` shows the label beside the code, and every other surface keeps the raw code. A code FDA's reference leaves undefined, or labels twice, renders raw. Two of its misspellings are corrected (`049` oropharyngeal, `057` subconjunctival).
-- **`format()` chooses a layout by record shape**, because it never sees the input. A device recall is recognized by `product_res_number`, a letter by `letter_date`, and an Orange Book product by a top-level `product_number`. Under the enforcement heading a device recall would print as unnumbered and unclassified.
+- **`format()` chooses a layout by record shape**, because it never sees the input. A device recall is recognized by `product_res_number`, a letter by `letter_date`, a REMS program by `rems_id`, a Purple Book presentation by `bla_number`, and an Orange Book product by a top-level `product_number`, which a presentation has too and so is asked last. Under the enforcement heading a device recall would print as unnumbered and unclassified.
+
+---
+
+## Decisions: datasets read from FDA files
+
+Some answers are in no openFDA endpoint but in a CSV file on FDA's own site. The server reads the file, holds it in memory, and searches it itself (`src/services/fda-files/`). Figures are from 2026-12-28.
+
+| Dataset | What only it answers | Records |
+|:--------|:---------------------|--------:|
+| `drug/purplebook` | Which biosimilars a biologic has, and which presentations are interchangeable. Also the 385 BLAs licensed by CBER, none of which is in Drugs@FDA | 2,261 presentations |
+| `drug/rems` | Whether a drug has a REMS (a restricted-use safety program) in force, and what it requires. A label or a `REMS` supplement outlives the program | 342 programs |
+| `device/ai-enabled` | Which authorized devices use AI. A 510(k) record has no such marker, and a search for AI words in `device_name` finds 90 of the 1,687 on the list that are in `device/510k` | 1,709 authorizations |
+
+- **A file is a dataset of a search tool that exists, not a tool of its own.** Its records then page, project with `fields`, and stage as openFDA records do, with the same code: `OpenFdaService.query()` answers a file's name from the file, and everything above it is unaware. The names are this server's, and none is ever sent to `api.fda.gov`.
+- **`openfda_count_values` does not take them.** Staging the search and grouping in SQL gives the same tally.
+- **Every page states what its dataset cannot show** (`coverage` in `search-page.ts`), an empty page included. A blank exclusivity date read as "no exclusivity", or a moved REMS read as an ended one, is a wrong answer that looks complete.
+- **A record carries an application number as Drugs@FDA spells it** (`BLA125057`, `NDA203479`), so it leads to the other datasets, labels, and recalls.
+
+### Reading a file
+
+- **A refusal is never read as an empty dataset.** `accessdata.fda.gov` turns away some `User-Agent` values, Bun's default among them, with a redirect to a page that answers 404. Followed, that is the answer for a month not posted yet. So redirects are not followed, any 3xx is a failure, and the header names this server and its version. An HTML body, a missing column, a row with too few or too many cells, and a file with no records fail too. Each is a retryable `upstream_error` that names the file.
+- **Nothing is served past its lifetime.** A dataset stays in memory for six hours, and callers who need it at once share one load. When a refresh fails, the call fails: an old copy would answer "is there a REMS now" with the past.
+- **The Purple Book reader starts at the current month and goes back up to six on a 404.** FDA posts a month between its 25th and the 14th of the next, and in late 2025 may have fallen three behind.
+- **The Purple Book reader takes every way FDA has written a cell.** The format changes from month to month (23 files, January 2025 to November 2026), and a reader built on one month would misread another without failing:
+  - BLA numbers lack their leading zeros in 11 months, and product numbers in 8. Both are padded, so a record keeps its identity.
+  - Dates have two-digit years in 12 months, in some rows or all. A year is read only where one century fits. `13-Mar-24` is 1924 on 88 allergenic extracts, and the BLA numbers old enough for that (10xxxx) also have approvals from 2025 and 2026. Those cells keep FDA's text. Over all 12 months the rule gives no date in the wrong century and leaves about 90 of 2,200 unread.
+  - A missing reference product is blank in some months and `N/A` in others. Both leave the field out.
+- **`Exclusivity Expiration Date` is not a field.** FDA has left it blank on every row since January 2025. Searching it would answer "none", where the unknown-field error names the three exclusivity dates FDA fills.
+- **A REMS row that names a program missing from the program file fails its file.** Dropped, it would hide a program. None does today, and no program lacks a version. Six have no product rows and come back without `products`.
+- **A REMS flag in words the reader does not know fails the file.** Read as unknown, a change in how FDA writes its flags would leave every program without a status, and `status:current` would find none.
+
+### Searching a file
+
+- **A query means here what it means on openFDA.** It goes through the same preparation, and the evaluator (`file-search.ts`) walks the tree `parseSearch` builds with the same reading of `AND`, `OR`, and `NOT`, so the notice about mixing them stays true.
+- **What cannot be right is an error, not a zero.** openFDA answers an unknown field with no matches. Here it fails and lists the fields the dataset has. So do a regular expression, a range on a field that is not a date, a value on a date field that is no date, a boolean that is neither `true` nor `false`, and an unknown value on a field that takes only a few (`fewValues` in the catalog). `status:active` is FDA's own word for a program in force, and zero would read as "no REMS".
+- **Words match in any letter case and without accents**, and split at every mark but a period or comma between two digits. That is openFDA's split, except that a period, an apostrophe, or an underscore between letters splits too: `Reddy` finds `Dr. Reddy's`.
+- **`*` is matched without building a regular expression from caller text**, and a `search` holds at most 8,000 characters, since it runs without a pause.
+- **A page shares its records with every other call**, so nothing downstream may write to one.
+
+### Whether a REMS is in force
+
+The answer decides whether a caller is told a drug is restricted, and no single column gives it. The first row that applies wins:
+
+| Test | `status` | Programs |
+|:-----|:---------|---------:|
+| `Inactive_Flag` is `Inactive` | `inactive` | 10 |
+| newest version has `Released_Flag` | `released` | 224 |
+| newest version has `Moved_to_Shared_System_Flag` | `moved to shared system` | 37 |
+| newest version has `Current_Approved_Flag` | `current` | 71 |
+| none, no version, or a blank flag on the way | left out | 0 |
+
+- **It matches FDA's own lists, program by program:** 71 current, of them 58 with elements to assure safe use and 13 with a communication plan alone, and 224 released.
+- **Each flag is wrong alone.** `Inactive_Flag` reads `Active` on released programs. `Current_Approved_Flag` stays set on ten whose products are all withdrawn.
+- **The newest version is the one with the latest date, not the highest `VersionID`.** The two disagree on 128 programs. By number, Clozapine would still require certified pharmacies, a requirement FDA ended on 2025-06-13. The number settles two versions of one day, which no program has yet: among recent versions a later one has the higher number in 102 of 104 cases. The three versions with no date count as the oldest.
+- **Released is asked before moved,** because Adempas moved to a shared program in 2022 and was released in 2026.
+- **A moved program is neither ended nor in force by itself.** FDA's files do not name the program it moved to. Of the 35 that share an application number with one, 26 lead to a program that is current and 9 to one released since, so the page sends the caller back to search with `status:current`.
+
+### The list of AI-enabled devices
+
+- **It is incomplete, and every page says so.** FDA calls it not comprehensive. K252608 (AI-Rad Companion Prostate MR), K200899 (Quantib AI Node), and DEN250044 were decided inside its dates and are missing. "Not listed" read as "no AI" is the wrong answer to prevent, so the sentence is on full pages too, not only empty ones.
+- **`meta.lastUpdated` is the newest decision date, never the date FDA posted the file.** This copy was posted 2026-12-09 and ends at 2026-09-30, so the posting date would claim ten weeks it does not cover, and a search of October would read as "none authorized".
+- **A record is an authorization, not a device.** BriefCase is listed 18 times under 18 numbers, and 1,709 records hold 1,407 names. A total counts authorizations.
+- **`submission_number` is the only join.** Every `K` and `DEN` number is a `k_number` on `device/510k`, De Novo grants included, and `P130020/S005` splits into `pma_number` and `supplement_number` on `device/pma`. `company` differs from `applicant` on 467 of 1,687, and `panel` differs from `advisory_committee_description` in wording: `General and Plastic Surgery` against `General, Plastic Surgery`. Both stay as FDA wrote them, `Clinical Toxcicology` included.
+- **U+0080 to U+009F are read as Windows-1252.** Some punctuation reached the UTF-8 file as the number it has in that encoding, so `EnSite™` arrives with a control character for the trademark sign. 38 rows hold at least one.
+- **The pathway is `ai_enabled`, though FDA now writes "super intelligence".** Callers ask for AI. The description names the new term once.
 
 ---
 
@@ -495,7 +574,7 @@ The mirror (`src/services/openfda/mirror/`) serves some lookups from openFDA's b
 
 Every other endpoint routes live. `drug/event` and `device/event` are left out for their size and device data for the licensing reason below. The rest, `drug/shortages` included, have a download that the mirror does not read.
 
-**GMDN carve-out.** openFDA data is public domain (CC0) with one exception. GMDN term codes, names, and definitions are licensed from The GMDN Agency, and redistributing them or using them for AI training needs a separate licence. They are in `gmdn_terms[]` on `device/udi`. `device/classification` carries none: its `definition` is the regulation's identification text.
+**GMDN carve-out.** openFDA data is public domain (CC0) with one exception. GMDN term codes, names, and definitions are licensed from The GMDN Agency, and redistributing them or using them for AI training needs a separate licence. They are in `gmdn_terms[]` on `device/udi`. `device/classification` carries none: its `definition` is the regulation's identification text. Live `device/udi` records lose the block where openFDA's answer enters the service (`gmdn-terms.ts`), so no page, staged table, or log can hold it. It is not a path left out by default, because `include` returns those. A sort on it is refused, because openFDA links the next page by the last record's sort value and `next_cursor` would carry the term. A `search` on it still filters, and `openfda_count_values` still tallies it.
 
 - **No device dataset is mirrored.** `MIRRORED_ENDPOINTS` is a closed list of four drug datasets. Adding `device/classification` is a licensing decision that has not been made, and `device/udi` needs the licence first.
 - **Every ingested record is also checked for a GMDN key, and one aborts the sync** (`assertNoGmdnContent`). A schema change upstream then fails loudly instead of writing licensed content to disk.
@@ -532,7 +611,7 @@ Each tool declares its reasons with recovery text. The rules below are about how
 - **A count on a cataloged field with no countable form is rejected even when the search matched nothing**, since an empty tally would suggest that the field counts.
 - **A refusal is `not_sortable` only when it names one of the request's own sort keys.** Any other stays `query_error`.
 - **One call settles within 50 s**, retries included. Four 15 s attempts with backoff would outlast the 60 s MCP SDK clients allow, and the caller would see a transport timeout instead of the reason. A `Retry-After` that does not fit fails at once.
-- **Query length is not checked in advance.** The limit applies to the encoded request, so HTTP 414 is the test.
+- **Query length is not checked in advance for openFDA.** The limit applies to the encoded request, so HTTP 414 is the test. A file dataset [checks its own](#searching-a-file).
 - **openFDA's own words are passed on.** `error.details` is preferred and used as sent. `error.message` is HTML-escaped and is decoded once, so an echoed query reads as it was written. An HTML page contributes only its title.
 - **A `skip` refusal is matched at the start of the message**, since a refused search echoes the caller's text and could contain `25000`.
 

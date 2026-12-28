@@ -2,9 +2,9 @@
 
 **Server:** openfda-mcp-server
 **Version:** 0.12.3
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0 (via the framework)
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0 (via the framework)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -214,7 +214,8 @@ src/
     canvas/
       canvas-accessor.ts                # Optional DataCanvas handle (CANVAS_PROVIDER_TYPE=duckdb)
     openfda/
-      openfda-service.ts                # openFDA API client (retry, rate-limit, error normalization) + mirror routing
+      openfda-service.ts                # openFDA API client (retry, rate-limit, error normalization) + mirror routing; hands FDA-file endpoints to `fda-files/`
+      gmdn-terms.ts                     # Takes the licensed `gmdn_terms` block off `device/udi` records and refuses a sort on it
       canvas-spill.ts                   # stage=true / canvas_id staging onto DataCanvas
       page-budget.ts                    # Oversized-record disclosure for inline search pages
       record-projection.ts              # `fields` projection of inline search records to dotted paths, default left-out paths (`include`, `omitted_fields`)
@@ -228,11 +229,27 @@ src/
         query.ts                        # Mirror-vs-live gate; exact-key lookups only
         refresh-schedule.ts             # schedulerService wiring (HTTP transport)
         index.ts                        # Barrel
+    fda-files/                          # Datasets read from CSV files FDA publishes (Purple Book, REMS, AI-enabled devices)
+      datasets.ts                       # Dataset registry; add one here
+      file-datasets.ts                  # Six-hour in-memory cache, load deadline, one page of a query
+      file-search.ts                    # Evaluates a prepared `search` and `sort` over a file's records
+      file-table.ts                     # A dataset's records, read column by column
+      record-set.ts                     # Set of record indexes the evaluator combines
+      words.ts                          # Word splitting, folding, and `*` matching
+      days.ts                           # Calendar days in cells and query values
+      cells.ts                          # Cell readers shared by the datasets
+      csv-file.ts                       # Download and parse one FDA CSV file; refusals and bad shapes fail
+      purple-book.ts                    # Purple Book reader
+      rems.ts                           # REMS reader: three files joined into one record per program, with `status`
+      ai-enabled-devices.ts             # AI-enabled device list reader
+      types.ts                          # Dataset and record types
   mcp-server/
     tools/
       drug-event-codes.ts               # Code tables for coded drug/event fields (route, outcome, age group, onset-age unit, per-drug action, dechallenge, rechallenge, duration, interval, and dose units, report type, reporter, sender, receiver, and expedited codes) and `withCodeLabels`, shared by format() and the field catalog
       device-codes.ts                   # Code tables for device/classification `device_class` and `submission_type_id`, shared by format() and the field catalog
       field-catalog.ts                  # Searchable field paths per endpoint + live-verified count form per field
+      field-catalog-files.ts            # The same catalog for the datasets read from FDA files
+      drug-approval-layouts.ts          # openfda_search_drug_approvals: record schema and the content[] layout of each dataset
       search-page.ts                    # `runSearchPage`: one search tool call from validated input to the inline or staged page, and `searchPageErrors`, what it can fail with
       default-sort.ts                   # Newest-first default sort for a bare search-tool browse
       drug-profile-identity.ts          # openfda_drug_profile: reads the typed name, picks the best-matching label, and settles the identity and fan-out key
@@ -242,7 +259,8 @@ src/
       format-utils.ts                   # Shared format() helpers, single-line record values and codeLiteral for caller text
       schema-utils.ts                   # Shared input schemas + handler guards (per-endpoint page sizes and the limit clamp, skip ceiling, `sort` and `fields` grammars)
       search-expression.ts              # The pipeline every caller `search` runs, with the refused-character and delimiter checks (`malformed_search`)
-      search-rewrites.ts                # Rewrites with one reading: single quotes, range `TO`, split comparators, hyphenated and slashed terms, lowercase `and`/`or`/`not`
+      search-rewrites.ts                # Rewrites with one reading: single quotes, range `TO`, split comparators, hyphenated and slashed terms, lowercase `and`/`or`/`not`; and `and` between two names, sent both as `AND` and as one name with a notice (`joinNames`)
+      search-barcodes.ts                # Sends a barcode on `device/udi` `identifiers.id` in the form stored
       search-plus.ts                    # Which `+` in a search is openFDA's URL form for a space, and which is a value's or an operator
       search-reading.ts                 # Notice on how openFDA reads loose words and mixed `AND`/`OR`; rejects a text-field clause with no letter or digit to search for
       search-letter-case.ts             # Sends values in stored letter case where the field catalog settles it; empty-result letter-case hint
@@ -250,6 +268,8 @@ src/
       search-array-ties.ts              # The notice for AND-ed clauses that different entries of one array of objects can meet
       search-array-filter.ts            # The per-entry SQL condition that notice gives
       search-enrichment.ts              # `enrichSearchPage`: the notice list every search tool's inline or staged page carries, in one order
+      calendar-date.ts                  # Reads one date spelling as a day, a month, or a year; shared by openFDA and FDA-file searches
+      diacritics.ts                     # `foldDiacritics`, shared the same way
       search-dates.ts                   # Calendar dates on cataloged date fields: slash dates, year or month intervals, compact and unpadded dates on `drug/shortages`; rejects impossible dates
       pagination-cursor.ts              # `cursor` input, `next_cursor` output, and the token that continues a walk past the skip ceiling (`invalid_cursor`)
       adverse-event-canvas-schemas.ts   # Staged table columns per openfda_search_adverse_events category
@@ -359,7 +379,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
@@ -438,7 +458,7 @@ import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). A top-level optional input needs no guard or wrapper: on a `readOnlyHint` tool the framework reads `''` as unset, and `createApp`'s `input` in `src/index.ts` passes it `OPENFDA_BLANK_AS_UNSET`, so `false` rejects `''`. Only an optional `search` has a wrapper (`optionalSearchInput`), for its blank-search notice.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.signal` for cancellation
 - [ ] Handlers throw on failure — typed `errors[]` + `ctx.fail` when domain failures fit, factories or plain `Error` otherwise. No try/catch.
