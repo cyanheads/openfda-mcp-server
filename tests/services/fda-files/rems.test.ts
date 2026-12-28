@@ -468,6 +468,7 @@ describe('a search of the REMS programs', () => {
     ['status.exact:moved', 'No record has "moved" in status. '],
     ['products.application_type:generic', 'No record has "generic" in products.application_type. '],
   ])('names the values of a field with a few to a caller who asks %s', async (search, opening) => {
+    stubFileSite(remsSite());
     const error = await query({ search }).catch((thrown: unknown) => thrown);
     expect(error).toMatchObject({ data: { reason: 'query_error' } });
     expect((error as Error).message).toMatch(new RegExp(`^${RegExp.escape(opening)}Its values: "`));
