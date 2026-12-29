@@ -287,6 +287,34 @@ describe('openfda_get_drug_label', () => {
     });
   });
 
+  // `(ORAL TOPICAL)` matches no label, and `(ORAL OR TOPICAL)` 73,754.
+  describe('words side by side on a field matched by its whole value (#187)', () => {
+    const [asSent, asList] = ['(ORAL TOPICAL)', '(ORAL OR TOPICAL)'].map(
+      (group) => `openfda.route.exact:${group}`,
+    );
+    const call = (total: number, skip: number) => {
+      mockQuery.mockResolvedValue({
+        meta: { total, skip, limit: 5, lastUpdated: '' },
+        results: [],
+      });
+      return runToolContract(getDrugLabelTool, {
+        search: 'openfda.route.exact:(oral topical)',
+        skip,
+      });
+    };
+
+    it('says how they were read when nothing matched, on both surfaces', async () => {
+      const result = await call(0, 0);
+      const hint = `\`${asSent}\` was matched as one value. For separate values, write \`${asList}\`.`;
+      expect(noticeOf(result).endsWith(` ${hint}`)).toBe(true);
+      expect(codeLiteralsIn(noticeQuote(result))).toEqual([asSent, asSent, asList]);
+    });
+
+    it('leaves it off a page past the end of a matched set', async () => {
+      expect(noticeOf(await call(3, 5))).not.toContain('as one value');
+    });
+  });
+
   it('raises the declared pagination contract above the openFDA ceiling (#27)', async () => {
     await expect(
       getDrugLabelTool.handler(
@@ -2276,6 +2304,25 @@ describe('openfda_get_drug_label', () => {
       expect(JSON.stringify(result.structuredContent)).toBe(
         '{"meta":{"total":1,"skip":0,"limit":5,"lastUpdated":"2026-11-20"},"kind":"full","results":[{"openfda":{"brand_name":["Aspirin"],"generic_name":["aspirin"],"manufacturer_name":["Bayer"]},"set_id":"set-a","id":"id-a","effective_time":"20260101","version":"2","warnings":["Short."]}],"totalResults":1,"effectiveQuery":"openfda.brand_name:\\"aspirin\\""}',
       );
+    });
+
+    it('answers sections as a comma-separated string as it does the list', async () => {
+      mockQuery.mockResolvedValue({
+        meta: { total: 1, skip: 0, limit: 5, lastUpdated: '2026-11-20' },
+        results: [record],
+      });
+      const answer = (sections: unknown) =>
+        runToolContract(getDrugLabelTool, { search, sections } as never);
+
+      const joined = await answer('warnings, no_such_section');
+
+      expect(joined.structuredContent).toMatchObject({
+        kind: 'full',
+        results: [{ set_id: 'set-a', warnings: ['Short.'] }],
+        notice: expect.stringContaining('Not present on this page: `no_such_section`.'),
+      });
+      expect(textOf(joined.content)).toContain('Short.');
+      expect(joined).toEqual(await answer(['warnings', 'no_such_section']));
     });
 
     it('surfaces the sort rewrite notice when the service rewrote sort (#151)', async () => {

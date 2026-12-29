@@ -2,12 +2,12 @@
  * @fileoverview The enrichment a multi-row search tool sets on the page it
  * returns, staged or inline: the matched total, the query echo, and one notice
  * joining what applies to the page, in order — the empty result, what the dataset
- * covers, the letter-case and phrase-plus hints, the limit clamp or else the end
- * of a cursor walk, a walk openFDA cannot continue, the `fields` projection, the
- * `include` entries that brought nothing back, the paths left out by default, the
- * oversized record, the staging pointer, and the AND-ed clauses one array entry
- * may not meet together. A notice that does not apply to the page or its endpoint
- * returns nothing, so every tool shares the one list.
+ * covers, the letter-case, whole-value, and phrase-plus hints, the limit clamp or
+ * else the end of a cursor walk, a walk openFDA cannot continue, the `fields`
+ * projection, the `include` entries that brought nothing back, the paths left out
+ * by default, the oversized record, the staging pointer, and the AND-ed clauses
+ * one array entry may not meet together. A notice that does not apply to the page
+ * or its endpoint returns nothing, so every tool shares the one list.
  * @module mcp-server/tools/search-enrichment
  */
 
@@ -32,7 +32,7 @@ import {
 } from '@/mcp-server/tools/schema-utils.js';
 import { type ArrayTieRoute, arrayTieNotice } from '@/mcp-server/tools/search-array-ties.js';
 import { uncatalogedSlashDateHint } from '@/mcp-server/tools/search-dates.js';
-import { phrasePlusHint } from '@/mcp-server/tools/search-expression.js';
+import { phrasePlusHint, wholeValueHint } from '@/mcp-server/tools/search-expression.js';
 import { letterCaseHint } from '@/mcp-server/tools/search-letter-case.js';
 import { type OpenFdaSpillResult, stagingNotice } from '@/services/openfda/canvas-spill.js';
 import {
@@ -130,6 +130,7 @@ export function enrichSearchPage(
       : undefined,
     coverage,
     letterCaseHint(query.endpoint, query.search, total),
+    wholeValueHint(query.endpoint, query.search, total),
     // The search over an FDA data file reads such a plus as a space.
     isFileEndpoint(query.endpoint) ? undefined : phrasePlusHint(query.search, total),
     uncatalogedSlashDateHint(query.endpoint, query.search, total),

@@ -607,6 +607,148 @@ describe('findConjoinedArrayClauses filter', () => {
     expect(filterOf(search)).toBe(`${OVER_DRUG} ${condition})`);
   });
 
+  describe('reads unquoted words side by side as the search does', () => {
+    const SIZES = ['device_sizes'];
+    const PRODUCTS = ['products'];
+    /** The condition on the entries of an endpoint's first array. */
+    const conditionOf = (endpoint: string, arrays: readonly string[], search: string) =>
+      filterOf(search, arrays, (path) => comparisonOf(endpoint, path))
+        ?.split(') WHERE ')[1]
+        ?.slice(0, -1);
+
+    it.each([
+      [
+        'device/udi',
+        SIZES,
+        'device_sizes.type.exact:(Stent Diameter) AND device_sizes.value:"3" AND brand_name:xience',
+        `d->>'type' ILIKE 'Stent Diameter' AND d->>'value' ILIKE '3'`,
+      ],
+      [
+        'drug/rems',
+        PRODUCTS,
+        'products.dosage_form.exact:(tablet, film coated) AND products.application_type.exact:NDA',
+        `p->>'dosage_form' ILIKE 'tablet, film coated' AND p->>'application_type' ILIKE 'NDA'`,
+      ],
+      [
+        'drug/drugsfda',
+        ['submissions'],
+        'submissions.submission_class_code:(TYPE 1) AND submissions.submission_type:ORIG',
+        `s->>'submission_class_code' ILIKE '%TYPE 1%' AND s->>'submission_type' ILIKE '%ORIG%'`,
+      ],
+      [
+        'animalandveterinary/event',
+        ['drug'],
+        'drug.brand_name.exact:(heartgard plus) AND drug.route:Oral',
+        `d->>'brand_name' ILIKE '%heartgard plus%' AND d->>'route' ILIKE '%Oral%'`,
+      ],
+    ])('on %s as one value, as when they are quoted', (endpoint, arrays, search, expected) => {
+      const quoted = search.replace(/\(([^)]*)\)/, '"$1"');
+      expect(conditionOf(endpoint, arrays, search)).toBe(expected);
+      expect(conditionOf(endpoint, arrays, quoted)).toBe(expected);
+    });
+
+    // Each reading below was measured on drug/drugsfda sponsor_name, where every name has its own total.
+    it.each([
+      ['with several spaces between', '(Stent   Diameter)', `ILIKE 'Stent Diameter'`],
+      ['with an escape', '(Sten\\t Diameter)', `ILIKE 'Stent Diameter'`],
+      ['with an escaped *', '(Stent\\* Diameter)', `ILIKE 'Stent* Diameter'`],
+      ['in a group of their own', '((Stent Diameter))', `ILIKE 'Stent Diameter'`],
+      ['before a NOT', '(Stent Diameter NOT Length)', `ILIKE 'Stent Diameter'`],
+      [
+        'beside an operator, each its own value',
+        '(Stent Diameter OR Length)',
+        `ILIKE 'Stent' OR ILIKE 'Diameter' OR ILIKE 'Length'`,
+      ],
+      [
+        'beside an AND, the first one ignored',
+        '(Stent Diameter AND Length)',
+        `ILIKE 'Diameter' AND ILIKE 'Length'`,
+      ],
+      [
+        'before an operator, which takes only the nearest word',
+        '(Inner Stent Diameter OR Length)',
+        `ILIKE 'Inner Stent' OR ILIKE 'Diameter' OR ILIKE 'Length'`,
+      ],
+      [
+        'after an operator, which takes only the nearest word',
+        '(Length OR Inner Stent Diameter)',
+        `ILIKE 'Length' OR ILIKE 'Inner' OR ILIKE 'Stent Diameter'`,
+      ],
+      ['after a +, which takes the first word', '(+Stent Diameter)', `ILIKE 'Stent'`],
+      [
+        'beside quoted values, which stay apart',
+        '("Drug-Eluting" Stent Diameter "Length")',
+        `ILIKE 'Drug-Eluting' OR ILIKE 'Stent Diameter' OR ILIKE 'Length'`,
+      ],
+      [
+        'before a word with a *, which stands alone',
+        '(Inner Stent Diam*)',
+        `ILIKE 'Inner Stent' OR ILIKE 'Diam%'`,
+      ],
+      [
+        'after a word with a *, which stands alone',
+        '(Out* Stent Diameter)',
+        `ILIKE 'Out%' OR ILIKE 'Stent Diameter'`,
+      ],
+      ['with the space escaped before a *', '(Stent\\ Diam*)', `ILIKE 'Stent Diam%'`],
+    ])('%s', (_label, group, expected) => {
+      const condition = conditionOf(
+        'device/udi',
+        SIZES,
+        `device_sizes.value:"3" AND device_sizes.type.exact:${group}`,
+      );
+      const stated = condition
+        ?.replace(`d->>'value' ILIKE '3' AND `, '')
+        .replaceAll(`d->>'type' `, '')
+        .replace(/^\((.*)\)$/, '$1');
+      expect(stated).toBe(expected);
+    });
+
+    it('keeps a word with a * in the value on an FDA data file, as its search does', () => {
+      expect(
+        conditionOf(
+          'drug/rems',
+          PRODUCTS,
+          'products.dosage_form.exact:(tablet, film*) AND products.application_type.exact:NDA',
+        ),
+      ).toBe(`p->>'dosage_form' ILIKE 'tablet, film%' AND p->>'application_type' ILIKE 'NDA'`);
+    });
+
+    it('under a NOT that an entry can fail', () => {
+      expect(
+        conditionOf(
+          'device/udi',
+          SIZES,
+          'device_sizes.value:"3" AND (device_sizes.unit:cm OR (device_sizes.unit:mm AND NOT device_sizes.type.exact:(Stent Diameter)))',
+        ),
+      ).toBe(
+        `d->>'value' ILIKE '3' AND (d->>'unit' ILIKE 'cm' OR (d->>'unit' ILIKE 'mm' AND (d->>'type' ILIKE 'Stent Diameter') IS NOT TRUE))`,
+      );
+    });
+
+    it('leaves the words of a field searched by word as they were', () => {
+      expect(
+        conditionOf(
+          'animalandveterinary/event',
+          ['drug'],
+          'drug.brand_name:(heartgard plus) AND drug.route:Oral',
+        ),
+      ).toBe(
+        `(d->>'brand_name' ILIKE '%heartgard%' OR d->>'brand_name' ILIKE '%plus%') AND d->>'route' ILIKE '%Oral%'`,
+      );
+    });
+
+    it('names a value it leaves out in the parentheses that keep it one value', () => {
+      const [tie] = findConjoinedArrayClauses(
+        'device_sizes.value:"3" AND (device_sizes.unit:cm OR device_sizes.*.exact:(Stent Diameter NOT device_sizes.unit:"mm"))',
+        SIZES,
+        [],
+        (path) => comparisonOf('device/udi', path),
+      );
+      expect(tie?.unstated).toEqual(['device_sizes.*.exact:(Stent Diameter)']);
+    });
+  });
+
   it.each([
     ['only regular expressions', 'drug.route:/or.*/ AND drug.dosage_form:/tab.*/'],
     [

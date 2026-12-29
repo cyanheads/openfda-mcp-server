@@ -506,6 +506,23 @@ describe('the stored letter case of a suggested value (#170)', () => {
         'sponsor_name:(NOT NOVO NORDISK INC)',
         'The search splits `NOVO NORDISK INC` into separate values beside an operator in `sponsor_name`. For one value, write `sponsor_name:(NOT "NOVO NORDISK INC")`.',
       ],
+      // An operator word before a sign or `NOT` stays a word of the value before it, which then matches nothing.
+      [
+        'drug/event',
+        'patient.reaction.reactionmeddrapt.exact:(nausea and -vomiting)',
+        '`and` is searched as a word in `patient.reaction.reactionmeddrapt.exact`, not read as an operator. Write `patient.reaction.reactionmeddrapt.exact:("nausea and" NOT vomiting)` or `patient.reaction.reactionmeddrapt.exact:(nausea NOT vomiting)`.',
+      ],
+      [
+        'drug/event',
+        'patient.reaction.reactionmeddrapt.exact:(chest pain or NOT nausea)',
+        '`or` is searched as a word in `patient.reaction.reactionmeddrapt.exact`, not read as an operator. Write `patient.reaction.reactionmeddrapt.exact:("chest pain or" NOT nausea)` or `patient.reaction.reactionmeddrapt.exact:("chest pain" NOT nausea)`.',
+      ],
+      // openFDA matches a word holding a `*` on its own: 11 applications, and 1,041 as one value.
+      [
+        'drug/drugsfda',
+        'sponsor_name:(WATSON LAB*)',
+        'The search splits `WATSON LAB*` into separate values in `sponsor_name`. For one value, write `sponsor_name:(WATSON\\ LAB*)`.',
+      ],
     ])('on %s, leaves %s as written with a notice', (endpoint, search, expected) => {
       const prepared = prepareSearch(endpoint, search, ctx);
       expect(prepared.search).toBe(search);
@@ -521,6 +538,11 @@ describe('the stored letter case of a suggested value (#170)', () => {
       ['drug/drugsfda', 'sponsor_name:(NOVO NORDISK INC)'],
       ['drug/drugsfda', 'sponsor_name:(PFIZER OR (NOVO NORDISK INC))'],
       ['drug/drugsfda', 'sponsor_name:("PFIZER" NOVO NORDISK INC)'],
+      // `NOT` takes the word after it and leaves the ones before it one value (902 applications).
+      ['drug/drugsfda', 'sponsor_name:(WATSON LABS NOT LILLY)'],
+      ['drug/drugsfda', 'sponsor_name:(WATSON LABS -LILLY)'],
+      // The search over an FDA data file keeps a word with a `*` in its value.
+      ['drug/purplebook', 'products.dosage_form.exact:(TABLET, FILM*)'],
       ['device/510k', 'applicant:(Smith OR Stryker Corp.)'],
       ['device/510k', 'applicant.exact:("Coca-Cola" "Pepsi-Cola" OR "Fanta")'],
     ])('stays silent on %s %s', (endpoint, search) => {
@@ -819,7 +841,10 @@ describe('every suggested form', () => {
   /** Operators with nothing to join and empty groups, which openFDA cannot parse. */
   const UNPARSABLE = /(?:^|\()\s*(?:AND|OR)|(?:AND|OR|NOT)\s*(?:$|\)|AND|OR)|NOT\s+NOT|\(\s*\)/;
 
-  it('goes out unchanged with no notice, over every sequence of four boundary tokens', () => {
+  // Synchronous throughout: a time limit could not stop it and would only measure how busy the machine is.
+  it('goes out unchanged with no notice, over every sequence of four boundary tokens', {
+    timeout: 0,
+  }, () => {
     const failed: string[] = [];
     let checked = 0;
     for (let n = 0; n < TOKENS.length ** 4; n += 1) {

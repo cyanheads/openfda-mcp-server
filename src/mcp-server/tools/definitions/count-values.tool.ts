@@ -38,6 +38,7 @@ import {
   prepareSearch,
   SEARCH_ALIASES,
   SEARCH_SYNTAX_NOTE,
+  wholeValueHint,
 } from '@/mcp-server/tools/search-expression.js';
 import { letterCaseHint } from '@/mcp-server/tools/search-letter-case.js';
 import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
@@ -513,6 +514,7 @@ export const countValuesTool = tool('openfda_count_values', {
           unreadableNote ??
             `${field} is countable on ${input.endpoint}, but nothing matched${quotedSearch ? ` search: ${quotedSearch}` : ''}. Broaden or drop the search filter; call openfda_describe_fields for the endpoint field list.`,
           letterCaseHint(input.endpoint, search, matched),
+          wholeValueHint(input.endpoint, search, matched),
           phrasePlusHint(search, matched),
           uncatalogedSlashDateHint(input.endpoint, search, matched),
         ),

@@ -17,6 +17,9 @@ import {
   getFieldGroups,
   isCatalogedNonDateField,
   isFileEndpoint,
+  isWholeValue,
+  joinedWordStandsAlone,
+  LONE_JOINED_WORDS,
   letterCase,
   OBJECT_ARRAY_PATHS,
   perRecordIdGuidance,
@@ -183,6 +186,103 @@ describe('field catalog', () => {
         'drug/ndc active_ingredients.name',
         'food/event reactions',
       ]);
+    });
+
+    /*
+     * #187 — read 2026-12-28: every stored value of a field with under 1,000, and a
+     * regular expression over the whole index for the rest. On these a list with a
+     * hyphenated word in it answers today (`openfda.route.exact:(ORAL "INTRA-ARTICULAR")`,
+     * 46,697 labels) and one value of the same words never does.
+     */
+    it('lists the fields whose hyphenated and slashed values stand alone', () => {
+      expect(LONE_JOINED_WORDS).toEqual({
+        'drug/event': [
+          'safetyreportid',
+          'primarysource.reportercountry',
+          'patient.drug.openfda.route',
+        ],
+        'drug/label': ['openfda.route', 'set_id'],
+        'drug/enforcement': ['recall_number', 'voluntary_mandated', 'openfda.route'],
+        'drug/ndc': ['product_ndc', 'dosage_form', 'route'],
+        'drug/drugsfda': ['submissions.review_priority', 'openfda.route'],
+        'drug/orangebook': [
+          'products.route',
+          'patents.patent_use_code',
+          'exclusivity.exclusivity_code',
+        ],
+        'drug/shortages': [
+          'package_ndc',
+          'openfda.route',
+          'openfda.product_ndc',
+          'openfda.package_ndc',
+          'openfda.spl_id',
+          'openfda.spl_set_id',
+        ],
+        'food/enforcement': ['recall_number', 'voluntary_mandated'],
+        'cosmetic/event': ['legacy_report_id', 'event_date'],
+        'device/event': [
+          'report_number',
+          'device.device_report_product_code',
+          'device.model_number',
+          'device.catalog_number',
+          'device.openfda.medical_specialty_description',
+        ],
+        'device/510k': ['clearance_type', 'openfda.medical_specialty_description'],
+        'device/pma': [
+          'docket_number',
+          'advisory_committee_description',
+          'openfda.medical_specialty_description',
+        ],
+        'device/recall': [
+          'product_res_number',
+          'product_code',
+          'pma_numbers',
+          'openfda.medical_specialty_description',
+        ],
+        'device/enforcement': ['recall_number', 'voluntary_mandated'],
+        'device/classification': ['medical_specialty_description'],
+        'device/registrationlisting': ['products.openfda.medical_specialty_description'],
+        'device/udi': [
+          'identifiers.id',
+          'identifiers.issuing_agency',
+          'public_device_record_key',
+          'catalog_number',
+          'product_codes.openfda.medical_specialty_description',
+        ],
+        'animalandveterinary/event': ['unique_aer_id_number', 'outcome.medical_status'],
+      });
+      for (const [endpoint, paths] of Object.entries(LONE_JOINED_WORDS)) {
+        for (const path of paths) {
+          const entry = entryAt(endpoint, path);
+          // The harmonized block stores the same words on every endpoint, cataloged or not.
+          const isUncataloged = /openfda\.(?:route|medical_specialty_description)$/.test(path);
+          if (!entry && (isUncataloged || path === 'device.catalog_number')) continue;
+          expect(entry?.type, `${endpoint} ${path}`).toBe('string');
+          // A field with listed values needs no entry here.
+          expect(entry?.storedValues, `${endpoint} ${path}`).toBeUndefined();
+        }
+      }
+    });
+
+    it.each([
+      ['a listed field', 'drug/ndc', 'product_ndc', true, true],
+      ['its .exact form', 'drug/label', 'openfda.route.exact', true, true],
+      ['one the catalog lacks', 'drug/enforcement', 'openfda.route.exact', true, true],
+      ['a field with listed values', 'drug/shortages', 'therapeutic_category', true, true],
+      ['a keyword field', 'drug/drugsfda', 'sponsor_name', true, false],
+      ['an .exact form', 'drug/enforcement', 'recalling_firm.exact', true, false],
+      ['an .exact form the catalog lacks', 'drug/label', 'some.path.exact', true, false],
+      ['a field of a device record', 'device/udi', 'brand_name.exact', true, false],
+      ['a field of an FDA data file', 'drug/purplebook', 'proper_name.exact', true, false],
+      ['text', 'drug/enforcement', 'recalling_firm', false, false],
+      ['text of an FDA data file', 'drug/purplebook', 'proper_name', false, false],
+      ['a path the catalog lacks', 'drug/label', 'some.path', false, false],
+      ['a date', 'drug/enforcement', 'report_date', false, false],
+      ['a number', 'drug/event', 'patient.patientonsetage', false, false],
+      ['a flag', 'drug/label', 'openfda.is_original_packager', false, false],
+    ])('rules on %s: %s %s', (_what, endpoint, expression, isWhole, standsAlone) => {
+      expect(isWholeValue(endpoint, expression)).toBe(isWhole);
+      expect(joinedWordStandsAlone(endpoint, expression)).toBe(standsAlone);
     });
 
     it('finds the entry by the form that matches only as stored', () => {

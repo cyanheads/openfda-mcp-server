@@ -197,6 +197,43 @@ describe('enrichSearchPage — letter case on an empty page', () => {
   });
 });
 
+describe('enrichSearchPage — words side by side on an empty page (#187)', () => {
+  const HINT =
+    '`recalling_firm.exact:("Hy-Vee Kroger")` was matched as one value. For separate values, write `recalling_firm.exact:("Hy-Vee" OR Kroger)`.';
+  const query = {
+    endpoint: 'food/enforcement',
+    search: 'recalling_firm.exact:("Hy-Vee Kroger")',
+    sort: undefined,
+  };
+
+  it('says how they were read after the letter-case hint, inline and staged', async () => {
+    const { page, response } = inline(0, 0, 0);
+    const call = { query, size: UNCLAMPED, noMatch };
+    const calls: Call[] = [
+      { ...call, page, response, searchAfter: undefined },
+      { ...call, page: canvasResult(spillOf(0, [])), spill: spillOf(0, []) },
+    ];
+    for (const each of calls) {
+      const { structured, trailer } = await surfaces(each);
+      expect(structured.notice).toContain(`drop .exact to match any case. ${HINT}`);
+      expect(trailer).toContain(`> ${structured.notice}`);
+    }
+  });
+
+  it('says nothing when the search matched', async () => {
+    const { page, response } = inline(0, 1, 9);
+    const { structured } = await surfaces({
+      query,
+      page,
+      size: UNCLAMPED,
+      noMatch,
+      response,
+      searchAfter: undefined,
+    });
+    expect(structured.notice ?? '').not.toContain('as one value');
+  });
+});
+
 describe('enrichSearchPage — a "+" inside a phrase on an empty page', () => {
   // openFDA keeps the plus as text. The search over an FDA data file reads it as a space.
   it.each([

@@ -678,6 +678,31 @@ describe('openfda_count_values', () => {
       });
     });
 
+    describe('words side by side on a field matched by its whole value (#187)', () => {
+      const HINT =
+        '`openfda.route.exact:(ORAL TOPICAL)` was matched as one value. For separate values, write `openfda.route.exact:(ORAL OR TOPICAL)`.';
+      const count = async () => {
+        const result = await runToolContract(countValuesTool, {
+          endpoint: 'drug/label',
+          count: 'openfda.product_type',
+          search: 'openfda.route.exact:(oral topical)',
+        });
+        const { notice = '' } = result.structuredContent as { notice?: string };
+        expect(textOf(result.content, result.content.length - 1)).toContain(`> ${notice}`);
+        return notice;
+      };
+
+      it('says how they were read when nothing matched', async () => {
+        mockQuery.mockResolvedValue(EMPTY);
+        expect(await count()).toContain(HINT);
+      });
+
+      it('says nothing when records matched and only the counted field is missing', async () => {
+        mockQuery.mockResolvedValue({ ...EMPTY, meta: { ...EMPTY.meta, nothingToCount: true } });
+        expect(await count()).not.toContain('as one value');
+      });
+    });
+
     it('names a date-field group as sent when it matched nothing (#155)', async () => {
       mockQuery.mockResolvedValue(EMPTY);
 

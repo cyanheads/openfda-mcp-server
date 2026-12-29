@@ -15,6 +15,7 @@ import {
   caseSensitiveField,
   getCatalogedEndpoints,
   getFieldGroups,
+  LONE_JOINED_WORDS,
 } from '@/mcp-server/tools/field-catalog.js';
 import { malformedSearchError, prepareSearch } from '@/mcp-server/tools/search-expression.js';
 import { readOperatorPluses } from '@/mcp-server/tools/search-plus.js';
@@ -227,6 +228,288 @@ describe('an unquoted value of several words on a field matched by its whole val
       expect(sent(search, endpoint)).toBe(search);
     },
   );
+});
+
+/*
+ * #187 — words side by side on a field matched by its whole value are one value, a
+ * hyphenated or slashed one included. Quoted on its own, it left the rest of the
+ * value to match other records. Totals are api.fda.gov's on 2026-12-28, before → now.
+ */
+describe('a hyphenated or slashed word in a value of several words (#187)', () => {
+  const REACTION = 'patient.reaction.reactionmeddrapt.exact';
+
+  it.each([
+    // 1,868 → 7, 6 → 3, 0 → 2, 185,379 → 3,168, 0 → 1, and 0 → 5,198.
+    ['food/event', 'reactions.exact:(non-cardiac chest pain)', '("NON-CARDIAC CHEST PAIN")'],
+    ['drug/drugsfda', 'sponsor_name:(bristol-myers squibb)', '("BRISTOL-MYERS SQUIBB")'],
+    [
+      'drug/drugsfda',
+      'openfda.brand_name.exact:(allegra-d allergy and congestion)',
+      '("ALLEGRA-D ALLERGY AND CONGESTION")',
+    ],
+    ['drug/event', `${REACTION}:(non-cardiac chest pain)`, '("non-cardiac chest pain")'],
+    [
+      'drug/enforcement',
+      'recalling_firm.exact:(Bristol-Myers Squibb Company)',
+      '("Bristol-Myers Squibb Company")',
+    ],
+    ['drug/ndc', 'active_ingredients.strength:(10 mg/1)', '("10 mg/1")'],
+    ['drug/ndc', 'active_ingredients.strength:(50 mg/1.25mL)', '("50 mg/1.25mL")'],
+    // The word in the middle or at the end, two of them, and extra spaces.
+    ['food/event', 'reactions.exact:(chest pain non-cardiac)', '("CHEST PAIN NON-CARDIAC")'],
+    ['food/event', 'reactions.exact:(acute  non-cardiac pain)', '("ACUTE NON-CARDIAC PAIN")'],
+    ['device/510k', 'device_name.exact:(Solid-State X-Ray Unit)', '("Solid-State X-Ray Unit")'],
+    // An operator in any case, a quoted value, a clause, or a sign ends the value: 16,988.
+    [
+      'food/event',
+      'reactions.exact:(non-cardiac chest pain OR nausea)',
+      '("NON-CARDIAC CHEST PAIN" OR NAUSEA)',
+    ],
+    [
+      'food/event',
+      'reactions.exact:(nausea or non-cardiac chest pain)',
+      '(NAUSEA OR "NON-CARDIAC CHEST PAIN")',
+    ],
+    [
+      'food/event',
+      'reactions.exact:(nausea and not non-cardiac chest pain)',
+      '(NAUSEA AND NOT "NON-CARDIAC CHEST PAIN")',
+    ],
+    [
+      'food/event',
+      'reactions.exact:(nausea not non-cardiac chest pain)',
+      '(NAUSEA NOT "NON-CARDIAC CHEST PAIN")',
+    ],
+    [
+      'food/event',
+      'reactions.exact:("nausea" non-cardiac chest pain)',
+      '("NAUSEA" "NON-CARDIAC CHEST PAIN")',
+    ],
+    [
+      'food/event',
+      'reactions.exact:(rash OR (non-cardiac chest pain))',
+      '(RASH OR ("NON-CARDIAC CHEST PAIN"))',
+    ],
+    // Beside an operator that a hyphenated word settles, where the letter case is open.
+    [
+      'other/nsde',
+      'proprietary_name:(cold-x relief or anti-itch cream)',
+      '("cold-x relief" OR "anti-itch cream")',
+    ],
+    // `and` in a name keeps the letter case of the words around it.
+    ['drug/drugsfda', 'sponsor_name:(bristol-myers and squibb)', '("BRISTOL-MYERS AND SQUIBB")'],
+    ['drug/drugsfda', 'sponsor_name:(BRISTOL-MYERS and SQUIBB)', '("BRISTOL-MYERS AND SQUIBB")'],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(bristol-myers and liebel-flarsheim)',
+      '("BRISTOL-MYERS AND LIEBEL-FLARSHEIM")',
+    ],
+    // A mixed-case name can be stored that way, so it goes as typed.
+    ['drug/drugsfda', 'sponsor_name:(Bristol-Myers Squibb)', '("Bristol-Myers Squibb")'],
+    // A phrase would read the `*` as text: 15 → 3.
+    ['drug/drugsfda', 'sponsor_name:(bristol-myers squ*)', '(BRISTOL-MYERS\\ SQU*)'],
+    ['drug/ndc', 'active_ingredients.strength:(10 mg/1 to*)', '(10\\ mg\\/1\\ to*)'],
+    // An `.exact` form the catalog doesn't list, and a field of an FDA data file.
+    ['drug/label', 'openfda.substance_name.exact:(ALPHA-D GLUCOSE)', '("ALPHA-D GLUCOSE")'],
+    ['drug/purplebook', 'proper_name.exact:(adalimumab-atto kit)', '("adalimumab-atto kit")'],
+  ])('%s sends %s as %s', (endpoint, search, group) => {
+    const path = search.slice(0, search.indexOf(':'));
+    expect(sent(search, endpoint)).toBe(`${path}:${group}`);
+  });
+
+  // openFDA gives a sign the one word after it: 161,984 reports of the one reaction without the other, where
+  // `-"fatigue covid-19"` leaves out nothing.
+  it.each([
+    [`${REACTION}:(-fatigue covid-19)`, '(-fatigue "covid-19")'],
+    [`${REACTION}:(-covid-19 fatigue)`, '(-"covid-19" fatigue)'],
+    [`${REACTION}:(+fatigue covid-19 nausea)`, '(+fatigue "covid-19" nausea)'],
+    [`${REACTION}:(nausea -fatigue covid-19)`, '(nausea -fatigue "covid-19")'],
+  ])('gives a sign the one word after it: %s is sent as %s', (search, group) => {
+    expect(sent(search, 'drug/event')).toBe(`${REACTION}:${group}`);
+  });
+
+  it('says so where the words after a sign can be one value', () => {
+    expect(prepareSearch('food/event', 'reactions.exact:(-non-cardiac chest pain)', ctx)).toEqual({
+      search: 'reactions.exact:(-"NON-CARDIAC" CHEST PAIN)',
+      searchNotice:
+        'The search splits `NON-CARDIAC CHEST PAIN` into separate values beside an operator in `reactions.exact`. For one value, write `reactions.exact:(NOT "NON-CARDIAC CHEST PAIN")`.',
+    });
+  });
+
+  /*
+   * A total above 0 shows that the value is stored only where every match has to hold it.
+   * Beside anything else, a list read as one value would lose its members unseen:
+   * 1,234,816 reports as three reactions, 346,349 as two.
+   */
+  it.each([
+    [
+      'drug/event',
+      `${REACTION}:(fatigue covid-19 or pyrexia)`,
+      'fatigue covid-19',
+      `${REACTION}:((fatigue OR "covid-19") OR pyrexia)`,
+    ],
+    [
+      'drug/event',
+      `${REACTION}:(fatigue, covid-19 or pyrexia)`,
+      'fatigue, covid-19',
+      `${REACTION}:((fatigue OR "covid-19") OR pyrexia)`,
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(merck AND bristol-myers pfizer)',
+      'BRISTOL-MYERS PFIZER',
+      'sponsor_name:(MERCK AND ("BRISTOL-MYERS" OR PFIZER))',
+    ],
+    // Excluded, a value nothing stores leaves every record in.
+    [
+      'drug/drugsfda',
+      'sponsor_name:(NOT bristol-myers pfizer)',
+      'BRISTOL-MYERS PFIZER',
+      'sponsor_name:(NOT ("BRISTOL-MYERS" OR PFIZER))',
+    ],
+    [
+      'drug/drugsfda',
+      'products.route:ORAL NOT sponsor_name:(bristol-myers pfizer)',
+      'BRISTOL-MYERS PFIZER',
+      'products.route:ORAL NOT sponsor_name:(("BRISTOL-MYERS" OR PFIZER))',
+    ],
+    [
+      'drug/drugsfda',
+      'products.route:ORAL OR sponsor_name:(bristol-myers pfizer)',
+      'BRISTOL-MYERS PFIZER',
+      'products.route:ORAL OR sponsor_name:(("BRISTOL-MYERS" OR PFIZER))',
+    ],
+  ])('%s says that %s reads %s as one value', (endpoint, search, value, list) => {
+    const field = search.includes('sponsor_name') ? 'sponsor_name' : REACTION;
+    expect(prepareSearch(endpoint, search, ctx).searchNotice).toBe(
+      `Read \`${value}\` as one value in \`${field}\`. For separate values, write \`${list}\`.`,
+    );
+    expect(prepareSearch(endpoint, list, ctx)).toEqual({ search: list });
+  });
+
+  it('names each such value once', () => {
+    const { searchNotice } = prepareSearch(
+      'food/event',
+      'reactions.exact:(non-cardiac pain OR drug-induced rash OR non-cardiac pain)',
+      ctx,
+    );
+    expect(searchNotice).toMatch(
+      /^Read `NON-CARDIAC PAIN` and `DRUG-INDUCED RASH` each as one value in `reactions\.exact`\. For separate values, write /,
+    );
+  });
+
+  it.each([
+    'sponsor_name:(bristol-myers squibb)',
+    'sponsor_name:(bristol-myers squibb) AND products.route:ORAL',
+    '(products.route:ORAL OR products.route:TOPICAL) AND (sponsor_name:(bristol-myers squibb))',
+    '+sponsor_name:(bristol-myers squibb) products.route:ORAL',
+  ])('says nothing where every match holds the value: %s', (search) => {
+    expect(prepareSearch('drug/drugsfda', search, ctx).searchNotice ?? '').not.toContain(
+      'one value',
+    );
+  });
+
+  it.each([
+    // Every word is hyphenated or slashed: two products, two sponsors.
+    ['drug/ndc', 'product_ndc:(0002-1433 0002-1434)', '("0002-1433" "0002-1434")'],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(liebel-flarsheim bristol-myers)',
+      '("LIEBEL-FLARSHEIM" "BRISTOL-MYERS")',
+    ],
+    // A hyphenated word is always a value of its own on the field: 46,697, and 0 as one value.
+    ['drug/label', 'openfda.route.exact:(oral intra-articular)', '(ORAL "INTRA-ARTICULAR")'],
+    // The catalog lacks the route on these two: 1,790 recalls and 12,156,998 reports as a list, none as one value.
+    ['drug/enforcement', 'openfda.route.exact:(ORAL INTRA-ARTICULAR)', '(ORAL "INTRA-ARTICULAR")'],
+    [
+      'drug/event',
+      'patient.drug.openfda.route.exact:(ORAL INTRA-ARTICULAR)',
+      '(ORAL "INTRA-ARTICULAR")',
+    ],
+    ['drug/event', 'safetyreportid:(4322505-4 10003300)', '("4322505-4" 10003300)'],
+    // Part numbers: 330,677 reports, and none as one value.
+    ['device/event', 'device.model_number.exact:(9500-161 24600)', '("9500-161" 24600)'],
+    ['device/udi', 'catalog_number.exact:(PEEK-IM1004 1001)', '("PEEK-IM1004" 1001)'],
+    // 19,447 clearances, and none as one value.
+    [
+      'device/510k',
+      'openfda.medical_specialty_description.exact:(Radiology Obstetrics/Gynecology)',
+      '(Radiology "Obstetrics/Gynecology")',
+    ],
+    [
+      'drug/drugsfda',
+      'products.marketing_status:(over-the-counter prescription)',
+      '("Over-the-counter" Prescription)',
+    ],
+    ['cosmetic/event', 'report_type:(pre-mocra expedited)', '("Pre-MoCRA" expedited)'],
+    ['drug/ndc', 'product_ndc:(0002-1433 or 0002-1434)', '("0002-1433" OR "0002-1434")'],
+    // Alone in its group, or with nothing beside it but an operator.
+    ['drug/drugsfda', 'sponsor_name:(bristol-myers)', '("BRISTOL-MYERS")'],
+    ['drug/drugsfda', 'sponsor_name:(bristol-myers OR pfizer)', '("BRISTOL-MYERS" OR PFIZER)'],
+    ['drug/enforcement', 'recalling_firm.exact:(Hy-Vee or Kroger)', '("Hy-Vee" OR Kroger)'],
+    // A lone `*` is any value, not a word of one.
+    ['drug/drugsfda', 'sponsor_name:(bristol-myers *)', '("BRISTOL-MYERS" *)'],
+    // Fields searched by word, and a path the catalog doesn't list.
+    ['drug/enforcement', 'recalling_firm:(bristol-myers squibb)', '("bristol-myers" squibb)'],
+    ['drug/label', 'some.uncataloged:(bristol-myers squibb)', '("bristol-myers" squibb)'],
+    // Dates and numbers, which never hold two words.
+    ['drug/enforcement', 'report_date:(2024-01-02 20240103)', '("2024-01-02" 20240103)'],
+    ['drug/event', 'patient.patientonsetage:(50 60-70)', '(50 "60-70")'],
+  ])('%s keeps %s a list, sent as %s', (endpoint, search, group) => {
+    const path = search.slice(0, search.indexOf(':'));
+    expect(prepareSearch(endpoint, search, ctx)).toEqual({ search: `${path}:${group}` });
+    expect(sent(search, endpoint)).toBe(`${path}:${group}`);
+  });
+
+  // Where the letter case is open, a word the server leaves in lowercase keeps the notice that names it.
+  it.each([
+    [
+      'drug/event',
+      `${REACTION}:(non-cardiac chest pain or nausea)`,
+      '("non-cardiac" chest pain or nausea)',
+      `\`or\` is searched as a word in \`${REACTION}\`, not read as an operator. Write \`${REACTION}:"non-cardiac chest pain or nausea"\` or \`${REACTION}:("non-cardiac chest pain" OR nausea)\`.`,
+    ],
+    [
+      'drug/event',
+      `${REACTION}:(non-cardiac chest pain not nausea)`,
+      '("non-cardiac" chest pain not nausea)',
+      `\`not\` is searched as a word in \`${REACTION}\`, not read as an operator. Write \`${REACTION}:"non-cardiac chest pain not nausea"\` or \`${REACTION}:("non-cardiac chest pain" AND NOT nausea)\`.`,
+    ],
+    [
+      'drug/drugsfda',
+      'sponsor_name:(Bristol-Myers Squibb and Co)',
+      '("Bristol-Myers" Squibb and Co)',
+      '`and` is searched as a word in `sponsor_name`, not read as an operator. Write `sponsor_name:"Bristol-Myers Squibb and Co"` or `sponsor_name:("Bristol-Myers Squibb" AND Co)`.',
+    ],
+  ])('%s keeps the notice on the word in %s', (endpoint, search, group, notice) => {
+    const path = search.slice(0, search.indexOf(':'));
+    expect(prepareSearch(endpoint, search, ctx)).toEqual({
+      search: `${path}:${group}`,
+      searchNotice: notice,
+    });
+  });
+
+  it('reads the words one way on every cataloged field: a list where such a word stands alone, else one value', () => {
+    const counts = { lists: 0, values: 0, words: 0 };
+    for (const endpoint of getCatalogedEndpoints()) {
+      for (const field of (getFieldGroups(endpoint) ?? []).flatMap((group) => group.fields)) {
+        for (const path of [field.path, `${field.path}.exact`]) {
+          if (field.type !== 'string') continue;
+          const query = sent(`${path}:(ALPHA-BETA GAMMA)`, endpoint);
+          const isWhole = path.endsWith('.exact') || ['bare', 'both'].includes(field.countable);
+          const standsAlone =
+            field.storedValues !== undefined ||
+            LONE_JOINED_WORDS[endpoint]?.includes(field.path) === true;
+          const group = isWhole && !standsAlone ? '"ALPHA-BETA GAMMA"' : '"ALPHA-BETA" GAMMA';
+          expect(query.toUpperCase(), endpoint).toBe(`${path.toUpperCase()}:(${group})`);
+          counts[isWhole ? (standsAlone ? 'lists' : 'values') : 'words'] += 1;
+        }
+      }
+    }
+    expect(counts.lists).toBeGreaterThan(70);
+    expect(counts.values).toBeGreaterThan(400);
+    expect(counts.words).toBeGreaterThan(100);
+  });
 });
 
 /*
@@ -520,13 +803,6 @@ describe('lowercase and between two names on a field that lists several values (
     // A hyphenated word is quoted with the other words of its value, or on its own.
     ['food/event', R, 'non-cardiac chest pain and nausea', '("NON-CARDIAC CHEST PAIN" AND NAUSEA)'],
     ['drug/event', G, 'co-trimoxazole and glipizide', '("CO-TRIMOXAZOLE" AND GLIPIZIDE)'],
-    // Three names are one name or three values: 3,897, 3,897, and 0.
-    [
-      'drug/event',
-      G,
-      'metformin and glipizide and aspirin',
-      '(METFORMIN AND GLIPIZIDE AND ASPIRIN)',
-    ],
   ])('%s sends %s:(%s) as one name or %s', (endpoint, path, words, group) => {
     const name = `"${words.toUpperCase()}"`;
     const { both, notice } = read(endpoint, `${path}:(${words})`);
@@ -710,6 +986,157 @@ describe('lowercase and between two names on a field that lists several values (
     expect(read('drug/event', search)).toMatchObject({ andOnly, both, namesOnly });
   });
 
+  /*
+   * #188 — in a list of three or more, a stored name can join some of the names and leave
+   * the rest as values of their own. Each name is asked for on its own or inside such a name.
+   */
+  it.each([
+    // 0 → 5,317, the total of the pair in quotes beside aspirin, in either order.
+    [
+      '(sacubitril and valsartan and aspirin)',
+      '("SACUBITRIL AND VALSARTAN AND ASPIRIN" OR ((SACUBITRIL OR "SACUBITRIL AND VALSARTAN") AND (VALSARTAN OR "SACUBITRIL AND VALSARTAN" OR "VALSARTAN AND ASPIRIN") AND (ASPIRIN OR "VALSARTAN AND ASPIRIN")))',
+      '(SACUBITRIL AND VALSARTAN AND ASPIRIN)',
+      '"SACUBITRIL AND VALSARTAN AND ASPIRIN"',
+    ],
+    [
+      '(aspirin and sacubitril and valsartan)',
+      '("ASPIRIN AND SACUBITRIL AND VALSARTAN" OR ((ASPIRIN OR "ASPIRIN AND SACUBITRIL") AND (SACUBITRIL OR "ASPIRIN AND SACUBITRIL" OR "SACUBITRIL AND VALSARTAN") AND (VALSARTAN OR "SACUBITRIL AND VALSARTAN")))',
+      '(ASPIRIN AND SACUBITRIL AND VALSARTAN)',
+      '"ASPIRIN AND SACUBITRIL AND VALSARTAN"',
+    ],
+    // Four names: up to three of them in one stored name.
+    [
+      '(a and b and c and d)',
+      '("A AND B AND C AND D" OR ((A OR "A AND B" OR "A AND B AND C") AND (B OR "A AND B" OR "B AND C" OR "A AND B AND C" OR "B AND C AND D") AND (C OR "B AND C" OR "C AND D" OR "A AND B AND C" OR "B AND C AND D") AND (D OR "C AND D" OR "B AND C AND D")))',
+      '(A AND B AND C AND D)',
+      '"A AND B AND C AND D"',
+    ],
+    // Names of several words, a hyphenated one, and a wildcard.
+    [
+      '(insulin lispro and co-trimoxazole and glip*)',
+      '(INSULIN\\ LISPRO\\ AND\\ CO-TRIMOXAZOLE\\ AND\\ GLIP* OR (("INSULIN LISPRO" OR "INSULIN LISPRO AND CO-TRIMOXAZOLE") AND ("CO-TRIMOXAZOLE" OR "INSULIN LISPRO AND CO-TRIMOXAZOLE" OR CO-TRIMOXAZOLE\\ AND\\ GLIP*) AND (GLIP* OR CO-TRIMOXAZOLE\\ AND\\ GLIP*)))',
+      '("INSULIN LISPRO" AND "CO-TRIMOXAZOLE" AND GLIP*)',
+      '(INSULIN\\ LISPRO\\ AND\\ CO-TRIMOXAZOLE\\ AND\\ GLIP*)',
+    ],
+    // Parentheses of its own after a sign or `NOT`, and beside another operand or a pair.
+    [
+      '(NOT a and b and c)',
+      '(NOT ("A AND B AND C" OR ((A OR "A AND B") AND (B OR "A AND B" OR "B AND C") AND (C OR "B AND C"))))',
+      '(NOT (A AND B AND C))',
+      '(NOT "A AND B AND C")',
+    ],
+    [
+      '(-a and b and c)',
+      '(-("A AND B AND C" OR ((A OR "A AND B") AND (B OR "A AND B" OR "B AND C") AND (C OR "B AND C"))))',
+      '(-(A AND B AND C))',
+      '(-"A AND B AND C")',
+    ],
+    [
+      '(a and b and c or d and e)',
+      '(("A AND B AND C" OR ((A OR "A AND B") AND (B OR "A AND B" OR "B AND C") AND (C OR "B AND C"))) OR ("D AND E" OR (D AND E)))',
+      '((A AND B AND C) OR (D AND E))',
+      '("A AND B AND C" OR "D AND E")',
+    ],
+  ])('finds a stored name inside a list of three or more: G:%s (#188)', (typed, ...groups) => {
+    const [group, values, name] = groups.map((written) => `${G}:${written}`);
+    const { andOnly, both, namesOnly, notice } = read('drug/event', `${G}:${typed}`);
+    expect([both, andOnly, namesOnly]).toEqual([group, values, name]);
+    expect(notice).toBe(
+      `Read \`and\` in \`${G}\` both as AND between values and as part of a name. For AND only, write \`${values}\`; for names only, \`${name}\`.`,
+    );
+  });
+
+  it('leaves names joined by an uppercase AND as written (#188)', () => {
+    expect(read('drug/event', `${G}:(a AND b AND c)`)).toMatchObject({
+      both: `${G}:(A AND B AND C)`,
+      notice: '',
+    });
+  });
+
+  /** Whether the group openFDA is sent matches a record that stores `values`: one operator to a group, as it is sent. */
+  const matches = (group: string, values: ReadonlySet<string>) => {
+    const tokens = group.match(/"[^"]*"|[()]|[^\s()]+/g) ?? [];
+    let at = 0;
+    const operand = (): boolean => {
+      const token = tokens[at++] as string;
+      if (token !== '(') return values.has(token.replaceAll('"', ''));
+      let held = operand();
+      while (tokens[at] !== ')') {
+        const operator = tokens[at++];
+        const next = operand();
+        held = operator === 'AND' ? held && next : held || next;
+      }
+      at += 1;
+      return held;
+    };
+    return operand();
+  };
+
+  it('matches every way to store the names of a list, up to three in one name, and no record without one of them (#188)', () => {
+    let checked = 0;
+    for (let length = 2; length <= 7; length += 1) {
+      const names = Array.from({ length }, (_, i) => `N${i}`);
+      const search = `${G}:(${names.join(' and ').toLowerCase()})`;
+      const group = sent(search, 'drug/event').slice(G.length + 1);
+      // Each bit says whether a name joins the one before it.
+      for (let joins = 0; joins < 2 ** (length - 1); joins += 1) {
+        const stored: string[][] = [];
+        names.forEach((name, i) => {
+          if (i > 0 && joins & (1 << (i - 1))) stored.at(-1)?.push(name);
+          else stored.push([name]);
+        });
+        const longest = Math.max(...stored.map((name) => name.length));
+        const record = new Set(stored.map((name) => name.join(' AND ')));
+        const isFound = longest <= 3 || longest === length;
+        expect(matches(group, record), `${length}: ${[...record]}`).toBe(isFound);
+        for (const name of record) {
+          const without = new Set([...record].filter((other) => other !== name));
+          expect(matches(group, without), `${length}: ${[...without]}`).toBe(false);
+        }
+        checked += 1;
+      }
+    }
+    expect(checked).toBe(126);
+  });
+
+  // openFDA refuses a request past 8,177 characters, and a list it answers today has to stay answered.
+  describe('a list too long to ask for each name beside its neighbours (#188)', () => {
+    const encoded = (search: string) => new URLSearchParams({ '': search }).toString().length - 1;
+    const listOf = (count: number, name: (i: number) => string) =>
+      Array.from({ length: count }, (_, i) => name(i));
+    const asTwoReadings = (names: readonly string[], values: readonly string[]) =>
+      `${G}:("${names.join(' AND ')}" OR (${values.join(' AND ')}))`;
+
+    it.each([
+      ['names of one word', (i: number) => `DRUGNAME${i}`],
+      // Quoted only later in the pipeline, so its quotes count too.
+      ['hyphenated names', (i: number) => `DRUG-${i}`],
+      ['names of several words', (i: number) => `DRUG ${i} SODIUM`],
+    ])('is one name or separate values, over %s', (_what, name) => {
+      let longest = 0;
+      let shortest = Number.POSITIVE_INFINITY;
+      for (let count = 3; count <= 60; count += 1) {
+        const names = listOf(count, name);
+        const search = sent(`${G}:(${names.join(' and ')})`, 'drug/event');
+        const values = names.map((value) => (/[- ]/.test(value) ? `"${value}"` : value));
+        if (search === asTwoReadings(names, values)) shortest = Math.min(shortest, count);
+        else {
+          longest = count;
+          expect(encoded(search), `${count} names`).toBeLessThanOrEqual(7_000);
+        }
+      }
+      expect(longest).toBeGreaterThan(20);
+      expect(shortest).toBe(longest + 1);
+    });
+
+    it('goes out as it did where it was near the limit already', () => {
+      const names = listOf(250, (i) => `DRUGNAME${i}`);
+      const search = sent(`${G}:(${names.join(' and ')})`, 'drug/event');
+      expect(search).toBe(asTwoReadings(names, names));
+      expect(encoded(search)).toBeGreaterThan(7_000);
+    });
+  });
+
   it('names each field once, and reads every name of the search one way in each form', () => {
     expect(
       read('drug/event', `${B}:(humira and enbrel) AND ${G}:(a and b or c and d)`),
@@ -845,7 +1272,8 @@ describe('lowercase and between two names on a field that lists several values (
       '("METFORMIN AND GLIPIZIDE" OR (METFORMIN AND GLIPIZIDE)) AND serious:1',
     ],
     // A slash that joins no hyphenated or slashed term is escaped, or it would open a regular expression.
-    ['(a.b/c+and+d)', '(A.B\\/C\\ AND\\ D OR (A.B\\/C AND D))'],
+    ['(a_b/c+and+d)', '(A_B\\/C\\ AND\\ D OR (A_B\\/C AND D))'],
+    ['(a.b/c+and+d)', '("A.B/C AND D" OR ("A.B/C" AND D))'],
     ['(a/b*+and+d)', '(A\\/B*\\ AND\\ D OR (A\\/B* AND D))'],
   ])('keeps the name a + marks: G:%s is sent as G:%s', (typed, group) => {
     expect(read('drug/event', `${G}:${typed}`).both).toBe(`${G}:${group}`);
@@ -1203,13 +1631,14 @@ describe('a + beside and, or, not, or to on a field matched only as stored (#168
     // Two slashes with a wildcard between their words are a regular expression.
   ].filter((parts) => !parts.includes('MNH*') || parts.filter((part) => part === 'a/b').length < 2);
 
+  // Synchronous throughout: a time limit could not stop it and would only measure how busy the machine is.
   it.each([
     ['device/510k', 'product_code'],
     ['drug/drugsfda', 'sponsor_name'],
     ['drug/orangebook', 'products.brand_name.exact'],
     ['drug/shortages', 'status'],
     ['food/event', 'reactions.exact'],
-  ])('settles in one pass over sequences of tokens joined by +: %s %s', (endpoint, path) => {
+  ])('settles in one pass over tokens joined by +: %s %s', { timeout: 0 }, (endpoint, path) => {
     const moved: string[] = [];
     let ran = 0;
     for (const parts of plusSequences) {
@@ -1509,7 +1938,7 @@ describe('the pipeline is idempotent', () => {
     'AND',
     'OR',
     'smith',
-    'nephew',
+    'bristol-myers',
     'sponsor_name:(',
     ')',
     '"pfizer"',
@@ -1527,6 +1956,21 @@ describe('the pipeline is idempotent', () => {
     '"chills"',
     'reactions.exact:(',
     '(',
+    ')',
+  ];
+  /** A field matched by its whole value whose letter case is open, so an operator word can stay a word (#187). */
+  const OPEN_CASE_TOKENS = [
+    'and',
+    'or',
+    'not',
+    'AND',
+    '-pain',
+    'cream',
+    'Anti-Itch',
+    'a/b',
+    'oint*',
+    '"x"',
+    'proprietary_name:(',
     ')',
   ];
   const STORED_VALUES_TOKENS = [
@@ -1548,6 +1992,7 @@ describe('the pipeline is idempotent', () => {
     ['drug/drugsfda', STORES_AND_TOKENS],
     ['drug/shortages', STORED_VALUES_TOKENS],
     ['food/event', JOINED_TOKENS],
+    ['other/nsde', OPEN_CASE_TOKENS],
   ])('over every sequence of four boundary tokens on %s', { timeout: 0 }, (endpoint, tokens) => {
     const moved: string[] = [];
     const run = (search: string) => {
@@ -1758,6 +2203,51 @@ describe('search rewrite timing', { timeout: 0 }, () => {
     const run = (search: string) => prepareSearch('food/event', search, ctx);
     const small = build(SIZES[0]!);
     expect(run(small).searchNotice).toContain('Read `and` in `reactions.exact`');
+    for (const size of SIZES.slice(1)) {
+      const { t5k, t320k: tSize } = linearTiming(run, small, build(size));
+      expect(tSize / t5k, `${size} characters`).toBeLessThan((4 * size) / SIZES[0]!);
+    }
+  });
+
+  /** #187 hyphenated and slashed words in values of several words, on fields matched by their whole value. */
+  const hyphenatedShapes: [string, string, (n: number) => string][] = [
+    ['one long value', 'food/event', (n) => `reactions.exact:(${'a-b c '.repeat(n / 6)}d)`],
+    ['values beside OR', 'food/event', (n) => `reactions.exact:(${'a-b c OR '.repeat(n / 9)}d)`],
+    ['many short groups', 'food/event', (n) => 'reactions.exact:(a-b c) '.repeat(n / 24)],
+    [
+      'values in nested groups',
+      'food/event',
+      (n) => `reactions.exact:${'(a-b c OR '.repeat(n / 11)}d${')'.repeat(n / 11)}`,
+    ],
+    [
+      'one hyphenated chain ending in a wildcard',
+      'food/event',
+      (n) => `reactions.exact:(a-b c ${'a-'.repeat(n / 2)}a*)`,
+    ],
+    ['slashes and a *', 'food/event', (n) => `reactions.exact:(${'a/b c '.repeat(n / 6)}d*)`],
+    [
+      'operator words left open',
+      'other/nsde',
+      (n) => `proprietary_name:(a-b c OR ${'d e and '.repeat(n / 8)}f-g h)`,
+    ],
+    [
+      'operator words between hyphenated ones',
+      'other/nsde',
+      (n) => `proprietary_name:(${'a-b c or '.repeat(n / 9)}d-e f)`,
+    ],
+    [
+      'one long line ending in a break',
+      'food/event',
+      (n) => `reactions.exact:(${'a-b c '.repeat(n / 6)}d)\ny`,
+    ],
+    ['breaks throughout', 'food/event', (n) => `reactions.exact:(${'a-b\r\nc '.repeat(n / 7)}d)`],
+  ];
+
+  it.each(hyphenatedShapes)('a value of several words stays linear on %s', (...shape) => {
+    const [, endpoint, build] = shape;
+    const run = (search: string) => prepareSearch(endpoint, search, ctx);
+    const small = build(SIZES[0]!);
+    expect(run(small).search).toMatch(/"a-b c|a-b\\ c|a\\\/b\\ c/i);
     for (const size of SIZES.slice(1)) {
       const { t5k, t320k: tSize } = linearTiming(run, small, build(size));
       expect(tSize / t5k, `${size} characters`).toBeLessThan((4 * size) / SIZES[0]!);

@@ -9,25 +9,46 @@
 import type { TypedFail } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { foldDiacritics } from '@/mcp-server/tools/diacritics.js';
+import {
+  caseSensitiveField,
+  isWholeValue,
+  joinedWordStandsAlone,
+} from '@/mcp-server/tools/field-catalog.js';
 import { codeLiteral, listed } from '@/mcp-server/tools/format-utils.js';
 import { blankSearchAsUnset, nonBlankString } from '@/mcp-server/tools/schema-utils.js';
 import { barcodeNotice, readBarcodes } from '@/mcp-server/tools/search-barcodes.js';
-import { closerOf, isEscaped, parseSearch } from '@/mcp-server/tools/search-clauses.js';
+import {
+  closerOf,
+  type GroupNode,
+  isEscaped,
+  parseSearch,
+  UPPERCASE_OPERATORS,
+} from '@/mcp-server/tools/search-clauses.js';
 import { impossibleDate, rewriteSearchDates } from '@/mcp-server/tools/search-dates.js';
 import {
+  findJoinedRuns,
+  type JoinedRun,
   rewriteGroupStoredValues,
   rewriteLetterCase,
 } from '@/mcp-server/tools/search-letter-case.js';
 import { readOperatorPluses, spaceSeparatorPluses } from '@/mcp-server/tools/search-plus.js';
-import { searchReadingNotice, unsearchableValue } from '@/mcp-server/tools/search-reading.js';
+import {
+  JOINED_WORDS,
+  searchReadingNotice,
+  unsearchableValue,
+} from '@/mcp-server/tools/search-reading.js';
 import {
   capitalizeOperators,
   type JoinedSearch,
   joinComparators,
   joinNames,
+  LONGEST_SEARCH,
+  operatorWord,
   quoteJoinedTerms,
   readRanges,
   readSingleQuotes,
+  splice,
+  wholeValue,
 } from '@/mcp-server/tools/search-rewrites.js';
 
 /* --- characters openFDA refuses --- */
@@ -454,25 +475,60 @@ export const SEARCH_ALIASES = {
 } as const;
 
 /** A `search` as sent, and the rewrites a notice names. */
-interface NormalizedSearch {
+interface NormalizedSearch extends WordsRead {
   /** The notice on barcodes sent in the form stored, when any was. */
   barcodes?: string | undefined;
   folds: SmartPunctuationFold[];
   /** The search's other forms, where an `and` between two names was read both ways. */
-  joined?: Omit<JoinedSearch, 'search'>;
+  joined?: Pick<JoinedSearch, 'asAnd' | 'asNames' | 'fields'>;
   /** Each value whose single quotes were read as double quotes, as sent. */
   phrases: string[];
-  search: string;
 }
 
 /** The steps of {@link normalizeSearch} that read a separator: URL-form `+`, and the `TO` of each range. */
 const readSeparators = (search: string) => readRanges(spaceSeparatorPluses(search));
 
-/** The steps of {@link normalizeSearch} after {@link joinNames}: hyphenated words, operator words, and letter case. */
-function readWords(endpoint: string, search: string): string {
-  const read = capitalizeOperators(endpoint, quoteJoinedTerms(search));
-  const cased = rewriteLetterCase(endpoint, read);
-  return cased === read ? read : capitalizeOperators(endpoint, cased);
+/** A search after {@link readWords}. */
+interface WordsRead {
+  readonly search: string;
+  /** The words read as one value that a match need not hold, and the search with each as a list. */
+  readonly values?: { readonly asLists: string; readonly runs: readonly JoinedRun[] } | undefined;
+}
+
+/**
+ * The steps of {@link normalizeSearch} after {@link joinNames}: operator words,
+ * hyphenated words, and letter case. The operator words come first, since one ends
+ * the value a hyphenated word belongs to, and letter case would quote the `or` in
+ * `product_code:(not or dxn)` as a value. They are read again after each step that
+ * quotes a value, which settles whether the `and` beside it is an operator, so a
+ * second pass over the result changes nothing.
+ */
+function readWords(endpoint: string, search: string): WordsRead {
+  const capitalized = capitalizeOperators(endpoint, search);
+  const runs = findJoinedRuns(endpoint, capitalized);
+  const finish = (write: (run: JoinedRun) => string) => {
+    const edits = runs.map((run) => ({ span: run.span, text: write(run) }));
+    const values = edits.length === 0 ? capitalized : splice(capitalized, edits);
+    const read = capitalizeOperators(endpoint, quoteJoinedTerms(values));
+    const cased = rewriteLetterCase(endpoint, read);
+    return cased === read ? read : capitalizeOperators(endpoint, cased);
+  };
+  /** The list each run would be, for those a match need not hold. */
+  const lists = new Map<JoinedRun, string>();
+  for (const run of runs) {
+    const list = run.isRequired ? [] : separateValues({ quoted: false, words: run.words });
+    if (list.length > 1) lists.set(run, `(${list.join(' OR ')})`);
+  }
+  return {
+    search: finish(({ words }) => wholeValue(words)),
+    values:
+      lists.size === 0
+        ? undefined
+        : {
+            asLists: finish((run) => lists.get(run) ?? wholeValue(run.words)),
+            runs: [...lists.keys()],
+          },
+  };
 }
 
 /**
@@ -492,14 +548,13 @@ function readWords(endpoint: string, search: string): string {
  * The rest can change the length. The `+` beside an operator word comes first,
  * since it decides where a value ends. A comparator joins its value before the
  * date step reads it. The names an `and` joins come before the step that quotes a
- * hyphenated word, which is still a word of its name. The operator words come
- * after the steps that quote a value, which settles whether the `and` beside it is
- * an operator, and before letter case, which would quote the `or` in
- * `product_code:(not or dxn)` as a value. Where that step quotes a value, the
- * operators are read again, so a second pass over the result changes nothing.
+ * hyphenated word, which is still a word of its name. {@link readWords} does the rest.
  *
  * Where an `and` between two names was read both ways, the steps after it also run on
- * the search with each reading alone, which gives the two the notice offers.
+ * the search with each reading alone, which gives the two the notice offers. A list of
+ * three names or more goes out with each name also looked for beside its neighbours,
+ * unless that makes the search longer than {@link LONGEST_SEARCH}: then it is one name
+ * or separate values.
  */
 export function normalizeSearch(endpoint: string, raw: string): NormalizedSearch {
   const { folds, text } = foldSmartPunctuation(raw.replace(EVERY_WHITESPACE, ' '));
@@ -522,14 +577,21 @@ export function normalizeSearch(endpoint: string, raw: string): NormalizedSearch
   search = rewriteSearchDates(endpoint, search);
   search = rewriteGroupStoredValues(endpoint, search);
   const names = joinNames(endpoint, search);
-  if (!names) return { barcodes, folds, phrases, search: readWords(endpoint, search) };
+  if (!names) return { barcodes, folds, phrases, ...readWords(endpoint, search) };
   const joined = {
-    asAnd: readWords(endpoint, names.asAnd),
-    asNames: readWords(endpoint, names.asNames),
+    asAnd: readWords(endpoint, names.asAnd).search,
+    asNames: readWords(endpoint, names.asNames).search,
     fields: names.fields,
   };
-  return { barcodes, folds, joined, phrases, search: readWords(endpoint, names.search) };
+  const longest =
+    names.withNeighbours === undefined ? undefined : readWords(endpoint, names.withNeighbours);
+  const isSendable = longest !== undefined && encodedLength(longest.search) <= LONGEST_SEARCH;
+  const sent = isSendable ? longest : readWords(endpoint, names.search);
+  return { barcodes, folds, joined, phrases, ...sent };
 }
+
+/** The length of a search in the request's URL, where most marks take three characters. */
+const encodedLength = (search: string) => new URLSearchParams({ '': search }).toString().length - 1;
 
 /** Prepared `search` filter, and the notice on what was rewritten and how openFDA reads the result. */
 export interface PreparedSearch<T extends string | undefined = string | undefined> {
@@ -548,6 +610,14 @@ function joinedNamesNotice(joined: NormalizedSearch['joined']): string | undefin
   if (!joined) return;
   const fields = listed(joined.fields.map(codeLiteral));
   return `Read ${codeLiteral('and')} in ${fields} both as AND between values and as part of a name. For AND only, write ${codeLiteral(joined.asAnd)}; for names only, ${codeLiteral(joined.asNames)}.`;
+}
+
+/** Notice that words beside other values were read as one, with the search that reads them as a list. */
+function joinedRunsNotice(values: WordsRead['values']): string | undefined {
+  if (!values) return;
+  const texts = [...new Set(values.runs.map(({ words }) => words.join(' ')))].map(codeLiteral);
+  const fields = [...new Set(values.runs.map(({ field }) => field))].map(codeLiteral);
+  return `Read ${listed(texts)}${texts.length === 1 ? '' : ' each'} as one value in ${listed(fields)}. For separate values, write ${codeLiteral(values.asLists)}.`;
 }
 
 /** The single caller filter for the service, cursor binding, staging, and notices. */
@@ -573,6 +643,7 @@ export function prepareSearch(
     joined,
     phrases,
     search: normalized,
+    values,
   } = normalizeSearch(endpoint, search);
   assertSearchDelimitersBalanced(normalized, ctx);
   const parsed = parseSearch(normalized);
@@ -584,12 +655,134 @@ export function prepareSearch(
     barcodes,
     singleQuoteNotice(phrases),
     joinedNamesNotice(joined),
+    joinedRunsNotice(values),
     searchReadingNotice(endpoint, normalized, parsed),
   ].filter((notice) => notice !== undefined);
   return {
     search: normalized,
     searchNotice: notices.length > 0 ? notices.join(' ') : undefined,
   };
+}
+
+/** The words of a `field:( … )` group that is one value, or that lists only hyphenated names. */
+interface GroupWords {
+  /** Whether openFDA reads the words as one value. */
+  readonly isOne: boolean;
+  readonly quoted: boolean;
+  readonly words: readonly string[];
+}
+
+/**
+ * Read a group whose content is one value of several words, or several quoted
+ * names of letters joined by hyphens or slashes; `undefined` for any other. Unquoted
+ * words count as one value but for a `*`, which openFDA takes apart, and an operator
+ * word, which {@link searchReadingNotice} already names.
+ */
+function groupWords(search: string, { operands }: GroupNode): GroupWords | undefined {
+  const terms: { quoted: boolean; text: string }[] = [];
+  for (const operand of operands) {
+    const { connector, modifier, node } = operand;
+    if (connector !== undefined || modifier !== undefined) return;
+    if (node.kind !== 'clause' || node.explicit || node.value.kind !== 'term') return;
+    if (operands.length > 1 && operatorWord(search, operand)) return;
+    const { quoted, span } = node.value;
+    terms.push({ quoted, text: search.slice(span.start, span.end) });
+  }
+  const [first] = terms;
+  if (!first) return;
+  const { quoted } = first;
+  if (terms.length === 1) {
+    const words = quoted
+      ? (first.text.match(/(?:\\.|[^\\ ])+/gs) ?? [])
+      : first.text.split('\\ ').filter(Boolean);
+    return words.length > 1 ? { isOne: true, quoted, words } : undefined;
+  }
+  const words = terms.map(({ text }) => text);
+  if (terms.every((term) => !term.quoted)) {
+    return words.some((word) => word.includes('*')) ? undefined : { isOne: true, quoted, words };
+  }
+  const areNames = terms.every((term) => term.quoted && JOINED_WORDS.test(term.text));
+  return areNames ? { isOne: false, quoted, words } : undefined;
+}
+
+/**
+ * The values one value of several words may have been meant as: the parts between
+ * its commas, `and`s, and `or`s, or each word where it has none of them.
+ */
+function separateValues({ quoted, words }: Pick<GroupWords, 'quoted' | 'words'>): string[] {
+  const parts: string[][] = [[]];
+  for (const word of words) {
+    const text = word.endsWith(',') ? word.slice(0, -1) : word;
+    const isSeparator = /^(?:and|or)$/i.test(text) || !/[A-Za-z0-9*]/.test(text);
+    if (!isSeparator) parts.at(-1)?.push(text);
+    if (isSeparator || text !== word) parts.push([]);
+  }
+  const filled = parts.filter((part) => part.length > 0);
+  const values = filled.length > 1 ? filled : filled.flat().map((word) => [word]);
+  return values.map((value) => writeValue(value, quoted));
+}
+
+/** Words as one value in a `field:( … )` group: bare where a single word needs no quotes. */
+function writeValue(words: readonly string[], quoted: boolean): string {
+  const text = words.join(' ');
+  if (/^[A-Za-z0-9]+$/.test(text) && !UPPERCASE_OPERATORS.has(text)) return text;
+  return quoted ? `"${text}"` : wholeValue(words);
+}
+
+/**
+ * The empty-result hint for each `field:( … )` group on a field matched only as its
+ * whole value whose words could have been grouped the other way, or `undefined`.
+ * Words side by side are one value, where the caller can have meant a list, and
+ * hyphenated names side by side are a list, where they can be one name
+ * (`fam-trastuzumab deruxtecan-nxki`). Pass the search as sent.
+ *
+ * It says nothing of an excluded group, which cannot be why a search matched
+ * nothing, or of a value the catalog lists. One with a `not` between its words gets
+ * the form that leaves out the value after it.
+ */
+export function wholeValueHint(
+  endpoint: string,
+  search: string | undefined,
+  total: number,
+): string | undefined {
+  if (search === undefined || total > 0) return;
+  const hints = new Set<string>();
+  for (const { modifier, node } of parseSearch(search).groups.flatMap((group) => group.operands)) {
+    if (node.kind !== 'group' || modifier === 'prohibited') continue;
+    const { content, field } = node;
+    if (field === undefined || !isWholeValue(endpoint, field)) continue;
+    const read = groupWords(search, node);
+    if (!read) continue;
+    const written = codeLiteral(`${field}:(${search.slice(content.start, content.end).trim()})`);
+    if (!read.isOne) {
+      if (joinedWordStandsAlone(endpoint, field)) continue;
+      const one = codeLiteral(`${field}:"${read.words.join(' ')}"`);
+      hints.add(`${written} was matched as separate values. For one value, write ${one}.`);
+      continue;
+    }
+    const isListed = caseSensitiveField(endpoint, field)?.storedValues?.includes(
+      read.words.join(' '),
+    );
+    const nots = read.words.flatMap((word, i) => (/^not$/i.test(word) ? [i] : []));
+    if (isListed) continue;
+    if (nots.length > 0) {
+      const [kept, excluded] = [
+        read.words.slice(0, nots[0]),
+        read.words.slice((nots[0] as number) + 1),
+      ];
+      if (nots.length > 1 || kept.length === 0 || excluded.length === 0) continue;
+      const without = `${writeValue(kept, read.quoted)} NOT ${writeValue(excluded, read.quoted)}`;
+      hints.add(
+        `${written} was matched as one value. To leave one value out, write ${codeLiteral(`${field}:(${without})`)}.`,
+      );
+      continue;
+    }
+    const values = separateValues(read);
+    if (values.length < 2) continue;
+    const list = codeLiteral(`${field}:(${[...new Set(values)].join(' OR ')})`);
+    hints.add(`${written} was matched as one value. For separate values, write ${list}.`);
+  }
+  return hints.size === 0 ? undefined : [...hints].join(' ');
 }
 
 /**

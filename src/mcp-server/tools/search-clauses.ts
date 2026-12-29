@@ -129,7 +129,8 @@ function startsTerm(char: string | undefined): boolean {
 }
 
 /** The caller identifies a term start. The entire run must end on a clause boundary. */
-const JOINED_TERM = /[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)+/y;
+const JOINED_TERM =
+  /\.?[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*(?:[-/]\.?[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)+/y;
 
 /** A plus can introduce a field clause with or without URL-style spacing. */
 export function startsField(search: string, start: number): boolean {
@@ -139,7 +140,12 @@ export function startsField(search: string, start: number): boolean {
   return search[end] === ':';
 }
 
-/** A slash term followed by a required field clause needs quoting even when the plus stays. */
+/**
+ * The end of a hyphenated or slashed term, or `undefined` where none starts. A term can
+ * hold a decimal only beside a slash (`50mg/1.25mL`), which left unquoted opens a regular
+ * expression. A slash term followed by a required field clause needs quoting even when
+ * the plus stays.
+ */
 export function joinedTermEnd(
   search: string,
   start: number,
@@ -148,14 +154,10 @@ export function joinedTermEnd(
   JOINED_TERM.lastIndex = start;
   if (!JOINED_TERM.test(search)) return;
   const end = JOINED_TERM.lastIndex;
+  const term = search.slice(start, end);
+  if (term.includes('.') && !term.includes('/')) return;
   if (end === search.length || /[\s()]/.test(search[end] ?? '')) return end;
-  if (
-    search[end] === '+' &&
-    search.slice(start, end).includes('/') &&
-    startsField(search, end + 1)
-  ) {
-    return end;
-  }
+  if (search[end] === '+' && term.includes('/') && startsField(search, end + 1)) return end;
   if (search[end] === '+' && separator?.(end)) return end;
   return;
 }
@@ -574,6 +576,75 @@ export function foldGroups<C, R>(
       step.results.push(visit.leaf(next, step.context));
     }
   }
+}
+
+/**
+ * Which unquoted words side by side in a `field:( … )` group are one value: none
+ * on a field searched by word, `literal` ones on a field openFDA matches whole,
+ * and `every` one, a word holding a `*` included, on an FDA data file.
+ */
+export type JoinedWords = 'every' | 'literal' | 'none';
+
+/**
+ * The tree under `root` with each run of unquoted words that is one value made one
+ * clause. Its span is the run as written, the whitespace between words included.
+ *
+ * The split is Lucene's: `AND` or `OR` takes the word on each side of it, and a
+ * `+`, `-`, or `NOT` the word after it, so `(a b c OR d)` is `a b`, `c`, and `d`.
+ * openFDA answers it so: `sponsor_name:(WATSON LABS PFIZER OR LILLY)` has the
+ * total of the three names (2026-12-28).
+ */
+export function joinValueWords(
+  search: string,
+  root: GroupNode,
+  joinedWords: (field: string) => JoinedWords,
+): GroupNode {
+  return foldGroups<undefined, QueryNode>(root, undefined, {
+    enter: () => undefined,
+    exit: (group, _context, nodes) => {
+      const operands = group.operands.map((operand, i) => ({
+        ...operand,
+        node: nodes[i] as QueryNode,
+      }));
+      const joins = group.field === undefined ? 'none' : joinedWords(group.field);
+      return {
+        ...group,
+        operands: joins === 'none' ? operands : joinRuns(search, operands, joins === 'every'),
+      };
+    },
+    leaf: ({ node }) => node,
+  }) as GroupNode;
+}
+
+/** A group's operands with each run of words that is one value as one operand. */
+function joinRuns(search: string, operands: readonly Operand[], wildcards: boolean): Operand[] {
+  /** Whether an operand is a word that only a space joins to the one before it. */
+  const isWord = (operand: Operand | undefined): boolean =>
+    operand?.node.kind === 'clause' &&
+    !operand.node.explicit &&
+    operand.connector === undefined &&
+    operand.modifier === undefined &&
+    operand.node.value.kind === 'term' &&
+    !operand.node.value.quoted &&
+    (wildcards ||
+      delimiterAt(search, operand.span.start, operand.span.end, '*?') === operand.span.end);
+
+  const joined: Operand[] = [];
+  for (let first = 0, end = 0; first < operands.length; first = end) {
+    const operand = operands[first] as Operand;
+    end = first + 1;
+    if (isWord(operand)) while (isWord(operands[end])) end += 1;
+    // The operator after a run takes its last word.
+    if (end > first + 1 && operands[end]?.connector) end -= 1;
+    if (end === first + 1) {
+      joined.push(operand);
+      continue;
+    }
+    const span = { start: operand.span.start, end: (operands[end - 1] as Operand).span.end };
+    const value: ClauseValue = { kind: 'term', quoted: false, span };
+    joined.push({ ...operand, node: { ...(operand.node as ClauseNode), value }, span });
+  }
+  return joined;
 }
 
 /** How Lucene's boolean query holds an operand: required, prohibited, or optional. */

@@ -25,6 +25,7 @@ import {
   SEARCH_WHITESPACE,
   searchInput,
   smartPunctuationNotice,
+  wholeValueHint,
 } from '@/mcp-server/tools/search-expression.js';
 import { linearTiming } from '../../helpers/cpu-timing.js';
 
@@ -34,6 +35,12 @@ describe('slash terms and regular expressions (#142)', () => {
   it.each([
     ['x/a-b', '"x/a-b"'],
     ['a/b/c', '"a/b/c"'],
+    // A decimal beside the slash: 33 recalls hold `0.5mg/mL`.
+    ['x:0.5mg/mL', 'x:"0.5mg/mL"'],
+    ['x:50mg/1.25mL+AND+y:.5mg/mL', 'x:"50mg/1.25mL" AND y:".5mg/mL"'],
+    ['x:A9.5/D3.5/L9.5', 'x:"A9.5/D3.5/L9.5"'],
+    ['x:a-1.5/b', 'x:"a-1.5/b"'],
+    ['x:1.5-2.5', 'x:1.5-2.5'],
     ['a/b+AND+c/d', '"a/b" AND "c/d"'],
     ['a/b+x:c/d', '"a/b" x:"c/d"'],
     ['+a/b+x:y', '+"a/b"+x:y'],
@@ -51,9 +58,12 @@ describe('slash terms and regular expressions (#142)', () => {
     expect(parse(search)).toBe(sent);
     expect(findSearchDelimiterFault(sent)).toBeUndefined();
   });
-  it.each(['x:/foo', 'x:/foo\\/', 'a/b*', 'x:a*/b'])('rejects an open slash in %j', (search) => {
-    expect(findSearchDelimiterFault(parse(search))).toBe('unterminated_regexp');
-  });
+  it.each(['x:/foo', 'x:/foo\\/', 'a/b*', 'x:a*/b', 'x:a/b.', 'x:a/1..5'])(
+    'rejects an open slash in %j',
+    (search) => {
+      expect(findSearchDelimiterFault(parse(search))).toBe('unterminated_regexp');
+    },
+  );
   it('keeps a refused character at its original position before checking any slash', () => {
     const search = 'a/b+AND+receivedate:1/2/2024 AND x:/foo;';
     expect(guard(parse(search))?.message).toContain('";" at position 40,');
@@ -1011,6 +1021,118 @@ describe('a blank search', () => {
   });
 });
 
+/*
+ * #187 — words side by side on a field matched by its whole value are one value, where
+ * a caller can have meant a list, and hyphenated names side by side are a list, where
+ * they can be one name. Each search is given as sent.
+ */
+describe('wholeValueHint', () => {
+  const NAME = 'patient.drug.openfda.generic_name.exact';
+  const FIRM = 'recalling_firm.exact';
+  const ctx = createMockContext({ errors: [malformedSearchError] });
+
+  it.each([
+    // 0 as sent, 73,754 as offered.
+    ['drug/label', 'openfda.route.exact', '(ORAL TOPICAL)', '(ORAL OR TOPICAL)'],
+    ['drug/label', 'openfda.route.exact', '("ORAL TOPICAL")', '(ORAL OR TOPICAL)'],
+    // 0, then 12.
+    ['food/enforcement', FIRM, '("Hy-Vee Kroger")', '("Hy-Vee" OR Kroger)'],
+    ['drug/ndc', 'product_ndc', '(00021433 00021434)', '(00021433 OR 00021434)'],
+    // Commas, `and`, and `or` mark where a value ends, so values of several words stay whole.
+    ['drug/label', 'openfda.route.exact', '(ORAL, TOPICAL, RECTAL)', '(ORAL OR TOPICAL OR RECTAL)'],
+    ['drug/drugsfda', 'sponsor_name', '("ELI LILLY AND PFIZER")', '("ELI LILLY" OR PFIZER)'],
+    ['drug/enforcement', FIRM, '("Pfizer Labs or Merck")', '("Pfizer Labs" OR Merck)'],
+    ['drug/enforcement', FIRM, '(Smith & Nephew, Inc.)', '(Smith OR Nephew OR "Inc.")'],
+    // A comma after the last value marks nothing.
+    ['drug/label', 'openfda.route.exact', '(ORAL TOPICAL,)', '(ORAL OR TOPICAL)'],
+    ['drug/label', 'openfda.route.exact', '(ORAL ORAL TOPICAL)', '(ORAL OR TOPICAL)'],
+    // A word Lucene reads as an operator is quoted.
+    ['drug/drugsfda', 'sponsor_name', '("BACK TO BASICS")', '(BACK OR "TO" OR BASICS)'],
+    // A `*` stays a wildcard outside quotes, and text inside them.
+    ['drug/drugsfda', 'sponsor_name', '(BRISTOL-MYERS\\ SQU*)', '("BRISTOL-MYERS" OR SQU*)'],
+    ['drug/enforcement', FIRM, '("Foo (USA) Bar*")', '(Foo OR "(USA)" OR "Bar*")'],
+    ['drug/enforcement', FIRM, '("a\\"b c\\\\d")', '("a\\"b" OR "c\\\\d")'],
+    ['drug/purplebook', 'applicant.exact', '(Amgen Pfizer)', '(Amgen OR Pfizer)'],
+  ])('on %s, writes %s:%s as a list: %s', (endpoint, path, group, list) => {
+    const hint = wholeValueHint(endpoint, `${path}:${group}`, 0);
+    expect(hint).toBe(
+      `\`${path}:${group}\` was matched as one value. For separate values, write \`${path}:${list}\`.`,
+    );
+    expect(prepareSearch(endpoint, `${path}:${list}`, ctx)).toEqual({ search: `${path}:${list}` });
+  });
+
+  // A lowercase `not` between words can be part of a value, so it is sent as one: 0 reports, and 85,775 as offered.
+  it.each([
+    [
+      'risankizumab-rzaa not dupilumab',
+      '("RISANKIZUMAB-RZAA NOT DUPILUMAB")',
+      '("RISANKIZUMAB-RZAA" NOT DUPILUMAB)',
+    ],
+    [
+      'insulin lispro not insulin aspart',
+      '("INSULIN LISPRO NOT INSULIN ASPART")',
+      '("INSULIN LISPRO" NOT "INSULIN ASPART")',
+    ],
+  ])('writes %s with the value after not left out', (typed, group, excluding) => {
+    const { search } = prepareSearch('drug/event', `${NAME}:(${typed})`, ctx);
+    expect(search).toBe(`${NAME}:${group}`);
+    expect(wholeValueHint('drug/event', search, 0)).toBe(
+      `\`${NAME}:${group}\` was matched as one value. To leave one value out, write \`${NAME}:${excluding}\`.`,
+    );
+    expect(prepareSearch('drug/event', `${NAME}:${excluding}`, ctx)).toEqual({
+      search: `${NAME}:${excluding}`,
+    });
+  });
+
+  // 0 as two values, 10,910 as the one name.
+  it('writes hyphenated names side by side as one value', () => {
+    const { search } = prepareSearch(
+      'drug/event',
+      `${NAME}:(fam-trastuzumab deruxtecan-nxki)`,
+      ctx,
+    );
+    expect(wholeValueHint('drug/event', search, 0)).toBe(
+      `\`${NAME}:("FAM-TRASTUZUMAB" "DERUXTECAN-NXKI")\` was matched as separate values. For one value, write \`${NAME}:"FAM-TRASTUZUMAB DERUXTECAN-NXKI"\`.`,
+    );
+  });
+
+  it('names each group once, in order, the ones inside another included', () => {
+    const search = `${FIRM}:(Acme Labs) AND (product_type:Food OR ${FIRM}:((Hy Vee) OR Kroger)) AND ${FIRM}:(Acme Labs)`;
+    expect(wholeValueHint('food/enforcement', search, 0)).toBe(
+      `\`${FIRM}:(Acme Labs)\` was matched as one value. For separate values, write \`${FIRM}:(Acme OR Labs)\`. \`${FIRM}:(Hy Vee)\` was matched as one value. For separate values, write \`${FIRM}:(Hy OR Vee)\`.`,
+    );
+  });
+
+  it.each([
+    ['a matched set', 'drug/label', 'openfda.route.exact:(ORAL TOPICAL)', 1],
+    ['no search', 'drug/label', undefined, 0],
+    ['a field searched by word', 'drug/label', 'openfda.route:(oral topical)', 0],
+    ['a number', 'drug/event', 'patient.patientonsetage:(50 60)', 0],
+    ['words with no field', 'drug/label', '(oral topical)', 0],
+    ['one word', 'drug/label', 'openfda.route.exact:(ORAL)', 0],
+    ['a value outside a group', 'drug/label', 'openfda.route.exact:"ORAL TOPICAL"', 0],
+    ['a list already', 'drug/label', 'openfda.route.exact:(ORAL OR TOPICAL)', 0],
+    // An excluded group can only leave records in.
+    ['an excluded group', 'drug/label', 'text:x NOT openfda.route.exact:(ORAL TOPICAL)', 0],
+    ['a signed group', 'drug/label', 'text:x -openfda.route.exact:(ORAL TOPICAL)', 0],
+    // openFDA takes these words apart, or the notice on the word already gives both forms.
+    ['a wildcard between words', 'drug/drugsfda', 'sponsor_name:(NOVO NORD*)', 0],
+    ['an operator word', 'other/nsde', 'proprietary_name:(this or that)', 0],
+    ['a value opening with not', 'food/event', 'reactions.exact:("NOT NAUSEA")', 0],
+    ['a value ending in not', 'food/event', 'reactions.exact:("NAUSEA NOT")', 0],
+    ['a value holding not twice', 'food/event', 'reactions.exact:("PAIN NOT NOT NAUSEA")', 0],
+    // Known values, and identifiers no field stores side by side.
+    ['a listed value', 'drug/shortages', 'status:("To Be Discontinued")', 0],
+    ['identifiers', 'drug/ndc', 'product_ndc:("0002-1433" "0002-1434")', 0],
+    ['uncataloged identifiers', 'drug/label', 'some.id.exact:("0002-1433" "0002-1434")', 0],
+    ['names on a field of lone ones', 'drug/label', 'openfda.route.exact:("INTRA-A" "INTRA-B")', 0],
+    ['a quoted value beside a word', 'drug/label', 'openfda.route.exact:("ORAL" TOPICAL)', 0],
+    ['punctuation beside a word', 'food/enforcement', `${FIRM}:(Kroger &)`, 0],
+  ] as const)('says nothing for %s', (_what, endpoint, search, total) => {
+    expect(wholeValueHint(endpoint, search, total)).toBeUndefined();
+  });
+});
+
 describe('phrasePlusHint', () => {
   it('names the phrase and its spaced form when a phrase + search matched nothing', () => {
     // As sent: no matches. With spaces: 299,526.
@@ -1078,6 +1200,8 @@ describe('search scanner timing', { timeout: 0 }, () => {
     ['term + pairs', (n) => 'a+'.repeat(n / 2)],
     ['slash terms with separators', (n) => 'a/b+AND+'.repeat(n / 8)],
     ['a slash run followed by a wildcard', (n) => `${'a/'.repeat(n / 2)}a*`],
+    ['decimals with no slash', (n) => `x:${'1.'.repeat(n / 2)}`],
+    ['a run of slashes and decimals followed by a wildcard', (n) => `${'1.5/'.repeat(n / 4)}a*`],
     ['unclosed regexp with escaped slashes', (n) => `/${'\\/'.repeat(n / 2)}`],
     ['nested groups and slash dates', (n) => '(receivedate:1/1/2000 '.repeat(n / 22)],
     ['slash dates after comparators in URL form', (n) => 'a:>=01/2024+'.repeat(n / 12)],
@@ -1130,6 +1254,30 @@ describe('search scanner timing', { timeout: 0 }, () => {
     ],
     ['phrasePlusHint', (search) => phrasePlusHint(search, 0)],
   ];
+
+  /** Groups {@link wholeValueHint} rewrites, on a path matched by its whole value. */
+  const groupShapes: [string, (n: number) => string][] = [
+    ['one long quoted value', (n) => `x.exact:("${'a '.repeat(n / 2)}b")`],
+    ['one long unquoted value', (n) => `x.exact:(${'a '.repeat(n / 2)}b)`],
+    ['words between commas and and', (n) => `x.exact:("${'a b, c and '.repeat(n / 11)}d")`],
+    ['one word of commas', (n) => `x.exact:("a ${','.repeat(n)}b")`],
+    ['escaped spaces', (n) => `x.exact:(${'a\\ '.repeat(n / 3)}b*)`],
+    ['backslashes in a quoted value', (n) => `x.exact:("a ${'\\\\'.repeat(n / 2)} b")`],
+    ['hyphenated names side by side', (n) => `x.exact:(${'"a-b" '.repeat(n / 6)}"c-d")`],
+    ['one long hyphenated name', (n) => `x.exact:("a-b" "${'a-'.repeat(n / 2)}b")`],
+    ['many short groups', (n) => 'x.exact:(a b) '.repeat(n / 14)],
+    ['groups in groups', (n) => `x.exact:${'('.repeat(n / 2)}a b${')'.repeat(n / 2)}`],
+  ];
+  it.each(groupShapes)('wholeValueHint stays linear on %s', (_name, build) => {
+    const run = (search: string) => wholeValueHint('drug/event', search, 0);
+    const small = build(SIZES[0]!);
+    expect(run(small)).toContain('`x.exact:(');
+    for (const size of SIZES.slice(1)) {
+      const { t5k, t320k: tSize } = linearTiming(run, small, build(size));
+      expect(tSize, `${size} characters`).toBeLessThan(500_000);
+      expect(tSize / t5k, `${size} characters`).toBeLessThan((4 * size) / SIZES[0]!);
+    }
+  });
 
   for (const [scanner, run] of scanners) {
     it.each(shapes)(`${scanner} stays linear on %s`, (_name, build) => {

@@ -4510,6 +4510,69 @@ export const SINGLE_ENTRY_ARRAYS: Readonly<Record<string, readonly string[]>> = 
 };
 
 /**
+ * Per-endpoint fields where a hyphenated or slashed word is a whole stored value
+ * (`INTRA-ARTICULAR`, `0002-1433`), never one word of a longer value as in
+ * `NON-CARDIAC CHEST PAIN`. Read 2026-12-28 from every stored value of a field
+ * with under 1,000 of them. For the rest, a regular expression over the whole
+ * index found no value with a space, or only ones no search can reach as words
+ * (14 `device/event` report numbers with a space before the hyphen, which reads as
+ * `NOT`, and one Orange Book route list with commas) or that hold no such word.
+ *
+ * Device model and catalog numbers are listed for a rule that nearly always holds:
+ * of the 1,000 hyphenated ones on the most `device/event` reports, 12 and 4 have a
+ * space in them. The catalog lacks some of these paths, whose `.exact` forms still
+ * search.
+ */
+export const LONE_JOINED_WORDS: Readonly<Record<string, readonly string[]>> = {
+  'drug/event': ['safetyreportid', 'primarysource.reportercountry', 'patient.drug.openfda.route'],
+  'drug/label': ['openfda.route', 'set_id'],
+  'drug/enforcement': ['recall_number', 'voluntary_mandated', 'openfda.route'],
+  'drug/ndc': ['product_ndc', 'dosage_form', 'route'],
+  'drug/drugsfda': ['submissions.review_priority', 'openfda.route'],
+  'drug/orangebook': ['products.route', 'patents.patent_use_code', 'exclusivity.exclusivity_code'],
+  'drug/shortages': [
+    'package_ndc',
+    'openfda.route',
+    'openfda.product_ndc',
+    'openfda.package_ndc',
+    'openfda.spl_id',
+    'openfda.spl_set_id',
+  ],
+  'food/enforcement': ['recall_number', 'voluntary_mandated'],
+  'cosmetic/event': ['legacy_report_id', 'event_date'],
+  'device/event': [
+    'report_number',
+    'device.device_report_product_code',
+    'device.model_number',
+    'device.catalog_number',
+    'device.openfda.medical_specialty_description',
+  ],
+  'device/510k': ['clearance_type', 'openfda.medical_specialty_description'],
+  'device/pma': [
+    'docket_number',
+    'advisory_committee_description',
+    'openfda.medical_specialty_description',
+  ],
+  'device/recall': [
+    'product_res_number',
+    'product_code',
+    'pma_numbers',
+    'openfda.medical_specialty_description',
+  ],
+  'device/enforcement': ['recall_number', 'voluntary_mandated'],
+  'device/classification': ['medical_specialty_description'],
+  'device/registrationlisting': ['products.openfda.medical_specialty_description'],
+  'device/udi': [
+    'identifiers.id',
+    'identifiers.issuing_agency',
+    'public_device_record_key',
+    'catalog_number',
+    'product_codes.openfda.medical_specialty_description',
+  ],
+  'animalandveterinary/event': ['unique_aer_id_number', 'outcome.medical_status'],
+};
+
+/**
  * How a search tool reaches a cataloged openFDA endpoint. Shared by
  * `openfda_count_values` (array-tie staging routes and per-record ID guidance)
  * and `openfda-service.ts` (`not_aggregatable` wrong-form recovery) so tool
@@ -4631,6 +4694,28 @@ export function comparisonOf(endpoint: string, expression: string): Comparison {
   if (byWord) return 'words';
   // Every field of an entry on a device identifier record is one string (18,806 records, 2026-12-28).
   return endpoint === 'device/udi' ? 'whole' : 'value';
+}
+
+/**
+ * Whether a field as a search writes it matches only its whole stored text, so that words side by side in a
+ * `field:( … )` group are one value. A number, a date, or a flag never holds two words.
+ */
+export function isWholeValue(endpoint: string, expression: string): boolean {
+  const comparison = comparisonOf(endpoint, expression);
+  if (comparison !== 'value' && comparison !== 'whole') return false;
+  const field = findCatalogField(endpoint, expression)?.field;
+  return field === undefined || field.type === 'string';
+}
+
+/**
+ * Whether a hyphenated or slashed word beside others in a `field:( … )` group is a value of its own: on a field
+ * {@link LONE_JOINED_WORDS} lists, and on one with `storedValues`, whose values of several words are quoted before
+ * this is asked.
+ */
+export function joinedWordStandsAlone(endpoint: string, expression: string): boolean {
+  if (findCatalogField(endpoint, expression)?.field.storedValues) return true;
+  const path = expression.replace(/\.exact$/, '');
+  return LONE_JOINED_WORDS[endpoint]?.includes(path) ?? false;
 }
 
 /**

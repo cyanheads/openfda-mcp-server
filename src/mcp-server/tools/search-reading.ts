@@ -10,6 +10,8 @@
 import {
   caseSensitiveField,
   catalogField,
+  isFileEndpoint,
+  isWholeValue,
   isWordIndexed,
 } from '@/mcp-server/tools/field-catalog.js';
 import { codeLiteral, listed } from '@/mcp-server/tools/format-utils.js';
@@ -158,8 +160,10 @@ interface Reading {
   readonly occurs: readonly Occur[];
   /** Whether a run with no field stands beside another operand with only a space between them. */
   readonly open: boolean;
-  /** Unquoted multi-word runs beside an operator in a whole-value field group. */
+  /** Unquoted multi-word runs in a whole-value field group that openFDA takes apart. */
   readonly split: readonly string[];
+  /** Whether an operator beside them splits those runs, not only a `*` in one. */
+  readonly splitByOperator: boolean;
   /** True when the group's field can store `AND` inside a value (`storesAnd`). */
   readonly storesAnd: boolean;
   /** Operator words openFDA searches as words between two values of a field group. */
@@ -169,7 +173,7 @@ interface Reading {
 }
 
 /** Words of letters joined by `-` or `/`, which the server quotes: still a word, where an identifier is a whole value. */
-const JOINED_WORDS = /^[A-Za-z]+(?:[-/][A-Za-z]+)+$/;
+export const JOINED_WORDS = /^[A-Za-z]+(?:[-/][A-Za-z]+)+$/;
 
 /** The word an operand is, or the unquoted value of a clause that words after it can continue. */
 function wordOf(endpoint: string, search: string, operand: Operand): Word | undefined {
@@ -193,14 +197,6 @@ function clauseField({ operands }: GroupNode, index: number): string | undefined
   return node?.kind === 'clause' && node.explicit ? node.field : undefined;
 }
 
-/** Whether a group's field matches only its whole stored text, so several words in the group are one value. */
-function isWholeValue(endpoint: string, field: string | undefined): boolean {
-  if (field === undefined) return false;
-  if (field.endsWith('.exact')) return true;
-  const entry = catalogField(endpoint, field);
-  return entry?.type === 'string' && !isWordIndexed(entry);
-}
-
 /** Read one group, or `undefined` when openFDA reads it the way it looks. */
 function readGroup(endpoint: string, search: string, group: GroupNode): Reading | undefined {
   const { field, operands } = group;
@@ -221,7 +217,11 @@ function readGroup(endpoint: string, search: string, group: GroupNode): Reading 
     const word = words[i];
     if (!word || word.quoted || isExplicit(i) || !LETTER_OR_DIGIT.test(word.text)) return false;
     if (operands[i]?.modifier !== undefined) return false;
-    if (field !== undefined) return !!word.operator && spaced(i) && spaced(i + 1);
+    if (field !== undefined) {
+      const next = operands[i + 1];
+      const isBeforeSign = next?.connector === undefined && next?.modifier !== undefined;
+      return !!word.operator && spaced(i) && (spaced(i + 1) || isBeforeSign);
+    }
     return spaced(i) || spaced(i + 1);
   };
 
@@ -238,25 +238,27 @@ function readGroup(endpoint: string, search: string, group: GroupNode): Reading 
   const strays = new Set<string>();
   let count = 0;
   let open = false;
-  const wholeField = isWholeValue(endpoint, field);
+  let splitByOperator = false;
+  const wholeField = field !== undefined && isWholeValue(endpoint, field);
   for (const run of runs) {
     const first = run[0] as number;
     const named = run.filter(isNamed);
     if (named.length === 0 && run.length > 1 && wholeField) {
-      // Beside an operator openFDA reads these words as separate values, so a form quotes them.
+      // openFDA takes the word next to an `AND` or `OR`, or after a sign or `NOT`, as a value of
+      // its own, and any word that holds a `*`, so a form writes the run as one value.
       const runWords = run.map((index) => words[index] as Word);
       const last = run[run.length - 1] as number;
       const besideOperator =
         operands[first]?.connector !== undefined ||
         operands[first]?.modifier !== undefined ||
-        operands[last + 1]?.connector !== undefined ||
-        operands[last + 1]?.modifier !== undefined;
+        operands[last + 1]?.connector !== undefined;
       if (
-        besideOperator &&
+        (besideOperator || (runWords.some(isWildcard) && !isFileEndpoint(endpoint))) &&
         runWords.some((word) => !word.quoted) &&
         runWords.some((word) => LETTER_OR_DIGIT.test(word.text))
       ) {
         split.push(runWords.map((word) => word.text).join(' '));
+        splitByOperator ||= besideOperator;
       }
       items.push({ ...joinOf(operands[first]), index: first, words: runWords });
       continue;
@@ -301,6 +303,7 @@ function readGroup(endpoint: string, search: string, group: GroupNode): Reading 
     occurs,
     open,
     split,
+    splitByOperator,
     storesAnd,
     strays: [...strays],
     words,
@@ -385,8 +388,8 @@ function straySentence({ group, strays }: Reading): string {
   return `${listed(strays.map(codeLiteral))} ${one ? 'is searched as a word' : 'are searched as words'} in ${codeLiteral(group.field as string)}, not read as ${one ? 'an operator' : 'operators'}.`;
 }
 
-function splitSentence({ group, split }: Reading): string {
-  return `The search splits ${listed(split.map(codeLiteral))} into separate values beside an operator in ${codeLiteral(group.field as string)}.`;
+function splitSentence({ group, split, splitByOperator }: Reading): string {
+  return `The search splits ${listed(split.map(codeLiteral))} into separate values${splitByOperator ? ' beside an operator' : ''} in ${codeLiteral(group.field as string)}.`;
 }
 
 /** Which operands of a mixed group count, as {@link occursOf} reads them. */
@@ -645,7 +648,7 @@ function writeItems(
     );
     if (words) {
       const path = field ?? group.field;
-      const whole = isWholeValue(endpoint, path);
+      const whole = path !== undefined && isWholeValue(endpoint, path);
       const keepMixed = variant.keepMixed ?? field === undefined;
       const toValue = (value: readonly Word[]) =>
         phraseOf(inStoredCase(endpoint, path, value, keepMixed), whole);

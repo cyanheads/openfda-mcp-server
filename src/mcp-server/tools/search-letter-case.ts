@@ -1,15 +1,22 @@
 /**
  * @fileoverview Letter case on search values, for the fields openFDA matches only
  * as stored: sends a value in its stored case where the field catalog settles
- * that case, and names what it does not settle when a search matches nothing.
+ * that case, and names what it does not settle when a search matches nothing. Also
+ * the words of a `field:( … )` group that go out as one quoted value.
  * @module mcp-server/tools/search-letter-case
  */
 
-import { caseSensitiveField, type FieldEntry } from '@/mcp-server/tools/field-catalog.js';
+import {
+  caseSensitiveField,
+  type FieldEntry,
+  isWholeValue,
+  joinedWordStandsAlone,
+} from '@/mcp-server/tools/field-catalog.js';
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
 import {
   type ClauseNode,
   type Operand,
+  occursOf,
   type ParsedSearch,
   parseSearch,
   type QueryNode,
@@ -17,7 +24,12 @@ import {
   UPPERCASE_OPERATORS,
   unescaped,
 } from '@/mcp-server/tools/search-clauses.js';
-import { splice, wholeValue } from '@/mcp-server/tools/search-rewrites.js';
+import {
+  isJoinedTerm,
+  operatorWord,
+  splice,
+  wholeValue,
+} from '@/mcp-server/tools/search-rewrites.js';
 
 /** `written` in the letter case of `stored`, which it equals otherwise; escapes stay. */
 function inCaseOf(written: string, stored: string): string {
@@ -170,7 +182,7 @@ function collectGroupStoredValueEdits(
         const canonical = index.byLower.get(candidate);
         if (canonical !== undefined) {
           const words = operands.slice(i, i + len);
-          const span = { start: first.span.start, end: (words[len - 1] as Operand).span.end };
+          const span = runSpan(words);
           edits.push({ span, text: `"${canonical}"` });
           covered.push(span);
           for (const { node } of words) if (node.kind === 'group') tails.add(node);
@@ -196,6 +208,12 @@ export function rewriteGroupStoredValues(endpoint: string, search: string): stri
   const { edits } = collectGroupStoredValueEdits(endpoint, search, parseSearch(search));
   return edits.length === 0 ? search : splice(search, edits);
 }
+
+/** The span from the first operand of a run to the end of its last. */
+const runSpan = (run: readonly Operand[]): SourceSpan => ({
+  start: (run[0] as Operand).span.start,
+  end: (run.at(-1) as Operand).span.end,
+});
 
 /** Whether `pos` falls inside any span in `covered` (sorted by `start`, disjoint). */
 function isCovered(covered: readonly SourceSpan[], pos: number): boolean {
@@ -237,6 +255,103 @@ function groupWordRuns(
 }
 
 /**
+ * The words of one unquoted run in uppercase, or `undefined` where the catalog does
+ * not settle that `field` stores them so. A `never-lower` field stores a few values
+ * in mixed case, so there a run typed with an uppercase letter stays as it is, unless
+ * it is a bare path and only an `and` is in lowercase. So does a run with a lowercase
+ * wildcard and an operator word.
+ */
+function runAsStored(
+  field: FieldEntry,
+  path: string,
+  words: readonly string[],
+): readonly string[] | undefined {
+  const stored = words.map((word) => word.toUpperCase());
+  if (field.storedCase === 'upper') return stored;
+  if (field.storedCase !== 'never-lower') return;
+  const onlyLowercaseAnd =
+    !path.endsWith('.exact') &&
+    words.some((word) => word.toLowerCase() === 'and' && word !== 'AND') &&
+    words.every((word) => word.toLowerCase() === 'and' || !/[a-z]/.test(word));
+  if (words.some((word) => /[A-Z]/.test(word)) && !onlyLowercaseAnd) return;
+  const splitsWildcard =
+    stored.some((word) => UPPERCASE_OPERATORS.has(word)) &&
+    words.some((word) => /[a-z]/.test(word) && hasUnescapedWildcard(word));
+  return splitsWildcard ? undefined : stored;
+}
+
+/** Unquoted words side by side in a `field:( … )` group that are one value, a hyphenated or slashed one among them. */
+export interface JoinedRun {
+  readonly field: string;
+  /**
+   * Whether every match has to hold the value. Then a total of 0 gets the empty-result
+   * hint and any other shows that the value is stored, so nothing else need say how the
+   * words were read.
+   */
+  readonly isRequired: boolean;
+  readonly span: SourceSpan;
+  /** The words in their stored letter case where the catalog settles it. */
+  readonly words: readonly string[];
+}
+
+/** The groups every match has to meet: alone in the group around them, or required there, up to the whole search. */
+function requiredGroups({ groups, root }: ParsedSearch): ReadonlySet<QueryNode> {
+  const required = new Set<QueryNode>([root]);
+  for (const group of groups) {
+    if (!required.has(group)) continue;
+    const occurs = occursOf(group.operands);
+    group.operands.forEach(({ node }, i) => {
+      const isMet = occurs[i] === 'must' || (occurs[i] === 'should' && group.operands.length === 1);
+      if (isMet && node.kind === 'group') required.add(node);
+    });
+  }
+  return required;
+}
+
+/**
+ * Find the unquoted words side by side in a `field:( … )` group that are one value
+ * where one of them is hyphenated or slashed and the field matches its whole stored
+ * text: `reactions.exact:(non-cardiac chest pain)`. {@link quoteJoinedTerms} would
+ * quote `non-cardiac` alone, and openFDA then looks for it and `chest pain` as two
+ * values. Run it before that step, on a query whose operator words are in capitals,
+ * which end a run.
+ *
+ * Four kinds of run stay as they are: words that are all hyphenated or slashed
+ * (`product_ndc:(0002-1433 0002-1434)`), words on a field where such a word stands
+ * alone ({@link joinedWordStandsAlone}), words beside a lone `*`, and words after a
+ * sign, which openFDA gives only the first of them: `(-fatigue covid-19)` asks for
+ * one reaction without the other, and as one value it would leave out nothing.
+ * A run that keeps an `and`, `or`, or `not` whose letter case is open is left for
+ * the notice that names the word.
+ */
+export function findJoinedRuns(endpoint: string, search: string): JoinedRun[] {
+  if (!search.includes('(') || !/[-/]/.test(search)) return [];
+  const found: JoinedRun[] = [];
+  const parsed = parseSearch(search);
+  const required = requiredGroups(parsed);
+  for (const group of parsed.groups) {
+    const { field: path, operands } = group;
+    if (path === undefined || operands.length < 2) continue;
+    if (!isWholeValue(endpoint, path) || joinedWordStandsAlone(endpoint, path)) continue;
+    const field = caseSensitiveField(endpoint, path);
+    for (const run of groupWordRuns(operands, [])) {
+      const joined = run.filter((operand) => isJoinedTerm(search, operand)).length;
+      if (joined === 0 || joined === run.length) continue;
+      const span = runSpan(run);
+      if (/[+-]/.test(search[span.start - 1] ?? '')) continue;
+      const words = run.map((word) => search.slice(word.span.start, word.span.end));
+      if (words.some((word) => /^\*+$/.test(word))) continue;
+      const stored = field && runAsStored(field, path, words);
+      if (!stored && run.some((operand) => operatorWord(search, operand))) continue;
+      const isRequired =
+        required.has(group) && run.length === operands.length && run[0]?.modifier === undefined;
+      found.push({ field: path, isRequired, span, words: stored ?? words });
+    }
+  }
+  return found;
+}
+
+/**
  * Send each term on a field that matches only as stored in its stored letter
  * case, where the catalog settles it. Only a value that can match nothing as
  * written changes. Multi-word `storedValues` in a `field:( … )` group rewrite
@@ -265,36 +380,15 @@ export function rewriteLetterCase(endpoint: string, search: string): string {
       for (const run of groupWordRuns(operands, covered)) {
         if (run.length < 2) continue;
         const writtenWords = run.map((op) => search.slice(op.span.start, op.span.end));
-        const storedWords = writtenWords.map((word) => word.toUpperCase());
-        const hasOperatorWord = storedWords.some((word) => UPPERCASE_OPERATORS.has(word));
-        const hasUppercase = writtenWords.some((word) => /[A-Z]/.test(word));
-
-        if (field.storedCase === 'never-lower') {
-          const onlyLowercaseAnd =
-            !path.endsWith('.exact') &&
-            writtenWords.some((word) => word.toLowerCase() === 'and' && word !== 'AND') &&
-            writtenWords.every((word) => word.toLowerCase() === 'and' || !/[a-z]/.test(word));
-          const hasLowerWildcard = writtenWords.some(
-            (word) => /[a-z]/.test(word) && hasUnescapedWildcard(word),
-          );
-          if (hasUppercase && !onlyLowercaseAnd) {
-            // Mixed-case run on a never-lower field stays as written.
-            for (const op of run) handled.add(op.node);
-            continue;
-          }
-          if (hasOperatorWord && hasLowerWildcard) {
-            // Don't break a wildcard or quote "AND" alone.
-            for (const op of run) handled.add(op.node);
-            continue;
-          }
+        const storedWords = runAsStored(field, path, writtenWords);
+        if (!storedWords) {
+          for (const op of run) handled.add(op.node);
+          continue;
         }
-
-        if (!hasOperatorWord) continue;
+        if (!storedWords.some((word) => UPPERCASE_OPERATORS.has(word))) continue;
         if (storedWords.every((word, idx) => word === writtenWords[idx])) continue;
         for (const op of run) handled.add(op.node);
-        const start = (run[0] as Operand).span.start;
-        const end = (run[run.length - 1] as Operand).span.end;
-        edits.push({ span: { start, end }, text: wholeValue(storedWords) });
+        edits.push({ span: runSpan(run), text: wholeValue(storedWords) });
       }
     }
   }

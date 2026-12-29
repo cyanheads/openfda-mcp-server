@@ -13,7 +13,7 @@ import {
   type ClauseNode,
   foldGroups,
   type GroupNode,
-  type Operand,
+  joinValueWords,
   occursOf,
   parseSearch,
   type QueryNode,
@@ -67,8 +67,6 @@ class Evaluation {
   readonly #paths: readonly string[];
   readonly #search: string;
   readonly #table: FileTable;
-  /** What a word of a `field.exact:( … )` group stands for, where that is not the word alone. */
-  readonly #joined = new Map<QueryNode, string | undefined>();
 
   constructor(table: FileTable, search: string) {
     this.#paths = fieldPaths(table.endpoint);
@@ -78,11 +76,11 @@ class Evaluation {
 
   matches(): RecordSet | undefined {
     const { groups, root } = parseSearch(this.#search);
-    for (const group of groups) {
-      this.#rejectOpenedValue(group);
-      if (group.field?.endsWith('.exact')) this.#joinWords(group);
-    }
-    return foldGroups<undefined, RecordSet | undefined>(root, undefined, {
+    for (const group of groups) this.#rejectOpenedValue(group);
+    const tree = joinValueWords(this.#search, root, (field) =>
+      field.endsWith('.exact') ? 'every' : 'none',
+    );
+    return foldGroups<undefined, RecordSet | undefined>(tree, undefined, {
       enter: () => undefined,
       exit: (group, _context, results) => this.#combine(group, results),
       leaf: ({ node }) => this.#leaf(node),
@@ -105,29 +103,6 @@ class Evaluation {
         `An unquoted ( opens a group, so ${value} is not read as one value. Put it in double quotes: ${clause}.`,
       );
     });
-  }
-
-  /**
-   * Unquoted words side by side in a `field.exact:( … )` group are one value,
-   * unless an operator stands beside them. The first word takes the value.
-   */
-  #joinWords({ operands }: GroupNode): void {
-    const spaced = (operand: Operand | undefined) =>
-      operand === undefined || (operand.connector ?? operand.modifier) === undefined;
-    const isWord = (operand: Operand | undefined) =>
-      operand?.node.kind === 'clause' &&
-      !operand.node.explicit &&
-      operand.node.value.kind === 'term' &&
-      !operand.node.value.quoted;
-    for (let first = 0, end = 0; first < operands.length; first = end) {
-      end = first + 1;
-      if (!isWord(operands[first])) continue;
-      while (end < operands.length && isWord(operands[end]) && spaced(operands[end])) end += 1;
-      if (end === first + 1 || !spaced(operands[first]) || !spaced(operands[end])) continue;
-      const run = operands.slice(first, end);
-      for (const { node } of run) this.#joined.set(node, undefined);
-      this.#joined.set((run[0] as Operand).node, run.map(({ span }) => this.#text(span)).join(' '));
-    }
   }
 
   /** A group's records. With nothing required, one optional clause must match; with only exclusions, the rest match. */
@@ -193,10 +168,9 @@ class Evaluation {
   }
 
   #term(node: ClauseNode, value: TermValue): RecordSet | undefined {
-    if (this.#joined.has(node) && this.#joined.get(node) === undefined) return;
     const { field: written, leaf } = node;
     const { quoted } = value;
-    const text = this.#joined.get(node) ?? this.#text(value.span);
+    const text = this.#text(value.span);
     if (isAnyValue(value, text)) return written === '*' ? this.#all() : this.#holding(leaf);
 
     const { fewValues, type } = this.#field(leaf);

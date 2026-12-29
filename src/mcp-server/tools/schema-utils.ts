@@ -613,11 +613,38 @@ export function sortRewriteNotice(rewritten: OpenFdaResponse['rewrittenSort']): 
   return `Sorted by "${rewritten.to}": openFDA sorts ${subject} only in that form.`;
 }
 
+/** A comma, or any line break Unicode has. */
+const LIST_SEPARATOR = /[,\n\v\f\r\u0085\u2028\u2029]/;
+
+/**
+ * A list of `item`, or its items in one string, one alone or several between
+ * commas or line breaks: `"boxed_warning, drug_interactions"`. Only for a list
+ * whose items never hold either. The advertised JSON Schema is the list's own.
+ *
+ * A string that opens a JSON value goes on as sent, and so does `""`: the
+ * framework decodes the one and reads the other as unset. On an input with a
+ * preprocess it does not read a string as the list's one item, so that is done
+ * here, and it writes no recovery line, so the message says what to send.
+ * Separators alone stay a string, which the list refuses, since `[]` would ask
+ * for everything.
+ */
+export function listOrString<T extends z.ZodType>(item: T) {
+  return z.preprocess(
+    (value) => {
+      if (typeof value !== 'string' || /^\s*[[{]/.test(value)) return value;
+      const items = value.split(LIST_SEPARATOR).flatMap((name) => name.trim() || []);
+      return items.length > 0 ? items : value;
+    },
+    z.array(item, { error: 'Send an array of names, or one string with commas between them.' }),
+  );
+}
+
 /**
  * A `fields` input: dotted record paths the search tools project each inline
- * record to. Chain `.optional()` — omitted, a record comes back whole, less any
- * path its endpoint leaves out by default (`record-projection.ts`) — and describe
- * with {@link fieldsDescription}.
+ * record to, as a list or as one string ({@link listOrString}). Chain
+ * `.optional()` — omitted, a record comes back whole, less any path its endpoint
+ * leaves out by default (`record-projection.ts`) — and describe with
+ * {@link fieldsDescription}.
  *
  * Each path carries the advertised `pattern`, so a malformed entry is rejected at
  * argument validation, before any upstream request. openFDA has no field
@@ -631,7 +658,7 @@ export function sortRewriteNotice(rewritten: OpenFdaResponse['rewrittenSort']): 
  * array.
  */
 export function fieldSelection() {
-  return z.array(
+  return listOrString(
     z
       .string()
       .regex(

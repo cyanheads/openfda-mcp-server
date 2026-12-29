@@ -50,6 +50,9 @@ const SHAPES: [string, (n: number) => string][] = [
   ['OR-joined array clauses', (n) => 'drug.a:1 OR drug.b:2 OR '.repeat(n / 24)],
   ['required and prohibited array clauses', (n) => '+drug.a:1 -drug.b:2 '.repeat(n / 20)],
   ['array clauses in OR groups', (n) => '(drug.a:1 OR drug.b:2) AND '.repeat(n / 27)],
+  // Words side by side that are one value on a field matched whole.
+  ['words of one value', (n) => `drug.b:2 AND drug.a.exact:(${'x '.repeat(n / 2)})`],
+  ['words between operators', (n) => `drug.b:2 AND drug.a.exact:(${'x y OR '.repeat(n / 7)}z)`],
 ];
 
 /**

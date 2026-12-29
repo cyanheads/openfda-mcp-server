@@ -148,8 +148,18 @@ describe('.exact', () => {
     ['maker.exact:(Smith & Nephew)', 'W2'],
     ['maker.exact:(Smith and Nephew)', ''],
     ['maker.exact:("Viz.ai" OR "Viz Ai")', 'W3 W6'],
-    // Unless an operator stands beside them.
+    ['maker.exact:(Smith & Nephew)  AND kind:351', 'W2'],
+    ['maker.exact:(Smith  &  Nephew)', 'W2'],
+    ['maker.exact:(Smith \\& Nephew)', 'W2'],
+    ['maker.exact:(Smith & Neph*)', 'W2'],
+    ['maker.exact:(Smith & Nephew NOT Viz.ai)', 'W2'],
+    ['maker.exact:(Smith & Nephew "Viz.ai")', 'W2 W3'],
+    ['NOT maker.exact:(Smith & Nephew)', 'W1 W3 W4 W5 W6 W7'],
+    // An operator beside them takes the nearest word.
     ['maker.exact:(Smith & Nephew OR Viz.ai)', 'W3'],
+    ['maker.exact:(Viz.ai OR Smith & Nephew)', 'W3'],
+    ['maker.exact:(Nephew Smith Viz.ai OR W)', 'W3 W7'],
+    ['maker.exact:(W OR Viz.ai Nephew Smith)', 'W3 W7'],
   ])('%s matches %s', (search, expected) => {
     expect(matched(search)).toBe(expected);
   });

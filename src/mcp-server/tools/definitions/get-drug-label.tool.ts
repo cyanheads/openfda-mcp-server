@@ -41,6 +41,7 @@ import {
 import {
   assertSkipWithinCeiling,
   CURSOR_END_NOTICE_TOPIC,
+  listOrString,
   nonBlankString,
   notSortableError,
   OPENFDA_MAX_SKIP,
@@ -68,6 +69,7 @@ import {
   SEARCH_ALIASES,
   SEARCH_SYNTAX_NOTE,
   searchInput,
+  wholeValueHint,
 } from '@/mcp-server/tools/search-expression.js';
 import { letterCaseHint } from '@/mcp-server/tools/search-letter-case.js';
 import {
@@ -346,8 +348,7 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
     ),
     skip: skipInput,
     cursor: cursorInput,
-    sections: z
-      .array(nonBlankString().describe('A top-level label section name.'))
+    sections: listOrString(nonBlankString().describe('A top-level label section name.'))
       .optional()
       .describe(
         `Label sections to return, e.g. ["boxed_warning","indications_and_usage"], named by an oversized page's outline or by openfda_describe_fields. Omitted or [], the whole label comes back, or its outline when the page exceeds the inline size budget; a selection comes back whole even over that budget. Metadata (${LABEL_METADATA_KEYS.join(', ')}) always comes back and counts toward the size.`,
@@ -456,14 +457,17 @@ export const getDrugLabelTool = tool('openfda_get_drug_label', {
       response.meta.skip + response.results.length < response.meta.total;
     let pageLead: string | undefined;
     if (response.results.length === 0) {
-      const fieldHint = formatFieldHint('drug/label');
-      const caseHint = letterCaseHint(ENDPOINT, search, response.meta.total);
-      const plusHint = phrasePlusHint(search, response.meta.total);
-      const slashHint = uncatalogedSlashDateHint(ENDPOINT, search, response.meta.total);
+      const hints = [
+        formatFieldHint(ENDPOINT),
+        letterCaseHint(ENDPOINT, search, response.meta.total),
+        wholeValueHint(ENDPOINT, search, response.meta.total),
+        phrasePlusHint(search, response.meta.total),
+        uncatalogedSlashDateHint(ENDPOINT, search, response.meta.total),
+      ].filter(Boolean);
       pageLead = emptyResultMessage(
         response.meta.skip,
         response.meta.total,
-        `No labels matched search: ${codeLiteral(search)}. Try broader terms or check field names (e.g. openfda.brand_name, openfda.generic_name, openfda.manufacturer_name). openFDA fills the openfda block only on labels it linked to a product, so when an openfda field finds nothing, search the label's own product text with spl_product_data_elements (e.g. spl_product_data_elements:"lisinopril"). ${fieldHint}${caseHint ? ` ${caseHint}` : ''}${plusHint ? ` ${plusHint}` : ''}${slashHint ? ` ${slashHint}` : ''}`,
+        `No labels matched search: ${codeLiteral(search)}. Try broader terms or check field names (e.g. openfda.brand_name, openfda.generic_name, openfda.manufacturer_name). openFDA fills the openfda block only on labels it linked to a product, so when an openfda field finds nothing, search the label's own product text with spl_product_data_elements (e.g. spl_product_data_elements:"lisinopril"). ${hints.join(' ')}`,
         response.meta.totalUnverified,
         searchAfter !== undefined,
       );

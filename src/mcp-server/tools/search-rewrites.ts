@@ -304,6 +304,13 @@ export const escapedTerm = (words: readonly string[]) =>
 export const wholeValue = (words: readonly string[]) =>
   words.some((word) => /[*\\]/.test(word)) ? escapedTerm(words) : `"${words.join(' ')}"`;
 
+/** Whether an operand is one unquoted hyphenated or slashed term, which {@link quoteJoinedTerms} would quote. */
+export function isJoinedTerm(search: string, { node }: Operand): boolean {
+  if (node.kind === 'group' || node.value.kind !== 'term' || node.value.quoted) return false;
+  const { start, end } = node.value.span;
+  return joinedTermEnd(search, start) === end;
+}
+
 /** Quoting a whole joined term prevents openFDA from splitting identifiers or reading slashes as regexp syntax. */
 export function quoteJoinedTerms(search: string): string {
   if (!search.includes('-') && !search.includes('/')) return search;
@@ -336,10 +343,14 @@ export function quoteJoinedTerms(search: string): string {
  * Inside a `field:( … )` group whose field is searched by word, or whose letter
  * case is settled, the values are separate already (`separateOr`, `separateAnd`
  * except where `and` is part of a name), so there it always is one. `not` is an
- * operator before a clause, group, or quoted value, a hyphenated or slashed term
- * that {@link quoteJoinedTerms} will quote included, or right after `AND` or `OR`.
+ * operator before a clause, group, or quoted value, or right after `AND` or `OR`.
  * Before a plain word it stays a word: read as `NOT`, `product not sterile` would
  * return the opposite records.
+ *
+ * A hyphenated or slashed term counts as quoted already, since
+ * {@link quoteJoinedTerms} will quote it. The one exception is an `and` beside it
+ * that can be part of a name (`bristol-myers and squibb`), where the letter case
+ * is settled and the words go out as one value.
  *
  * Read right to left, so the last of two operator words in a row (`wa or or`)
  * is the one that stays a value.
@@ -361,6 +372,9 @@ function operatorIndexes(
     return operators.has(index) && words[index] !== 'not' ? undefined : operand;
   };
   const isWord = (operand: Operand) => unquotedText(search, operand) !== undefined;
+  /** Whether an `and` or `or` beside the operand can be part of its text. */
+  const isOpen = (operand: Operand) =>
+    isWord(operand) && (separateOr || !isJoinedTerm(search, operand));
 
   for (let i = operands.length - 1; i >= 0; i -= 1) {
     const word = words[i];
@@ -369,10 +383,7 @@ function operatorIndexes(
     const afterConnector = operands[i]?.connector !== undefined;
     if (word === 'not') {
       if (next.modifier !== undefined || operators.has(i + 1)) continue;
-      const closed =
-        isExplicitClause(next) ||
-        !isWord(next) ||
-        joinedTermEnd(search, next.span.start) !== undefined;
+      const closed = isExplicitClause(next) || !isWord(next) || isJoinedTerm(search, next);
       if (afterConnector || closed) operators.add(i);
       continue;
     }
@@ -382,7 +393,7 @@ function operatorIndexes(
     const looksPastNot = negated !== undefined && negated.modifier === undefined;
     const right = looksPastNot ? negated : next;
     const separate = word === 'or' || looksPastNot ? separateOr : separateAnd;
-    if (!separate && isWord(left) && isWord(right) && !isExplicitClause(right)) continue;
+    if (!separate && isOpen(left) && isOpen(right) && !isExplicitClause(right)) continue;
     operators.add(i);
     if (looksPastNot) operators.add(i + 1);
   }
@@ -395,9 +406,8 @@ const OPEN_OPERATOR = /\b(?:a[Nn][Dd]|An[Dd]|ANd|o[Rr]|Or|n[Oo][Tt]|No[Tt]|NOt)\
 /**
  * Capitalize each `and`, `or`, and `not` that can only be an operator
  * ({@link operatorIndexes}). openFDA reads a lowercase one as a word searched in
- * every field. Run it on the query with every value already in its final form: a
- * value quoted afterwards would turn a word left beside it into an operator on
- * the next pass.
+ * every field. Run it again after a step that quotes a value, which can turn a word
+ * left beside it into an operator.
  */
 export function capitalizeOperators(endpoint: string, search: string): string {
   if (!OPEN_OPERATOR.test(search)) return search;
@@ -424,9 +434,29 @@ export interface JoinedSearch {
   readonly asNames: string;
   /** The fields it stands on, each once. */
   readonly fields: readonly string[];
-  /** The search that asks for both. */
+  /** The search that asks for both, a list of names as one name or as separate values. */
   readonly search: string;
+  /**
+   * The same, where each name of a list can also stand in a stored name with its
+   * neighbours. Several times as long, and `undefined` when no list has three names
+   * or the search is past {@link LONGEST_SEARCH} already.
+   */
+  readonly withNeighbours: string | undefined;
 }
+
+/**
+ * The most names {@link joinNames} looks for inside one stored name, the whole list
+ * aside. Few reports hold one of four names or more (3 a generic name, 322 a brand
+ * name, 2026-12-28), and without a limit the search grows much faster than the list.
+ */
+const MOST_JOINED_NAMES = 3;
+
+/**
+ * The longest URL-encoded search a rewrite may grow one to. openFDA refuses a request
+ * whose path and query pass 8,177 characters (2026-12-28), and the rest of this is
+ * for the parameters sent beside the search.
+ */
+export const LONGEST_SEARCH = 7_000;
 
 /** An `and` in any case but uppercase, where it is an operator already. */
 const OPEN_AND = /\b(?:a[Nn][Dd]|An[Dd]|ANd)\b/;
@@ -488,6 +518,12 @@ function nameRuns(
  * take parentheses of their own beside another, and after a sign or `NOT`, which
  * then covers both. `undefined` when no `and` has two readings.
  *
+ * Three names or more have readings between those two: a combination product beside
+ * a third drug is stored as a pair and a value. `withNeighbours` asks for each name
+ * on its own or inside a stored name made of it and its neighbours, which covers
+ * every split: `(A OR "A AND B") AND (B OR "A AND B" OR "B AND C") AND (C OR "B AND
+ * C")`. Listing the splits instead doubles with each name.
+ *
  * `asAnd` and `asNames` also send the group's other values of several words whole,
  * since openFDA would split them beside an operator.
  *
@@ -500,18 +536,20 @@ export function joinNames(endpoint: string, search: string): JoinedSearch | unde
   type Edits = { span: SourceSpan; text: string }[];
   const fields = new Set<string>();
   const both: Edits = [];
+  const neighbours: Edits = [];
   const ands: Edits = [];
   const names: Edits = [];
+  let hasList = false;
   for (const { content, field, operands } of parseSearch(search).groups) {
     if (field === undefined || !caseSensitiveField(endpoint, field)?.andJoins) continue;
     const { others, runs } = nameRuns(search, operands);
     if (runs.every((run) => run.joins.length === 0)) continue;
 
-    // The same in all three. Left in lowercase, a `not` beside a name written as one term would be read as its first word.
+    // The same in every form. Left in lowercase, a `not` beside a name written as one term would be read as its first word.
     for (const at of others) {
       const { span } = operands[at] as Operand;
       const edit = { span, text: search.slice(span.start, span.end).toUpperCase() };
-      for (const edits of [both, ands, names]) edits.push(edit);
+      for (const edits of [both, neighbours, ands, names]) edits.push(edit);
     }
 
     /** The words from one operand to another as one value. */
@@ -532,15 +570,34 @@ export function joinNames(endpoint: string, search: string): JoinedSearch | unde
       }
       fields.add(field);
       const starts = [from, ...joins.map((at) => at + 1)];
-      const values = starts.map((start, i) => oneValue(start, (joins[i] ?? to + 1) - 1));
+      /** The names at `first` to `last` in the list as one stored name. */
+      const stored = (first: number, last: number) =>
+        oneValue(starts[first] as number, (joins[last] ?? to + 1) - 1);
+      const values = starts.map((_, i) => stored(i, i));
       const joined = values.join(' AND ');
-      const either = `${name} OR (${joined})`;
       const isAlone =
         to - from + 1 === operands.length &&
         first.connector === undefined &&
         first.modifier === undefined;
-      both.push({ span, text: isAlone ? either : `(${either})` });
-      ands.push({ span, text: isAlone ? joined : `(${joined})` });
+      const asOperand = (text: string) => ({ span, text: isAlone ? text : `(${text})` });
+      const either = asOperand(`${name} OR (${joined})`);
+      both.push(either);
+      ands.push(asOperand(joined));
+      if (values.length > 2 && search.length <= LONGEST_SEARCH) {
+        hasList = true;
+        const most = Math.min(MOST_JOINED_NAMES, values.length - 1);
+        const present = values.map((value, i) => {
+          const holding = [value];
+          for (let size = 2; size <= most; size += 1) {
+            const last = Math.min(i, values.length - size);
+            for (let at = Math.max(0, i - size + 1); at <= last; at += 1) {
+              holding.push(stored(at, at + size - 1));
+            }
+          }
+          return `(${holding.join(' OR ')})`;
+        });
+        neighbours.push(asOperand(`${name} OR (${present.join(' AND ')})`));
+      } else neighbours.push(either);
       // A phrase needs no group. A term without its own could run into what follows.
       const isWholeGroup = isAlone && name.startsWith('"');
       const group = { start: content.start - 1, end: content.end + 1 };
@@ -553,5 +610,6 @@ export function joinNames(endpoint: string, search: string): JoinedSearch | unde
     asNames: splice(search, names),
     fields: [...fields],
     search: splice(search, both),
+    withNeighbours: hasList ? splice(search, neighbours) : undefined,
   };
 }

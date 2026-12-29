@@ -183,7 +183,7 @@ function clauseCondition(
     const day = undashed(text);
     if (date && DAY.test(day)) return plain(`${storedDay(value)} = '${day}'`);
     if (date && text !== '*') return;
-    const pattern = clause.quoted ? unescaped(text) : likePattern(text);
+    const pattern = clause.quoted ? unescaped(text) : likePattern(text.replace(/\s+/g, ' '));
     if (compared === 'row') return plain(holdsWords(value, text, clause.quoted));
     if (compared === 'whole') return plain(`${value} ILIKE ${sqlString(pattern)}`);
     return plain(

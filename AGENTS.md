@@ -257,13 +257,13 @@ src/
       drug-profile-failures.ts          # openfda_drug_profile: `settle`, which turns a failed sub-query into a degraded section, and the failures that end the call
       drug-profile-notices.ts           # openfda_drug_profile: one function per notice sentence, joined by `profileNotice`
       format-utils.ts                   # Shared format() helpers, single-line record values and codeLiteral for caller text
-      schema-utils.ts                   # Shared input schemas + handler guards (per-endpoint page sizes and the limit clamp, skip ceiling, `sort` and `fields` grammars)
+      schema-utils.ts                   # Shared input schemas + handler guards (per-endpoint page sizes and the limit clamp, skip ceiling, `sort` and `fields` grammars, a list of names in one string)
       search-expression.ts              # The pipeline every caller `search` runs, with the refused-character and delimiter checks (`malformed_search`)
       search-rewrites.ts                # Rewrites with one reading: single quotes, range `TO`, split comparators, hyphenated and slashed terms, lowercase `and`/`or`/`not`; and `and` between two names, sent both as `AND` and as one name with a notice (`joinNames`)
       search-barcodes.ts                # Sends a barcode on `device/udi` `identifiers.id` in the form stored
       search-plus.ts                    # Which `+` in a search is openFDA's URL form for a space, and which is a value's or an operator
       search-reading.ts                 # Notice on how openFDA reads loose words and mixed `AND`/`OR`; rejects a text-field clause with no letter or digit to search for
-      search-letter-case.ts             # Sends values in stored letter case where the field catalog settles it; empty-result letter-case hint
+      search-letter-case.ts             # Sends values in stored letter case where the field catalog settles it, and the words around a hyphenated one as one value; empty-result letter-case hint
       search-clauses.ts                 # Parses a `search` string into its clause tree; `closerOf` is the one place that decides where a phrase, range, or regular expression ends
       search-array-ties.ts              # The notice for AND-ed clauses that different entries of one array of objects can meet
       search-array-filter.ts            # The per-entry SQL condition that notice gives
@@ -458,7 +458,7 @@ import { getOpenFdaService } from '@/services/openfda/openfda-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). A top-level optional input needs no guard or wrapper: on a `readOnlyHint` tool the framework reads `''` as unset, and `createApp`'s `input` in `src/index.ts` passes it `OPENFDA_BLANK_AS_UNSET`, so `false` rejects `''`. Only an optional `search` has a wrapper (`optionalSearchInput`), for its blank-search notice.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). A top-level optional input needs no guard or wrapper: on a `readOnlyHint` tool the framework reads `''` as unset, and `createApp`'s `input` in `src/index.ts` passes it `OPENFDA_BLANK_AS_UNSET`, so `false` rejects `''`. An optional `search` has a wrapper (`optionalSearchInput`) for its blank-search notice, and the wrapper on a list of names (`listOrString`) passes `''` through.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.signal` for cancellation
 - [ ] Handlers throw on failure — typed `errors[]` + `ctx.fail` when domain failures fit, factories or plain `Error` otherwise. No try/catch.

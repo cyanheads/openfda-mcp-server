@@ -12,11 +12,16 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockLogger } from '@cyanheads/mcp-ts-core/testing';
+import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core/tools';
 import { createNoopMeter, type MeterProvider, metrics } from '@opentelemetry/api';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetServerConfig } from '@/config/server-config.js';
+import { getDrugLabelTool } from '@/mcp-server/tools/definitions/get-drug-label.tool.js';
+import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
+import { searchRecallsTool } from '@/mcp-server/tools/definitions/search-recalls.tool.js';
 import {
   CONJOINED_ARRAY_NOTICE_TOPIC,
+  fieldSelection,
   fieldsDescription,
   limitAboveCapError,
   notSortableError,
@@ -39,6 +44,7 @@ import {
   upstreamError,
 } from '@/mcp-server/tools/schema-utils.js';
 import { LEFT_OUT_NOTICE_TOPIC } from '@/services/openfda/record-projection.js';
+import { parsedArguments } from '../../helpers/parsed-arguments.js';
 
 /* --- page size (#92) --- */
 
@@ -460,6 +466,122 @@ describe('fieldsDescription', () => {
   it('claims nothing about what omitting fields returns', () => {
     expect(description).not.toMatch(/omit/i);
     expect(description).not.toMatch(/whole record/i);
+  });
+});
+
+/**
+ * Read through the framework's own argument parsing, since its repairs run on what
+ * the schema refuses: a wrapper could hide a value from them.
+ */
+describe('a list input sent as a string', () => {
+  const BASE: Record<string, Record<string, unknown>> = {
+    openfda_get_drug_label: { search: 'set_id:x' },
+    openfda_lookup_ndc: { search: 'product_ndc:x' },
+    openfda_search_adverse_events: { category: 'drug' },
+    openfda_search_device_clearances: { pathway: '510k' },
+    openfda_search_recalls: { category: 'drug' },
+  };
+  const listInputs = allToolDefinitions.flatMap((tool) =>
+    Object.entries(z.toJSONSchema(tool.input, { io: 'input' }).properties ?? {}).flatMap(
+      ([key, schema]) => ((schema as { type?: string }).type === 'array' ? [[tool, key]] : []),
+    ),
+  ) as [AnyToolDefinition, string][];
+
+  it('is every array input of the server', () => {
+    expect(listInputs.map(([tool, key]) => `${tool.name} ${key}`).sort()).toEqual([
+      'openfda_get_drug_label sections',
+      'openfda_lookup_ndc fields',
+      'openfda_search_adverse_events fields',
+      'openfda_search_adverse_events include',
+      'openfda_search_animal_events fields',
+      'openfda_search_device_clearances fields',
+      'openfda_search_device_clearances include',
+      'openfda_search_drug_approvals fields',
+      'openfda_search_drug_approvals include',
+      'openfda_search_drug_shortages fields',
+      'openfda_search_recalls fields',
+      'openfda_search_recalls include',
+      'openfda_search_tobacco_reports fields',
+    ]);
+  });
+
+  describe.each(listInputs.map(([tool, key]) => [tool.name, key, tool] as const))(
+    '%s %s',
+    (name, key, tool) => {
+      const read = async (value: unknown) =>
+        (await parsedArguments(tool, { ...BASE[name], [key]: value }))[key];
+
+      it.each([
+        ['names after a comma', 'boxed_warning,openfda.route', ['boxed_warning', 'openfda.route']],
+        ['spaces around a name', ' a , b.c ,d ', ['a', 'b.c', 'd']],
+        ['a comma at either end, or two together', ',a,,b,', ['a', 'b']],
+        ['one name and a comma', 'a,', ['a']],
+        ['a name on each line', 'a\nb.c\r\nd\n', ['a', 'b.c', 'd']],
+        ['a comma and a line break', 'a,\n  b', ['a', 'b']],
+        ['every line break Unicode has', 'a\u2028b\u2029c\u0085d\ve\ff', [...'abcdef']],
+        ['one name', 'a.b', ['a.b']],
+        ['one name with spaces around it', '  a.b ', ['a.b']],
+        // What the framework reads.
+        ['a JSON array', '["a","b.c"]', ['a', 'b.c']],
+        ['a JSON array over lines', ' [\n"a",\n"b.c"\n] ', ['a', 'b.c']],
+        ['an empty JSON array', '[]', []],
+        ['nothing', '', undefined],
+        ['null', null, undefined],
+        ['a list', ['a', 'b.c'], ['a', 'b.c']],
+        ['an empty list', [], []],
+        // The framework spells an integer as a string, which is then one name.
+        ['a number', 5, ['5']],
+      ])('reads %s', async (_what, sent, expected) => {
+        expect(await read(sent)).toEqual(expected);
+      });
+
+      // Read as an empty list, these would ask for the whole record.
+      it.each([
+        ['a comma alone', ','],
+        ['separators alone', ' ,\n , '],
+        ['spaces', '   '],
+        ['a JSON object', '{"a":1,"b":2}'],
+        ['a JSON array left open', '["a","b"'],
+        ['brackets around bare names', '[a, b]'],
+        ['a boolean', true],
+        ['an object', { a: 1 }],
+      ])('refuses %s', async (_what, sent) => {
+        await expect(read(sent)).rejects.toThrow(
+          // Behind a preprocess the framework writes no recovery line, so the message says what to send.
+          `${key}: Send an array of names, or one string with commas between them.`,
+        );
+      });
+    },
+  );
+
+  it.each([
+    ['a path with an empty key', 'recalling_firm, openfda..route', 1],
+    ['a name with a space', 'recalling firm,status', 0],
+    ['quoted names', '"recalling_firm","status"', 0],
+  ])('says which path is wrong for %s', async (_what, fields, index) => {
+    const call = parsedArguments(searchRecallsTool, { category: 'drug', fields });
+    await expect(call).rejects.toThrow(
+      `fields.${index}: Each field must be a dotted record path of letters, digits, underscores, and dots — e.g. "patient.drug.medicinalproduct".`,
+    );
+  });
+
+  it('is still advertised as an array of strings', () => {
+    const { sections } = z.toJSONSchema(getDrugLabelTool.input, { io: 'input' }).properties ?? {};
+    expect(sections).toEqual({
+      type: 'array',
+      items: {
+        type: 'string',
+        minLength: 1,
+        pattern: '\\S',
+        description: 'A top-level label section name.',
+      },
+      description: expect.stringMatching(/^Label sections to return, e\.g\. \["boxed_warning"/),
+    });
+    expect(z.toJSONSchema(fieldSelection(), { io: 'input' })).toEqual({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'array',
+      items: { type: 'string', pattern: '^(?!\\.)(?!.*\\.\\.)(?!.*\\.$)[A-Za-z0-9_.]+$' },
+    });
   });
 });
 

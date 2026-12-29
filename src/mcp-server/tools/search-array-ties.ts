@@ -13,6 +13,7 @@ import {
   type ClauseNode,
   foldGroups,
   type GroupNode,
+  joinValueWords,
   type Occur,
   type Operand,
   occursOf,
@@ -213,13 +214,23 @@ function unmetClauses(root: GroupNode, tied: GroupNode): ReadonlySet<QueryNode> 
   return held.includes(tied) ? unmet : new Set();
 }
 
-/** An operand as a clause that stands alone: its `NOT`, and the field it takes from a `field:( … )` group. */
+/**
+ * An operand as a clause that stands alone: its `NOT`, the field it takes from a
+ * `field:( … )` group, and the parentheses that make several words one value.
+ */
 function standaloneText(search: string, operand: Operand): string {
   const { modifier, node, span } = operand;
   const inherits =
     node.kind === 'clause' ? !node.explicit : node.kind === 'group' && search[span.start] === '(';
   const field = inherits && node.kind !== 'bare' && node.field ? `${node.field}:` : '';
-  return `${modifier === 'prohibited' ? 'NOT ' : ''}${field}${shortText(search, operand)}`;
+  const text = shortText(search, operand);
+  const isRun =
+    node.kind === 'clause' &&
+    !node.explicit &&
+    node.value.kind === 'term' &&
+    !node.value.quoted &&
+    /(?<!\\)\s/.test(text);
+  return `${modifier === 'prohibited' ? 'NOT ' : ''}${field}${isRun ? `(${text})` : text}`;
 }
 
 /** A search's clauses that one array's elements can split, and the filter that ties them. */
@@ -280,7 +291,12 @@ export function findConjoinedArrayClauses(
   comparison: (path: string) => Comparison = widestComparison,
 ): ConjoinedArrayClauses[] {
   const splittable = arrayPaths.filter((path) => !singleEntryArrays.includes(path));
-  const { root } = parseSearch(search);
+  const root = joinValueWords(search, parseSearch(search).root, (field) => {
+    const compared = comparison(field);
+    if (compared !== 'value' && compared !== 'whole') return 'none';
+    // Only on an FDA data file does the bare field compare by `row`.
+    return comparison(field.replace(/\.exact$/, '')) === 'row' ? 'every' : 'literal';
+  });
   const ignored = ignoredNodes(root);
   const ties = findTies(root, splittable, ignored);
   const shallowest = (paths: readonly string[], array: string) =>
