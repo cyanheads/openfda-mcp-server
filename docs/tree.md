@@ -1,6 +1,6 @@
 # openfda-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 20:56:37
+Generated on: 2026-12-29 00:21:15
 
 ```text
 openfda-mcp-server/
@@ -274,6 +274,7 @@ openfda-mcp-server/
 │   │       │   ├── describe-fields.catalog-gap.test.ts
 │   │       │   ├── describe-fields.tool.test.ts
 │   │       │   ├── drug-profile-aliases.test.ts
+│   │       │   ├── drug-profile-fan-out.test.ts
 │   │       │   ├── drug-profile.tool.test.ts
 │   │       │   ├── get-drug-label.tool.test.ts
 │   │       │   ├── input-validation.test.ts
