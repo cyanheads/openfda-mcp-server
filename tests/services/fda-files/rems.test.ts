@@ -289,10 +289,10 @@ describe('the status of a program', () => {
       'current',
     ],
     [
-      'a version whose date is text beside a dated one',
+      'a version numbered in another way, on a day of its own',
       'Active',
-      [version('9', 'TBD', RELEASED), version('1', DAY, CURRENT)],
-      'current',
+      [version('v2', '01/02/2020', RELEASED), version('1', DAY, CURRENT)],
+      'released',
     ],
     ['an undated version alone', 'Active', [version('9', '', CURRENT)], 'current'],
   ])('is right for %s', async (_what, inactiveFlag, versions, expected) => {
@@ -303,14 +303,11 @@ describe('the status of a program', () => {
     expect(await program('Active', [])).toEqual({ rems_id: '9001', shared_system: false });
   });
 
-  it('gives an undated program its flags and no dates, and keeps a date that is text', async () => {
+  it('gives an undated program its flags and no dates', async () => {
     const undated = await program('Active', [version('1', '', CURRENT)]);
     expect(undated).toMatchObject({ status: 'current', dispenser_certification: false });
     expect(undated).not.toHaveProperty('version_date');
     expect(undated).not.toHaveProperty('approval_date');
-    const texted = await program('Active', [version('1', 'TBD', CURRENT)]);
-    expect(texted).toMatchObject({ version_date: 'TBD' });
-    expect(texted).not.toHaveProperty('approval_date');
   });
 
   it('drops a requirement the newest version removed, and leaves out one it left blank', async () => {
@@ -361,6 +358,14 @@ describe('contents the REMS reader refuses', () => {
   const flagged = (flags: Record<string, string>) => [
     versionRow({ REMSID: '9001', VersionID: '1', Version_Date: '01/01/2020', ...flags }),
   ];
+  const numbered = (cells: Record<string, string>) => [
+    productRow({
+      REMSID: '9001',
+      Application_Type: 'NDA',
+      Application_Number: '`021880',
+      ...cells,
+    }),
+  ];
 
   it.each<[string, Added, string, string]>([
     [
@@ -393,12 +398,74 @@ describe('contents the REMS reader refuses', () => {
       'the REMS product file',
       'it has rows for REMS 9001, which the REMS program file does not list',
     ],
+    // Listed in file order, the older version would come last.
+    [
+      'two versions of one day, one not numbered',
+      {
+        programs: sample,
+        versions: [
+          ...flagged({ VersionID: 'v2', Released_Flag: '1' }),
+          ...flagged({ Current_Approved_Flag: '1' }),
+        ],
+      },
+      'the REMS version file',
+      'VersionID holds "v2", which is not a number',
+    ],
+    [
+      'two versions of one day, one with no number',
+      {
+        programs: sample,
+        versions: [...flagged({ Current_Approved_Flag: '1' }), ...flagged({ VersionID: '' })],
+      },
+      'the REMS version file',
+      'VersionID holds "", which is not a number',
+    ],
+    // As the Orange Book writes it, which would turn NDA021880 into N021880.
+    [
+      'an application type in other letters',
+      { programs: sample, products: numbered({ Application_Type: 'N' }) },
+      'the REMS product file',
+      'Application_Type holds "N", which is not NDA, ANDA, or BLA',
+    ],
+    [
+      'an application number with its type',
+      { programs: sample, products: numbered({ Application_Number: 'NDA021880' }) },
+      'the REMS product file',
+      'Application_Number holds "NDA021880", which is not a number',
+    ],
   ])('fails on %s', async (_what, added, file, problem) => {
     stubFileSite(remsSite(added));
     await expect(query()).rejects.toMatchObject({
       message: `Could not read ${file} from www.accessdata.fda.gov: ${problem}.`,
       data: { reason: 'upstream_error', file },
     });
+  });
+
+  // Read as undated, the newest version of Clozapine would give way to one of 2023, which still requires certified pharmacies.
+  it.each([
+    '13-Jun-25',
+    '06/13/25',
+    '06/13/2025 00:00',
+    '2025-06-13T00:00:00',
+    '13/06/2025',
+    '02/30/2025',
+    '0000-00-00',
+    'June 2025',
+    '45821',
+    'TBD',
+  ])('fails on a version date of %s, on the newest version or an older one', async (written) => {
+    for (const date of ['06/13/2025', '09/15/2015']) {
+      const dated = `"Clozapine","${date === '06/13/2025' ? '1204' : '840'}","${date}"`;
+      const response = await (remsSite()[REMS_URLS.versions] as () => Response)();
+      const body = (await response.text()).replace(dated, dated.replace(date, written));
+      expect(body).toContain(`"${written}"`);
+      stubFileSite(remsSite({}, { versions: csv(body) }));
+      await expect(query()).rejects.toMatchObject({
+        message: `Could not read the REMS version file from www.accessdata.fda.gov: Version_Date holds "${written}", which is not a date.`,
+        data: { reason: 'upstream_error', file: 'the REMS version file' },
+      });
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each([

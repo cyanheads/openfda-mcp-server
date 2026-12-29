@@ -150,6 +150,13 @@ describe('the records of the Purple Book', () => {
     expect(idsOf(results).filter((id) => id === 'BLA761501/001')).toHaveLength(1);
   });
 
+  it('reads a full list no longer than the changes above it', async () => {
+    const [first, second] = SHORT_DATE_ROWS as [string, string];
+    const body = purpleBookCsv([second, first], { changes: [first, second] });
+    stubFileSite({ [purpleBookUrl('december', 2026)]: csv(body) });
+    expect(idsOf((await query()).results)).toEqual(['BLA125057/001', 'BLA020032/002']);
+  });
+
   it('holds what the row holds under the cataloged fields, and leaves a blank cell out', async () => {
     stubFileSite(PURPLE_BOOK_SITE);
     expect(await recordOf('BLA761058', '005')).toEqual({
@@ -216,7 +223,9 @@ describe('the records of the Purple Book', () => {
 describe('the ways a month can write the same thing', () => {
   const july = (rows = SHORT_DATE_ROWS) =>
     stubFileSite({
-      [purpleBookUrl('december', 2026)]: csv(purpleBookCsv(rows, { title: 'July 2026' })),
+      [purpleBookUrl('december', 2026)]: csv(
+        purpleBookCsv(rows, { changes: [], title: 'July 2026' }),
+      ),
     });
 
   it('restores the zeros a number lost, so a record keeps its identity', async () => {
@@ -266,6 +275,15 @@ describe('the ways a month can write the same thing', () => {
     expect(await recordOf('BLA020032', '002')).toMatchObject({ approval_date: expected });
   });
 
+  // A year is read by the BLA number beside it, and with none either century can be meant.
+  it('keeps the text of a two-digit year beside a blank BLA number', async () => {
+    july([(SHORT_DATE_ROWS[3] ?? '').replace(',103870,', ',,')]);
+    const { results } = await query();
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ approval_date: '13-Mar-24', product_number: '001' });
+    expect(results[0]).not.toHaveProperty('application_number');
+  });
+
   it('leaves out a reference product written N/A, and keeps a name written so', async () => {
     july();
     expect(await recordOf('BLA125057')).not.toHaveProperty('ref_product_proprietary_name');
@@ -288,6 +306,22 @@ describe('contents the reader refuses', () => {
       'the columns FDA had until March 2026',
       PURPLE_BOOK_CSV.replaceAll('License Type', 'BLA Type'),
       'the file has no column named "License Type"',
+    ],
+    [
+      'the full list before the changes',
+      purpleBookCsv(SHORT_DATE_ROWS.slice(0, 2), { changes: SHORT_DATE_ROWS }),
+      'its last list has 2 products and the one above it 5, so the last is not the full list',
+    ],
+    [
+      'a full list cut short of the changes',
+      purpleBookCsv(SHORT_DATE_ROWS.slice(0, 1), { changes: SHORT_DATE_ROWS.slice(0, 2) }),
+      'its last list has 1 product and the one above it 2, so the last is not the full list',
+    ],
+    // Its two-digit years would be read by a number the reader does not know.
+    [
+      'a BLA number with its letters',
+      purpleBookCsv(SHORT_DATE_ROWS.map((row) => row.replace(',103870,', ',BLA103870,'))),
+      'BLA Number holds "BLA103870", which is not a number',
     ],
   ])('fails on %s', async (_what, body, problem) => {
     serve(body);

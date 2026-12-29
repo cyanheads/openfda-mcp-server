@@ -135,18 +135,32 @@ function readContents(
   { preamble, rows }: CsvFile<Column>,
   now: number,
 ): FileContents {
-  if (!preamble.some(isHeader)) {
+  const headerAbove = preamble.findLastIndex(isHeader);
+  if (headerAbove === -1) {
     throw fileError(
       file,
       "it holds one list of products, not the month's changes and then the full list",
     );
   }
+  // Taking the longer list would load the month's changes once a full list is cut short of them.
+  const changes = preamble.length - headerAbove - 1;
+  if (rows.length < changes) {
+    throw fileError(
+      file,
+      `its last list has ${rows.length} ${rows.length === 1 ? 'product' : 'products'} and the one above it ${changes}, so the last is not the full list`,
+    );
+  }
   return {
     lastUpdated: monthCovered(file, preamble),
     records: rows.map((row) => {
+      const number = blaNumber(row['BLA Number']);
+      if (number && !/^\d+$/.test(number)) {
+        throw fileError(file, `BLA Number holds "${row['BLA Number']}", which is not a number`);
+      }
       // The oldest licenses, renumbered 10xxxx, date from March 13, 1924 on. The rest began
-      // as an NDA, which dates from 1938 at the earliest, or were numbered later.
-      const earliest = blaNumber(row['BLA Number'])?.startsWith('10') ? 1924 : 1938;
+      // as an NDA, which dates from 1938 at the earliest, or were numbered later. A row
+      // with no number can be any of them.
+      const earliest = number && !number.startsWith('10') ? 1938 : 1924;
       return toRecord(
         Object.fromEntries(
           FIELDS.map(([field, column, read]) => [field, read(row[column], { earliest, now })]),

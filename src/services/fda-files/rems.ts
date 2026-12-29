@@ -9,7 +9,7 @@ import type { FileEndpoint } from '@/mcp-server/tools/field-catalog-files.js';
 import { decodeEntities } from '@/services/openfda/html-entities.js';
 import { dateCell, flagCell, textCell, toRecord, zeroPadded } from './cells.js';
 import { type FdaFile, type FileRow, fileError, readCsvFile } from './csv-file.js';
-import { isDay } from './days.js';
+import { calendarDay, isDay } from './days.js';
 import type { FileDataset, FileRecord } from './types.js';
 
 const fileUrl = (event: string) =>
@@ -91,10 +91,27 @@ function flagIn(file: FdaFile, column: string, cell: string): boolean | undefine
   return flag;
 }
 
-/** The day of a version, or `''` for the few FDA gives no date, which come before every dated one. */
+/**
+ * The day of a version, or `''` for the few FDA gives no date, which come before
+ * every dated one. Any other text fails the file: read as no date, the newest version
+ * would give way to an older one, and the program would keep requirements FDA ended.
+ */
 function versionDay({ Version_Date }: Version): string {
-  const day = dateCell(Version_Date);
-  return isDay(day) ? day : '';
+  const text = dateCell(Version_Date);
+  if (text === undefined) return '';
+  const day = calendarDay(text);
+  if (!day) {
+    throw fileError(VERSION_FILE, `Version_Date holds "${Version_Date}", which is not a date`);
+  }
+  return day;
+}
+
+/** The number of a version. Text that is none fails the file, since the order of its rows would settle a tie. */
+function versionNumber({ VersionID }: Version): number {
+  if (!/^\d+$/.test(VersionID)) {
+    throw fileError(VERSION_FILE, `VersionID holds "${VersionID}", which is not a number`);
+  }
+  return Number(VersionID);
 }
 
 /**
@@ -107,7 +124,7 @@ function byDate(versions: readonly Version[]): Version[] {
   return versions.toSorted((a, b) => {
     const [left, right] = [versionDay(a), versionDay(b)];
     if (left !== right) return left < right ? -1 : 1;
-    return Number(a.VersionID) - Number(b.VersionID);
+    return versionNumber(a) - versionNumber(b);
   });
 }
 
@@ -150,9 +167,30 @@ function goalsText(html: string): string | undefined {
 /** A set ID opening the link, which some rows follow with a query and one replaces with a PDF address. */
 const SET_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/i;
 
-/** The application number as Drugs@FDA spells it: FDA's file puts a backtick ahead of it and has lost some leading zeros. */
+/** The applications a REMS can cover, as Drugs@FDA writes them ahead of a number. */
+const APPLICATION_TYPES = ['NDA', 'ANDA', 'BLA'];
+
+/**
+ * The application number as Drugs@FDA spells it: FDA's file puts a backtick ahead of
+ * it and has lost some leading zeros. A type or number in other words fails the file.
+ * Joined as they stand (`N021880`), they would leave a search for `NDA021880` with no
+ * program.
+ */
 function applicationNumber({ Application_Number, Application_Type }: Product): string | undefined {
-  const number = zeroPadded(Application_Number.replace(/^`/, ''), 6);
+  if (Application_Type !== '' && !APPLICATION_TYPES.includes(Application_Type)) {
+    throw fileError(
+      PRODUCT_FILE,
+      `Application_Type holds "${Application_Type}", which is not NDA, ANDA, or BLA`,
+    );
+  }
+  const digits = Application_Number.replace(/^`/, '').trim();
+  if (!/^\d*$/.test(digits)) {
+    throw fileError(
+      PRODUCT_FILE,
+      `Application_Number holds "${Application_Number}", which is not a number`,
+    );
+  }
+  const number = zeroPadded(digits, 6);
   return number && `${Application_Type}${number}`;
 }
 
@@ -225,7 +263,7 @@ export const rems: FileDataset = {
     const ids = new Set(programs.rows.map((row) => row.REMSID));
     const versionsOf = byProgram(VERSION_FILE, versions.rows, ids);
     const productsOf = byProgram(PRODUCT_FILE, products.rows, ids);
-    const lastUpdated = byDate(versions.rows).map(versionDay).at(-1);
+    const lastUpdated = versions.rows.map(versionDay).sort().at(-1);
     if (!lastUpdated) throw fileError(VERSION_FILE, 'no version has a date');
     return {
       lastUpdated,
