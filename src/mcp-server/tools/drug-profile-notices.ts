@@ -45,6 +45,7 @@ interface Profile {
   label: LabelHighlights | null;
   meta: { drug: string; resolvedVia: 'label' | 'ndc' | 'none' };
   recalls: readonly Recall[];
+  recalls_total: number | null;
   shortage: Shortage | null;
 }
 
@@ -58,6 +59,8 @@ export interface ProfileTrace {
   /** The label shown. */
   labelRecord: Record<string, unknown> | undefined;
   name: DrugName;
+  /** The records behind the recalls listed, whose descriptions those rows cut short. */
+  recallRecords: readonly Record<string, unknown>[];
   sectionsFound: number;
   /** What the shown shortage record was matched and listed as (`summarizeShortage`). */
   shortageNames: { listedAs: readonly string[]; longerName: string | null };
@@ -148,7 +151,8 @@ function partOfBrand(
     fanOut.key === name.term && !adviceGiven
       ? ` If US labels use another name for the drug you mean, ${US_GENERIC_NAME}`
       : '';
-  return `${codeLiteral(name.term)} is only part of the brand name ${codeLiteral(brand)}${generic}, so ${listed(sections)} may describe another drug; recalls and shortage were searched under ${codeLiteral(fanOut.key)}.${advice}`;
+  const brandToo = fanOut.searchesBrand ? `, recalls under ${codeLiteral(name.term)} too` : '';
+  return `${codeLiteral(name.term)} is only part of the brand name ${codeLiteral(brand)}${generic}, so ${listed(sections)} may describe another drug; recalls and shortage were searched under ${codeLiteral(fanOut.key)}${brandToo}.${advice}`;
 }
 
 /**
@@ -213,12 +217,25 @@ function talliedPart({ shortage }: Profile): string | undefined {
   return `Shortage status counts cover the newest ${CANDIDATE_LIMIT} of ${shortage.total} matching records.`;
 }
 
-/** The recalls came back under another name than the one typed, and none of them holds it. */
-function recallNames({ recalls }: Profile, { fanOut, name }: ProfileTrace): string | undefined {
-  const typed = name.term.toLowerCase();
-  if (recalls.length === 0 || fanOut.key.toLowerCase() === typed) return;
-  if (recalls.some((r) => r.product?.toLowerCase().includes(typed))) return;
-  return `Recalls were searched under fan-out key ${codeLiteral(fanOut.key)} and none of the listed products names ${codeLiteral(name.term)}; for recalls naming it specifically, call openfda_search_recalls with category: "drug" and search ${codeLiteral(`product_description:"${phrase(name.term)}"`)}.`;
+/**
+ * The recalls came back under another name than the one typed, and none of those listed
+ * holds it. Once the search took the brand too and every match is listed, a search for it
+ * alone would find nothing more.
+ */
+function recallNames(
+  { recalls, recalls_total }: Profile,
+  { fanOut, name, recallRecords }: ProfileTrace,
+): string | undefined {
+  const { term } = name;
+  if (recalls.length === 0 || fanOut.key.toLowerCase() === term.toLowerCase()) return;
+  if (recallRecords.some((r) => containsWords(first(r.product_description) ?? '', term))) return;
+  const typed = codeLiteral(term);
+  const brand = fanOut.searchesBrand ? ` and brand ${typed},` : '';
+  const isComplete = fanOut.searchesBrand && recalls_total === recalls.length;
+  const pointer = isComplete
+    ? ''
+    : `; for recalls naming it specifically, call openfda_search_recalls with category: "drug" and search ${codeLiteral(`product_description:"${phrase(term)}"`)}`;
+  return `Recalls were searched under fan-out key ${codeLiteral(fanOut.key)}${brand} and none of the listed products names ${typed}${pointer}.`;
 }
 
 /** Every condition the profile raises, joined into its one notice, or undefined when none. */

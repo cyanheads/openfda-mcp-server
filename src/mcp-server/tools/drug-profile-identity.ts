@@ -13,12 +13,15 @@ import {
   applicationNames,
   containsWords,
   first,
+  isWholeBrand,
   joinsIngredients,
+  labelJoinsIngredients,
   type NameMatch,
   nameMatch,
   openfdaOf,
   originalPackager,
   pickApplication,
+  soleIngredient,
   strings,
 } from '@/mcp-server/tools/drug-profile-sections.js';
 import {
@@ -94,15 +97,15 @@ export function hasSearchableCharacter(term: string): boolean {
 /**
  * The name the recall and shortage sub-queries key on, and the Drugs@FDA fallback when the
  * typed name matches no application, unescaped. `term` is the typed name as
- * {@link readDrugName} read it.
+ * {@link readDrugName} read it, and `genericName` the drug's: the resolved generic, or the
+ * ingredient {@link resolveFanOut} takes from the picked application.
  *
- * The typed term when it is whole words of the resolved generic name: the caller typed
- * the ingredient, and one label's generic can be a single product's string
- * (`ADALIMUMAB-AACF`, `METFORMIN ER 500 MG`) that misses the rest of the drug's records.
- * Otherwise the resolved generic, then the first brand, then the term — so brand input
- * keys on the generic, never the brand. A resolved name is read through
- * {@link readDrugName} too; one with no searchable character falls back to the
- * (already validated) term rather than keying sub-queries off punctuation.
+ * The typed term when it is whole words of that name: the caller typed the ingredient, and
+ * one label's generic can be a single product's string (`ADALIMUMAB-AACF`, `METFORMIN ER
+ * 500 MG`) that misses the rest of the drug's records. Otherwise that name, then the first
+ * brand, then the term. A resolved name is read through {@link readDrugName} too; one with
+ * no searchable character falls back to the (already validated) term rather than keying
+ * sub-queries off punctuation.
  */
 export function fanOutKeyFor(
   term: string,
@@ -275,12 +278,45 @@ export interface FanOut {
   key: string;
   /** Undefined when the approval search failed or matched nothing. */
   picked: PickedApplication | undefined;
+  /**
+   * True when recalls search the typed name beside {@link key}, since some name only the
+   * brand: it is a whole brand name of the resolved record or the picked application, and
+   * does not hold the key, whose own search would already match it.
+   */
+  searchesBrand: boolean;
+}
+
+/**
+ * The ingredient the picked `application` gives as the key's source in place of the resolved
+ * names, or null where those stand.
+ *
+ * A label's generic can add a route, a form, or a hydrate that few records repeat (`ORAL
+ * SEMAGLUTIDE`), and the ingredient inside it matches all that the longer name does. One
+ * outside it can be another drug's, or a wording no record uses (`INSULIN GLARGINE
+ * RECOMBINANT`). With no generic, only a whole brand name ties the application to the name.
+ */
+function ingredientSource(
+  term: string,
+  genericName: string | null,
+  label: Record<string, unknown> | undefined,
+  application: Record<string, unknown>,
+): string | null {
+  const ingredient = soleIngredient(application);
+  if (ingredient === null) return null;
+  const isKey =
+    genericName === null
+      ? isWholeBrand(term, applicationNames(application).brands)
+      : !containsWords(genericName, term) &&
+        containsWords(genericName, ingredient) &&
+        !labelJoinsIngredients(genericName, label);
+  return isKey ? ingredient : null;
 }
 
 /**
  * Settle the fan-out key and the picked application from the first matches: `labelRecord`
  * and `identity` as the name resolved them, and the `applications` its Drugs@FDA search
- * matched (none when it failed).
+ * matched (none when it failed). The resolved names rank the applications, and the one
+ * picked can then give the key its ingredient ({@link ingredientSource}).
  *
  * A name only inside a longer brand can belong to another drug, so that record's
  * generic neither ranks the applications nor keys the sub-queries. The ingredient of
@@ -303,7 +339,11 @@ export function resolveFanOut(
   const pickedNames = record && applicationNames(record);
   const match = pickedNames && nameMatch(term, pickedNames.generics, pickedNames.brands);
 
-  let keySource = identity.generic_name ?? identity.brand_names[0] ?? null;
+  const ingredient =
+    insideOnly || !record
+      ? null
+      : ingredientSource(term, identity.generic_name, labelRecord, record);
+  let keySource = ingredient ?? identity.generic_name ?? identity.brand_names[0] ?? null;
   if (insideOnly && match === 'brand') {
     keySource = pickedNames?.generics[0] ?? null;
   } else if (insideOnly) {
@@ -312,7 +352,8 @@ export function resolveFanOut(
       applications.every((app) => agreeOnGeneric(applicationNames(app).generics, generics));
     if (!isOneDrugs) keySource = null;
   }
-  const key = insideOnly ? fanOutKeyFor(term, keySource, undefined) : nameKey;
+  const key =
+    insideOnly || ingredient !== null ? fanOutKeyFor(term, keySource, undefined) : nameKey;
 
   return {
     insideOnly,
@@ -326,5 +367,7 @@ export function resolveFanOut(
         number: first(record.application_number),
         record,
       },
+    searchesBrand:
+      isWholeBrand(term, [...brands, ...(pickedNames?.brands ?? [])]) && !containsWords(term, key),
   };
 }

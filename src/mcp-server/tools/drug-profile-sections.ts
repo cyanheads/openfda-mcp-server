@@ -254,6 +254,10 @@ export function nameMatch(
 /** True when either name's words hold the other's: `MINOXIDIL` and `MINOXIDIL TOPICAL 2%`. */
 export const sharesName = (a: string, b: string) => containsWords(a, b) || containsWords(b, a);
 
+/** True when one of `brands` is `term` word for word, not merely opening with it (`MS` of `MS Contin`). */
+export const isWholeBrand = (term: string, brands: readonly string[]) =>
+  brands.some((brand) => containsWords(brand, term) && containsWords(term, brand));
+
 /** True when a name in each list is one drug's: they share words, and both join ingredients or neither does. */
 export const agreeOnGeneric = (a: readonly string[], b: readonly string[]) =>
   a.some((x) => b.some((y) => sharesName(x, y) && joinsIngredients(x) === joinsIngredients(y)));
@@ -372,6 +376,17 @@ export function applicationNames(app: Record<string, unknown>): {
       ...strings(products.map((product) => ingredientsOf(product).join(' AND '))),
     ],
   };
+}
+
+/**
+ * The one active ingredient an application's products list, else null. Also null when that
+ * one entry joins several (`CARBIDOPA, LEVODOPA`) or inverts a name (`GONADOTROPIN,
+ * CHORIONIC`), which recalls and shortages word another way.
+ */
+export function soleIngredient(app: Record<string, unknown>): string | null {
+  const [ingredient, ...others] = strings(productsOf(app).flatMap(ingredientsOf));
+  if (ingredient === undefined || others.length > 0 || joinsIngredients(ingredient)) return null;
+  return ingredient;
 }
 
 /** Digits of an application or submission number, for tie-breaks; unnumbered sorts last. */
@@ -585,9 +600,9 @@ function shortageMatch(records: Record<string, unknown>[], term: string) {
 /**
  * What joins two ingredients, or a drug and its diluent, in a name (`Cefazolin in Dextrose`).
  * Wider than {@link COMBINATION}: `in` joins no active ingredients, so it has no say in
- * ranking applications.
+ * ranking applications. `|` joins them in Drugs@FDA (`DAPAGLIFLOZIN || METFORMIN`).
  */
-const INGREDIENT_SEPARATOR = /[,;/+]|\s(?:and|with|in)\s/i;
+const INGREDIENT_SEPARATOR = /[,;/+|]|\s(?:and|with|in)\s/i;
 
 /**
  * True when `name` joins several ingredients, or a drug and its diluent: a separator with
@@ -595,6 +610,19 @@ const INGREDIENT_SEPARATOR = /[,;/+]|\s(?:and|with|in)\s/i;
  */
 export function joinsIngredients(name: string): boolean {
   return name.split(INGREDIENT_SEPARATOR).filter((part) => wordsOf(part).length > 0).length > 1;
+}
+
+/**
+ * {@link joinsIngredients} for the generic name of a label. When the label lists one substance
+ * (`openfda.substance_name`), punctuation sets off a form or a strength (`GLUCAGON INJECTION,
+ * SOLUTION`) and only a word joins (`BUPIVACAINE HYDROCHLORIDE IN DEXTROSE`).
+ */
+export function labelJoinsIngredients(
+  generic: string,
+  label: Record<string, unknown> | undefined,
+): boolean {
+  const isOneSubstance = label && strings(openfdaOf(label).substance_name).length === 1;
+  return joinsIngredients(isOneSubstance ? generic.replace(/[,;/+|]/g, ' ') : generic);
 }
 
 /**

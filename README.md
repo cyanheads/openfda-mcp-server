@@ -57,7 +57,7 @@ FDA data on drugs, food, cosmetics, devices, tobacco, and veterinary products fr
 
 - One `drug` name, brand or generic. `identity` and `label` come from an original packager's label when one matches, else from another matching label; with no label, `identity` comes from the NDC Directory. `meta.resolvedVia` is `label`, `ndc`, or `none`
 - `approval` is the best match among the name's Drugs@FDA applications. When its `applicationNumber` differs from `identity.application_number`, `label` and `approval` describe different products
-- `recalls` lists the newest 5 of `recalls_total`, and `shortage` shows one record beside its match `total` and `statusCounts`. Both are searched by `meta.fanOutKey`, usually the ingredient or generic name, so read `product` and `presentation` before tying a record to one brand
+- `recalls` lists the newest 5 of `recalls_total`, and `shortage` shows one record beside its match `total` and `statusCounts`. Both are searched by `meta.fanOutKey`, usually the ingredient, and recalls also by a whole brand name as typed. Read `product` and `presentation` before tying a record to one brand
 - A section that matched nothing is `null` (`recalls` is empty). One whose lookup failed or ran past the 50-second deadline is also in `degraded[]` with its `reason`, and is unknown rather than absent
 - The call as a whole fails as `blank_drug_name` when the name has no ASCII letter or digit, as `query_too_long` when every section failed on HTTP 414, and on a rejected API key
 

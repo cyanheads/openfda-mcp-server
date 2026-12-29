@@ -1003,14 +1003,15 @@ describe('openfda_drug_profile', () => {
     await drugProfileTool.handler(drugProfileTool.input.parse({ drug: 'Glucophage' }), ctx);
 
     const calls = mockQuery.mock.calls;
-    const keyed = calls.filter(([endpoint]) =>
-      ['drug/enforcement', 'drug/shortages'].includes(endpoint),
-    );
-    expect(keyed).toHaveLength(2);
-    for (const [, params] of keyed) {
-      expect(params.search).toContain('metformin hydrochloride');
-      expect(params.search).not.toContain('Glucophage');
-    }
+    const searchesOf = (name: string) =>
+      calls.filter(([endpoint]) => endpoint === name).map(([, params]) => params.search);
+    // Recalls take the typed brand too, since some descriptions name only it (#193).
+    expect(searchesOf('drug/enforcement')).toEqual([
+      'openfda.generic_name:"metformin hydrochloride" OR product_description:"metformin hydrochloride" OR product_description:"Glucophage"',
+    ]);
+    expect(searchesOf('drug/shortages')).toEqual([
+      'generic_name:"metformin hydrochloride" OR openfda.generic_name:"metformin hydrochloride"',
+    ]);
     // The approval selection ranks the typed name's own matches, a brand's included (#85).
     expect(
       calls.filter(([endpoint]) => endpoint === 'drug/drugsfda').map(([, params]) => params.search),
@@ -1656,7 +1657,10 @@ describe('openfda_drug_profile', () => {
         ['drug/event', 'patient.drug.medicinalproduct:"Tylenol-Codeine"'],
         ['drug/event', 'patient.drug.medicinalproduct:"Tylenol-Codeine"'],
         ['drug/event', 'patient.drug.medicinalproduct:"Tylenol-Codeine"'],
-        ['drug/enforcement', `openfda.generic_name:"${key}" OR product_description:"${key}"`],
+        [
+          'drug/enforcement',
+          `openfda.generic_name:"${key}" OR product_description:"${key}" OR product_description:"Tylenol-Codeine"`,
+        ],
         ['drug/shortages', `generic_name:"${key}" OR openfda.generic_name:"${key}"`],
         [
           'drug/drugsfda',
@@ -1683,7 +1687,7 @@ describe('openfda_drug_profile', () => {
       expect(sent().slice(-3)).toEqual([
         [
           'drug/enforcement',
-          'openfda.generic_name:"SEMAGLUTIDE" OR product_description:"SEMAGLUTIDE"',
+          'openfda.generic_name:"SEMAGLUTIDE" OR product_description:"SEMAGLUTIDE" OR product_description:"Ozempic"',
         ],
         ['drug/shortages', 'generic_name:"SEMAGLUTIDE" OR openfda.generic_name:"SEMAGLUTIDE"'],
         [
@@ -1733,7 +1737,7 @@ describe('openfda_drug_profile', () => {
       expect(sent()).toContainEqual(['drug/label', ownLabelSearch('NDA020357')]);
       expect(sent()).toContainEqual([
         'drug/enforcement',
-        'openfda.generic_name:"METFORMIN HYDROCHLORIDE" OR product_description:"METFORMIN HYDROCHLORIDE"',
+        'openfda.generic_name:"METFORMIN HYDROCHLORIDE" OR product_description:"METFORMIN HYDROCHLORIDE" OR product_description:"Glucophage"',
       ]);
       expect(sent()).toContainEqual([
         'drug/shortages',
@@ -4786,11 +4790,11 @@ describe('openfda_drug_profile', () => {
       expect(approval?.applicationNumber).toBe('NDA020700');
       expect(meta.fanOutKey).toBe('ALPROSTADIL');
       expect(searched('drug/enforcement')).toEqual([
-        'openfda.generic_name:"ALPROSTADIL" OR product_description:"ALPROSTADIL"',
+        'openfda.generic_name:"ALPROSTADIL" OR product_description:"ALPROSTADIL" OR product_description:"MUSE"',
       ]);
       // The application has no label of its own here, so the sanitizer's is still the one shown.
       expect(notice).toContain(
-        '`MUSE` is only part of the brand name `Melon Muse` (generic `ALCOHOL`), so identity and label may describe another drug; recalls and shortage were searched under `ALPROSTADIL`.',
+        '`MUSE` is only part of the brand name `Melon Muse` (generic `ALCOHOL`), so identity and label may describe another drug; recalls and shortage were searched under `ALPROSTADIL`, recalls under `MUSE` too.',
       );
       expect(notice).not.toContain('If US labels use another name');
     });

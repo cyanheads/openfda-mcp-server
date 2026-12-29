@@ -65,7 +65,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
 
   input: z.object({
     drug: nonBlankString().describe(
-      'Drug name to profile — brand or generic (e.g. "metformin", "Humira", "Glucophage"). Resolved once to an FDA identity; accents and smart punctuation fold to ASCII, and other characters openFDA cannot search (such as ; or ®) read as one space. The Drugs@FDA approval is ranked over this name\'s matches; meta.fanOutKey reports the name the recall and shortage sub-queries searched.',
+      'Drug name to profile — brand or generic (e.g. "metformin", "Humira", "Glucophage"). Resolved once to an FDA identity; accents and smart punctuation fold to ASCII, and other characters openFDA cannot search (such as ; or ®) read as one space. The Drugs@FDA approval is ranked over this name\'s matches; recalls and shortage search meta.fanOutKey, usually its ingredient.',
     ),
   }),
   inputAliases: { drug_name: 'drug', name: 'drug' },
@@ -82,7 +82,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         fanOutKey: z
           .string()
           .describe(
-            'Name the recall/enforcement and shortage sub-queries ran against, and the Drugs@FDA approval search when the input name matches no application — the input term when it is whole words of the resolved generic name (an ingredient such as "metformin" or "adalimumab", so one label\'s product-specific generic does not narrow them), otherwise the resolved generic name, falling back to a brand name, then the input term. When the name is only inside a longer brand, that label can be another drug\'s, so the key is the ingredient of the picked application when its own brand opens with the name, else the label\'s generic when every matched application carries it, else the input term. Derived from the label the name itself matched, before any swap to the approval\'s own label. The adverse-event sub-queries instead key off the input term to match heterogeneous reporter-entered values.',
+            'Name the recall and shortage sub-queries searched, and the Drugs@FDA approval search when the input name matches no application — the input term when it is whole words of the resolved generic name (an ingredient such as "metformin"), else the picked application\'s one active ingredient when that generic holds it and joins no other ("SEMAGLUTIDE" of "ORAL SEMAGLUTIDE"), else the generic. With no generic resolved: that ingredient when the input is a whole brand name of the application, else a brand name, then the input term. When the name is only inside a longer brand, that label can be another drug\'s, so the key is the ingredient of the picked application when its own brand opens with the name, else the label\'s generic when every matched application carries it, else the input term. Derived from the label the name itself matched, before any swap to the approval\'s own label. Adverse events are searched by the input term instead.',
           ),
       })
       .describe('Request metadata.'),
@@ -97,7 +97,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           .string()
           .nullable()
           .describe(
-            'Generic name (openfda.generic_name) of the resolved label or NDC record — it can name one product (e.g. "ADALIMUMAB-AACF" on a biosimilar\'s label). meta.fanOutKey uses it unless the input term is whole words of it or only inside a longer brand.',
+            'Generic name (openfda.generic_name) of the resolved label or NDC record — it can name one product or form (e.g. "ADALIMUMAB-AACF" on a biosimilar\'s label), so recalls and shortage search meta.fanOutKey, which can differ.',
           ),
         product_ndc: z.string().nullable().describe('Representative product NDC, when available.'),
         manufacturer: z
@@ -197,7 +197,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
           .describe('A single recall or enforcement action.'),
       )
       .describe(
-        'The newest 5 drug/enforcement recall actions whose openfda.generic_name or product_description matches meta.fanOutKey (may be empty); rows can be any firm\'s product of the ingredient, compounded ones included, and recalls_total counts every match. A recall\'s lots (code_info) and distribution_pattern: openfda_search_recalls with category: drug and search recall_number:"<recall_number>".',
+        'The newest 5 drug/enforcement recall actions whose openfda.generic_name or product_description matches meta.fanOutKey, or whose product_description names the input when it is a whole brand name of the resolved record or picked application (may be empty); rows can be any firm\'s product, compounded ones included, and recalls_total counts every match. A recall\'s lots (code_info) and distribution_pattern: openfda_search_recalls with category: drug and search recall_number:"<recall_number>".',
       ),
     recalls_total: z
       .number()
@@ -449,11 +449,12 @@ export const drugProfileTool = tool('openfda_drug_profile', {
 
     /**
      * 3. Fan out in parallel off the resolved identity. Structured endpoints key off
-     * the fan-out key — a typed ingredient, else the resolved generic name; the free-text
-     * adverse-event field keys off the user's term, which matches the heterogeneous
-     * reporter-entered medicinalproduct values with better recall. Recalls and the
-     * approval fallback also search each record's own field for the key: openFDA fills
-     * `openfda.*` only on the records it could harmonize. The shortage search also reads
+     * the fan-out key — a typed ingredient, else the picked application's, else the resolved
+     * generic name; the free-text adverse-event field keys off the user's term, which matches
+     * the heterogeneous reporter-entered medicinalproduct values with better recall. Recalls
+     * and the approval fallback also search each record's own field for the key: openFDA fills
+     * `openfda.*` only on the records it could harmonize. Recalls search a whole brand name
+     * too, since some descriptions give no ingredient. The shortage search also reads
      * `openfda.generic_name`: the feed's own `generic_name` words combinations, salts, and
      * formulations its own way (`Semaglutide Tablet` where the label says `ORAL
      * SEMAGLUTIDE`). Each OR is a whole search, which the service wraps in one pair of
@@ -504,7 +505,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
         'recalls',
         () =>
           query('drug/enforcement', {
-            search: `openfda.generic_name:"${keyPhrase}" OR product_description:"${keyPhrase}"`,
+            search: `openfda.generic_name:"${keyPhrase}" OR product_description:"${keyPhrase}"${fanOut.searchesBrand ? ` OR product_description:"${termPhrase}"` : ''}`,
             sort: 'report_date:desc',
             limit: 5,
           }),
@@ -637,6 +638,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       fanOut,
       labelRecord,
       name,
+      recallRecords: recallsRes?.results ?? [],
       sectionsFound,
       shortageNames,
       unfilled,
@@ -751,7 +753,7 @@ export const drugProfileTool = tool('openfda_drug_profile', {
       }
     } else {
       lines.push(
-        'No drug/enforcement report matches the fan-out key in openfda.generic_name or product_description. Reports naming the drug another way are not covered; openfda_search_recalls searches any field.',
+        'No drug/enforcement report matches the fan-out key in openfda.generic_name or product_description, or the input in product_description when it is a whole brand name of the resolved record or picked application. Reports naming the drug another way are not covered; openfda_search_recalls searches any field.',
       );
     }
     lines.push('');
