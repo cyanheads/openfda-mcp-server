@@ -542,7 +542,7 @@ describe('the stored letter case of a suggested value (#170)', () => {
       ['drug/drugsfda', 'sponsor_name:(WATSON LABS NOT LILLY)'],
       ['drug/drugsfda', 'sponsor_name:(WATSON LABS -LILLY)'],
       // The search over an FDA data file keeps a word with a `*` in its value.
-      ['drug/purplebook', 'products.dosage_form.exact:(TABLET, FILM*)'],
+      ['drug/rems', 'products.dosage_form.exact:(TABLET, FILM*)'],
       ['device/510k', 'applicant:(Smith OR Stryker Corp.)'],
       ['device/510k', 'applicant.exact:("Coca-Cola" "Pepsi-Cola" OR "Fanta")'],
     ])('stays silent on %s %s', (endpoint, search) => {
