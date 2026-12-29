@@ -520,9 +520,10 @@ function nameRuns(
  *
  * Three names or more have readings between those two: a combination product beside
  * a third drug is stored as a pair and a value. `withNeighbours` asks for each name
- * on its own or inside a stored name made of it and its neighbours, which covers
- * every split: `(A OR "A AND B") AND (B OR "A AND B" OR "B AND C") AND (C OR "B AND
- * C")`. Listing the splits instead doubles with each name.
+ * on its own or inside a stored name made of it and its neighbours: `(A OR "A AND B")
+ * AND (B OR "A AND B" OR "B AND C") AND (C OR "B AND C")`. That covers every split
+ * into stored names of up to {@link MOST_JOINED_NAMES}, where listing the splits
+ * doubles with each name.
  *
  * `asAnd` and `asNames` also send the group's other values of several words whole,
  * since openFDA would split them beside an operator.
