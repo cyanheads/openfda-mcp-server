@@ -760,18 +760,14 @@ export function wholeValueHint(
       hints.add(`${written} was matched as separate values. For one value, write ${one}.`);
       continue;
     }
-    const isListed = caseSensitiveField(endpoint, field)?.storedValues?.includes(
-      read.words.join(' '),
-    );
-    const nots = read.words.flatMap((word, i) => (/^not$/i.test(word) ? [i] : []));
-    if (isListed) continue;
-    if (nots.length > 0) {
-      const [kept, excluded] = [
-        read.words.slice(0, nots[0]),
-        read.words.slice((nots[0] as number) + 1),
-      ];
-      if (nots.length > 1 || kept.length === 0 || excluded.length === 0) continue;
-      const without = `${writeValue(kept, read.quoted)} NOT ${writeValue(excluded, read.quoted)}`;
+    const { quoted, words } = read;
+    if (caseSensitiveField(endpoint, field)?.storedValues?.includes(words.join(' '))) continue;
+    const isNot = (word: string) => /^not$/i.test(word);
+    const at = words.findIndex(isNot);
+    if (at !== -1) {
+      const [kept, excluded] = [words.slice(0, at), words.slice(at + 1)];
+      if (kept.length === 0 || excluded.length === 0 || excluded.some(isNot)) continue;
+      const without = `${writeValue(kept, quoted)} NOT ${writeValue(excluded, quoted)}`;
       hints.add(
         `${written} was matched as one value. To leave one value out, write ${codeLiteral(`${field}:(${without})`)}.`,
       );

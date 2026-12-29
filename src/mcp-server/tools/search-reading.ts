@@ -218,9 +218,9 @@ function readGroup(endpoint: string, search: string, group: GroupNode): Reading 
     if (!word || word.quoted || isExplicit(i) || !LETTER_OR_DIGIT.test(word.text)) return false;
     if (operands[i]?.modifier !== undefined) return false;
     if (field !== undefined) {
+      // A sign or `NOT` can stand before the next value, but not a connector.
       const next = operands[i + 1];
-      const isBeforeSign = next?.connector === undefined && next?.modifier !== undefined;
-      return !!word.operator && spaced(i) && (spaced(i + 1) || isBeforeSign);
+      return !!word.operator && spaced(i) && !!next && next.connector === undefined;
     }
     return spaced(i) || spaced(i + 1);
   };
