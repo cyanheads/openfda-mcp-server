@@ -13,30 +13,14 @@ import {
   type ClauseNode,
   foldGroups,
   type GroupNode,
+  heldOnEveryMatch,
   joinValueWords,
-  type Occur,
   type Operand,
   occursOf,
   parseSearch,
   type QueryNode,
   shortText,
 } from '@/mcp-server/tools/search-clauses.js';
-
-/**
- * Which operands of a group hold, or are excluded, on every match of it: each
- * required and prohibited one, and a lone optional one in a group with no
- * required operand, which must then match. Beside a required operand an
- * optional one never has to match. Read from {@link occursOf}, so an `OR` in
- * the group frees only the operands it leaves optional: Lucene reads
- * `a AND b OR c` as `+a +b c`, and openFDA answers it with the total of
- * `a AND b`. A prohibited operand is joined by its `-` or `NOT`, so `a -b`
- * ties both sides and `a b` neither.
- */
-function heldOnEveryMatch(occurs: readonly Occur[]): boolean[] {
-  const loneOptional =
-    !occurs.includes('must') && occurs.filter((occur) => occur === 'should').length === 1;
-  return occurs.map((occur) => occur !== 'should' || loneOptional);
-}
 
 /** Whether an even (0) or odd (1) number of negations stands over a clause or a group. */
 type Parity = 0 | 1;

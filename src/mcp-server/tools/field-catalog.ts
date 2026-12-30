@@ -4527,7 +4527,7 @@ export const LONE_JOINED_WORDS: Readonly<Record<string, readonly string[]>> = {
   'drug/event': ['safetyreportid', 'primarysource.reportercountry', 'patient.drug.openfda.route'],
   'drug/label': ['openfda.route', 'set_id'],
   'drug/enforcement': ['recall_number', 'voluntary_mandated', 'openfda.route'],
-  'drug/ndc': ['product_ndc', 'dosage_form', 'route'],
+  'drug/ndc': ['product_ndc', 'route'],
   'drug/drugsfda': ['submissions.review_priority', 'openfda.route'],
   'drug/orangebook': ['products.route', 'patents.patent_use_code', 'exclusivity.exclusivity_code'],
   'drug/shortages': [
@@ -4712,9 +4712,16 @@ export function isWholeValue(endpoint: string, expression: string): boolean {
  * {@link LONE_JOINED_WORDS} lists, and on one with `storedValues`, whose values of several words are quoted before
  * this is asked.
  */
-export function joinedWordStandsAlone(endpoint: string, expression: string): boolean {
+export function joinedWordStandsAlone(
+  endpoint: string,
+  expression: string,
+  words: readonly string[] = [],
+): boolean {
   if (findCatalogField(endpoint, expression)?.field.storedValues) return true;
   const path = expression.replace(/\.exact$/, '');
+  // Of 142 NDC dosage forms (2026-12-29), only this value is a joined word.
+  if (endpoint === 'drug/ndc' && path === 'dosage_form')
+    return words.some((word) => word.toUpperCase() === 'LOTION/SHAMPOO');
   return LONE_JOINED_WORDS[endpoint]?.includes(path) ?? false;
 }
 

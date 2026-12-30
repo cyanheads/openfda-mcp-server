@@ -156,14 +156,15 @@ export function joinedTermEnd(
   const end = JOINED_TERM.lastIndex;
   const term = search.slice(start, end);
   if (term.includes('.') && !term.includes('/')) return;
-  if (end === search.length || /[\s()]/.test(search[end] ?? '')) return end;
+  if (search.startsWith('\\,', end)) return end + 2;
+  if (end === search.length || TERM_BOUNDARY.test(search[end] ?? '')) return end;
   if (search[end] === '+' && term.includes('/') && startsField(search, end + 1)) return end;
   if (search[end] === '+' && separator?.(end)) return end;
   return;
 }
 
-/** What ends a term on either side, besides the start or end of the query: whitespace or a group paren. */
-const TERM_BOUNDARY = /[\s()]/;
+/** A comma bounds a joined word for quoting, but remains part of its stored value. */
+const TERM_BOUNDARY = /[\s(),]/;
 
 /**
  * The hyphenated or slashed term opening at `i`, without the modifier before it.
@@ -190,11 +191,12 @@ export function joinedTermAt(
 function termEnd(search: string, from: number): number {
   // Never retry a partial run after a regexp closer inside it.
   const joined = search[from - 1] === '/' ? undefined : joinedTermEnd(search, from);
-  if (joined !== undefined) return joined;
-  let i = from;
+  if (joined !== undefined && search[joined] !== ',') return joined;
+  let i = joined ?? from;
   while (i < search.length) {
     const char = search[i] as string;
     if (char === '\\') i += 2;
+    else if (char === ',') i = joinedTermEnd(search, i + 1) ?? i + 1;
     else if (endsTerm(char)) break;
     else i += 1;
   }
@@ -424,6 +426,14 @@ export function parseSearch(search: string): ParsedSearch {
     if (delimited) {
       pushValue(frame, delimited.value, { start: i, end: delimited.next });
       i = delimited.next;
+      continue;
+    }
+
+    // Lucene reads a sign followed by whitespace as a term of its own.
+    if ((char === '+' || char === '-') && isSpace(search[i + 1])) {
+      const span = { start: i, end: i + 1 };
+      pushValue(frame, { kind: 'term', quoted: false, span }, span);
+      i += 1;
       continue;
     }
 
@@ -671,6 +681,40 @@ export function occursOf(operands: readonly Pick<Operand, 'connector' | 'modifie
     );
   }
   return occurs;
+}
+
+/** A prohibited operand is always applied. A single optional operand beside only exclusions must match. */
+export function heldOnEveryMatch(occurs: readonly Occur[]): boolean[] {
+  const loneOptional =
+    !occurs.includes('must') && occurs.filter((occur) => occur === 'should').length === 1;
+  return occurs.map((occur) => occur !== 'should' || loneOptional);
+}
+
+/**
+ * How each group affects the match. A missing entry only affects ranking, as
+ * does everything below it. Each exclusion reverses the polarity of its subtree.
+ */
+export function groupRoles({ groups, root }: ParsedSearch) {
+  const roles = new Map<GroupNode, { excluded: boolean; held: boolean }>([
+    [root, { excluded: false, held: true }],
+  ]);
+  for (const group of groups) {
+    const parent = roles.get(group);
+    if (!parent || !group.operands.some(({ node }) => node.kind === 'group')) continue;
+    const occurs = occursOf(group.operands);
+    const held = heldOnEveryMatch(occurs);
+    const required = occurs.includes('must');
+    group.operands.forEach(({ node }, i) => {
+      if (node.kind !== 'group' || (required && occurs[i] === 'should')) return;
+      // Failing a conjunction need not fail each member. Only a lone condition
+      // can be inverted through a required exclusion (NOT (NOT (...))).
+      roles.set(node, {
+        excluded: parent.excluded !== (occurs[i] === 'must_not'),
+        held: parent.held && (parent.excluded ? occurs.length === 1 : held[i] === true),
+      });
+    });
+  }
+  return roles;
 }
 
 /* --- text about operands --- */

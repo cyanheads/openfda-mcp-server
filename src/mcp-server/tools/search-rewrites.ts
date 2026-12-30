@@ -266,6 +266,51 @@ export const urlFormDatesWhole = (search: string) =>
 export const parseComparedDates = (search: string): ParsedSearch =>
   parseSearch(comparedDatesWhole(search, COMPARED_DATE));
 
+/** A spaced sign is ambiguous beside another modifier. Attaching it after NOT can make openFDA refuse the search. */
+export function spacedSign(search: string, operands: readonly Operand[], i: number) {
+  const at = (operand: Operand | undefined) => {
+    if (!operand || operand.span.end - operand.span.start !== 1) return;
+    const char = search[operand.span.start];
+    return char === '+' || char === '-' ? char : undefined;
+  };
+  const current = operands[i];
+  const sign = at(current);
+  if (!current || !sign) return;
+  const prev = operands[i - 1];
+  const next = operands[i + 1];
+  if (
+    current.modifier ||
+    at(prev) ||
+    at(next) ||
+    next?.modifier ||
+    (prev && operatorWord(search, prev) === 'not')
+  )
+    return 'stacked';
+  return sign;
+}
+
+/** A sign between words can be literal. A clause, group, phrase or regex settles its meaning. */
+export function joinSigns(search: string): string {
+  if (!search.includes('- ') && !search.includes('+ ')) return search;
+  const edits: { span: SourceSpan; text: string }[] = [];
+  for (const { operands } of parseSearch(urlFormDatesWhole(search)).groups) {
+    for (const [i, { span }] of operands.entries()) {
+      const sign = spacedSign(search, operands, i);
+      if (!sign || sign === 'stacked') continue;
+      const next = operands[i + 1];
+      if (!next || search.slice(span.end, next.span.start).trim() !== '') continue;
+      if (
+        isExplicitClause(next) ||
+        next.node.kind === 'group' ||
+        /["/]/.test(search[next.span.start] ?? '')
+      ) {
+        edits.push({ span: { start: span.end, end: next.span.start }, text: '' });
+      }
+    }
+  }
+  return splice(search, edits);
+}
+
 /**
  * Join a comparator to the value written after it: `field:> 5` and
  * `field:>"5"` become `field:>5`. openFDA reads the comparator alone as the
@@ -308,7 +353,11 @@ export const wholeValue = (words: readonly string[]) =>
 export function isJoinedTerm(search: string, { node }: Operand): boolean {
   if (node.kind === 'group' || node.value.kind !== 'term' || node.value.quoted) return false;
   const { start, end } = node.value.span;
-  return joinedTermEnd(search, start) === end;
+  if (joinedTermEnd(search, start) === end) return true;
+  const word = search.slice(start, end);
+  return (
+    word.includes(',') && word.split(',').some((part) => joinedTermEnd(part, 0) === part.length)
+  );
 }
 
 /** Quoting a whole joined term prevents openFDA from splitting identifiers or reading slashes as regexp syntax. */

@@ -7,7 +7,12 @@
  * @module mcp-server/tools/search-plus
  */
 
-import { caseSensitiveField, type FieldEntry } from '@/mcp-server/tools/field-catalog.js';
+import {
+  caseSensitiveField,
+  type FieldEntry,
+  isWholeValue,
+  storesLowercaseWords,
+} from '@/mcp-server/tools/field-catalog.js';
 import {
   delimiterAt,
   isEscaped,
@@ -68,6 +73,14 @@ function touchesLowercaseOperator(search: string, index: number): boolean {
 
 /** What can open a clause after a required-operator `+`: a field or term, a phrase, a group, or a range. */
 const CLAUSE_START = /[A-Za-z0-9_"/([{]/;
+
+/** An unambiguous spaced + will attach once the surrounding URL separators are known. */
+function requiredPlus(search: string, at: number): boolean {
+  if (CLAUSE_START.test(search[at + 1] ?? '')) return true;
+  let start = at + 1;
+  while (search[start] === ' ') start++;
+  return startsField(search, start) || /["(/]/.test(search[start] ?? '');
+}
 
 /**
  * Whether the unescaped, unquoted `+` at `index` sits in a separator position —
@@ -188,7 +201,7 @@ export function spaceSeparatorPluses(search: string): string {
       if (
         !range &&
         (i === 0 || (/[\s(]/.test(search[i - 1] ?? '') && !isEscaped(search, i - 1))) &&
-        CLAUSE_START.test(search[i + 1] ?? '')
+        requiredPlus(search, i)
       ) {
         required = true;
       }
@@ -213,6 +226,96 @@ export function spaceSeparatorPluses(search: string): string {
 
 /** A slash between two letters or digits, which is part of a value and opens no regular expression. */
 const SLASH_IN_WORD = /(?<=[A-Za-z0-9])\/(?=[A-Za-z0-9])/g;
+
+/**
+ * In a list of joined values, a comma beside an operator is punctuation.
+ * Leaving it outside the quotes still gives AND a comma as its left operand.
+ * A comma between ordinary words can be stored text and stays in the value.
+ */
+export function readJoinedLists(endpoint: string, search: string): string {
+  if (!search.includes(',') || !/[-/]/.test(search)) return search;
+  const edits: { span: SourceSpan; text: string }[] = [];
+  // Mask word slashes before parsing so 10+mg/1 cannot hide the next value in a regexp.
+  for (const { field, operands, content } of parseSearch(search.replace(SLASH_IN_WORD, '-'))
+    .groups) {
+    if (!field || !isWholeValue(endpoint, field)) continue;
+    const strength =
+      field === 'active_ingredients.strength' || field === 'products.active_ingredients.strength';
+    const storesAnd = caseSensitiveField(endpoint, field)?.storesAnd;
+    const openCase = !strength && storesLowercaseWords(endpoint, field);
+    let start = content.start;
+    const read = (end: number) => {
+      const text = search.slice(start, end);
+      if (!text.includes(',') && !strength) return;
+      const words = [...text.matchAll(/(?:\\.|[^\\+, ])+/gs)];
+      const betweenValues = start !== content.start && end !== content.end;
+      if (!betweenValues && !words.some(([word]) => joinedTermEnd(word, 0) === word.length)) return;
+      const operators = words.map(([word], i) => {
+        if ((i === 0 && start === content.start) || (i === words.length - 1 && end === content.end))
+          return false;
+        if (!/^(and|or|not)$/i.test(word)) return false;
+        return word === word.toUpperCase() || (!openCase && !(storesAnd && /^and$/i.test(word)));
+      });
+      const list = operators.includes(true);
+      let from = 0;
+      for (let i = 0; i <= words.length; i++) {
+        const word = words[i];
+        const to = word?.index ?? text.length;
+        const gap = text.slice(from, to);
+        const prev = words[i - 1]?.[0];
+        const next = word?.[0];
+        let replacement = gap;
+        if ((operators[i] || operators[i - 1]) && gap.includes(',')) replacement = ' ';
+        else if (list && (i === 0 || i === words.length) && gap.includes(','))
+          replacement = gap.replaceAll(',', '').trim();
+        else if (
+          strength &&
+          next &&
+          prev &&
+          gap === '+' &&
+          /^(?:\d*\.)?\d+$/.test(prev) &&
+          next.includes('/')
+        )
+          replacement = ' ';
+        else if (
+          strength &&
+          gap === ',+' &&
+          next &&
+          /^[.\d]/.test(next) &&
+          words[i + 1]?.[0].includes('/')
+        )
+          replacement = ', ';
+        if (replacement !== gap)
+          edits.push({ span: { start: start + from, end: start + to }, text: replacement });
+        if (!word) break;
+        from = to + word[0].length;
+        if (
+          operators[i] &&
+          word[0] !== word[0].toUpperCase() &&
+          (gap.includes(',') || text[from] === ',' || gap === '+' || text[from] === '+')
+        ) {
+          edits.push({
+            span: { start: start + to, end: start + from },
+            text: word[0].toUpperCase(),
+          });
+        }
+      }
+    };
+    for (const { node, span } of operands) {
+      if (
+        node.kind === 'clause' &&
+        !node.explicit &&
+        node.value.kind === 'term' &&
+        !node.value.quoted
+      )
+        continue;
+      read(span.start);
+      start = span.end;
+    }
+    read(content.end);
+  }
+  return splice(search, edits);
+}
 
 /** A word of a term that writes `+` for a space, with a `+` that ends it (`hiv++or+hcv`). */
 const PLUS_WORD = /(?:\\.|[^+\\]|\+(?=\+|$))+/gs;

@@ -203,7 +203,7 @@ describe('field catalog', () => {
         ],
         'drug/label': ['openfda.route', 'set_id'],
         'drug/enforcement': ['recall_number', 'voluntary_mandated', 'openfda.route'],
-        'drug/ndc': ['product_ndc', 'dosage_form', 'route'],
+        'drug/ndc': ['product_ndc', 'route'],
         'drug/drugsfda': ['submissions.review_priority', 'openfda.route'],
         'drug/orangebook': [
           'products.route',

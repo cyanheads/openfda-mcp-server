@@ -28,7 +28,7 @@ import {
   UPPERCASE_OPERATORS,
 } from '@/mcp-server/tools/search-clauses.js';
 import { wordsAsStored } from '@/mcp-server/tools/search-letter-case.js';
-import { escapedTerm, operatorWord } from '@/mcp-server/tools/search-rewrites.js';
+import { escapedTerm, operatorWord, spacedSign } from '@/mcp-server/tools/search-rewrites.js';
 
 const LETTER_OR_DIGIT = /[A-Za-z0-9]/;
 const ANY_VALUE = /^\*+$/;
@@ -765,7 +765,21 @@ export function searchReadingNotice(
   { groups, root }: ParsedSearch,
 ): string | undefined {
   const readings = groups.flatMap((group) => readGroup(endpoint, search, group) ?? []);
-  if (readings.length === 0) return;
+  const signs = new Set<string>();
+  if (search.includes('- ') || search.includes('+ ')) {
+    for (const { operands } of groups) {
+      for (const i of operands.keys()) {
+        const sign = spacedSign(search, operands, i);
+        if (sign) signs.add(sign);
+      }
+    }
+  }
+  const advice = [...signs].map((sign) =>
+    sign === 'stacked'
+      ? 'The search combines modifiers. Use one modifier per clause, such as `-field:value` to exclude it or `+field:value` to require it.'
+      : `A space after ${codeLiteral(sign)} leaves it as text. To ${sign === '-' ? 'exclude' : 'require'} the next word, attach the sign to it.`,
+  );
+  if (readings.length === 0) return advice.length ? advice.join(' ') : undefined;
   const byGroup = new Map(readings.map((reading) => [reading.group, reading]));
   const sentences = readings
     .toSorted((a, b) => a.group.depth - b.group.depth)
@@ -814,5 +828,5 @@ export function searchReadingNotice(
       : 'Write';
     sentences.push(`${lead} ${alternatives([...forms].map(codeLiteral))}.`);
   }
-  return sentences.join(' ');
+  return [...advice, ...sentences].join(' ');
 }

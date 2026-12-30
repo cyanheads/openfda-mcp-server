@@ -20,7 +20,9 @@ import { barcodeNotice, readBarcodes } from '@/mcp-server/tools/search-barcodes.
 import {
   closerOf,
   type GroupNode,
+  groupRoles,
   isEscaped,
+  joinedTermEnd,
   parseSearch,
   UPPERCASE_OPERATORS,
 } from '@/mcp-server/tools/search-clauses.js';
@@ -31,7 +33,11 @@ import {
   rewriteGroupStoredValues,
   rewriteLetterCase,
 } from '@/mcp-server/tools/search-letter-case.js';
-import { readOperatorPluses, spaceSeparatorPluses } from '@/mcp-server/tools/search-plus.js';
+import {
+  readJoinedLists,
+  readOperatorPluses,
+  spaceSeparatorPluses,
+} from '@/mcp-server/tools/search-plus.js';
 import {
   JOINED_WORDS,
   searchReadingNotice,
@@ -42,6 +48,7 @@ import {
   type JoinedSearch,
   joinComparators,
   joinNames,
+  joinSigns,
   LONGEST_SEARCH,
   operatorWord,
   quoteJoinedTerms,
@@ -516,7 +523,7 @@ function readWords(endpoint: string, search: string): WordsRead {
   /** The list each run would be, for those a match need not hold. */
   const lists = new Map<JoinedRun, string>();
   for (const run of runs) {
-    const list = run.isRequired ? [] : separateValues({ quoted: false, words: run.words });
+    const list = run.offerList ? separateValues({ quoted: false, words: run.words }) : [];
     if (list.length > 1) lists.set(run, `(${list.join(' OR ')})`);
   }
   return {
@@ -566,13 +573,15 @@ export function normalizeSearch(endpoint: string, raw: string): NormalizedSearch
   const separated = readSeparators(quoted.search);
   const phrases = [...quoted.phrases, ...separated.phrases];
   if (isRefused) return { folds, phrases, search: separated.search };
-  let search = readOperatorPluses(endpoint, separated.search);
+  let search = readOperatorPluses(endpoint, readJoinedLists(endpoint, separated.search));
   if (search !== separated.search) {
     // A value that now ends at a space can uncover a separator or a range after it.
     const uncovered = readSeparators(search);
     phrases.push(...uncovered.phrases);
     search = uncovered.search;
   }
+  // A separator beside an operator may just have uncovered a standalone sign.
+  search = joinSigns(search);
   search = joinComparators(endpoint, search);
   search = rewriteSearchDates(endpoint, search);
   search = rewriteGroupStoredValues(endpoint, search);
@@ -712,10 +721,13 @@ function groupWords(search: string, { operands }: GroupNode): GroupWords | undef
 function separateValues({ quoted, words }: Pick<GroupWords, 'quoted' | 'words'>): string[] {
   const parts: string[][] = [[]];
   for (const word of words) {
-    const text = word.endsWith(',') ? word.slice(0, -1) : word;
-    const isSeparator = /^(?:and|or)$/i.test(text) || !/[A-Za-z0-9*]/.test(text);
-    if (!isSeparator) parts.at(-1)?.push(text);
-    if (isSeparator || text !== word) parts.push([]);
+    const pieces = word.split(',');
+    for (const [i, text] of pieces.entries()) {
+      if (i > 0) parts.push([]);
+      if (!text) continue;
+      if (/^(?:and|or)$/i.test(text) || !/[A-Za-z0-9*]/.test(text)) parts.push([]);
+      else parts.at(-1)?.push(text);
+    }
   }
   const filled = parts.filter((part) => part.length > 0);
   const values = filled.length > 1 ? filled : filled.flat().map((word) => [word]);
@@ -747,15 +759,18 @@ export function wholeValueHint(
 ): string | undefined {
   if (search === undefined || total > 0) return;
   const hints = new Set<string>();
-  for (const { modifier, node } of parseSearch(search).groups.flatMap((group) => group.operands)) {
-    if (node.kind !== 'group' || modifier === 'prohibited') continue;
+  const parsed = parseSearch(search);
+  const roles = groupRoles(parsed);
+  for (const node of parsed.groups) {
+    const role = roles.get(node);
+    if (role === undefined || role.excluded) continue;
     const { content, field } = node;
     if (field === undefined || !isWholeValue(endpoint, field)) continue;
     const read = groupWords(search, node);
     if (!read) continue;
     const written = codeLiteral(`${field}:(${search.slice(content.start, content.end).trim()})`);
     if (!read.isOne) {
-      if (joinedWordStandsAlone(endpoint, field)) continue;
+      if (joinedWordStandsAlone(endpoint, field, read.words)) continue;
       const one = codeLiteral(`${field}:"${read.words.join(' ')}"`);
       hints.add(`${written} was matched as separate values. For one value, write ${one}.`);
       continue;
@@ -771,6 +786,21 @@ export function wholeValueHint(
       hints.add(
         `${written} was matched as one value. To leave one value out, write ${codeLiteral(`${field}:(${without})`)}.`,
       );
+      continue;
+    }
+    const phrase = words.join(' ');
+    let start = 0,
+      end = phrase.length;
+    while (phrase[start] === ',' || phrase[start] === ' ') start++;
+    while (end > start && (phrase[end - 1] === ',' || phrase[end - 1] === ' ')) end--;
+    const clean = phrase.slice(start, end);
+    if (
+      clean !== phrase &&
+      !clean.includes(',') &&
+      clean.split(' ').some((word) => joinedTermEnd(word, 0) === word.length)
+    ) {
+      const value = codeLiteral(`${field}:(${writeValue(clean.split(' '), quoted)})`);
+      hints.add(`${written} was matched as one value. Without the extra comma, write ${value}.`);
       continue;
     }
     const values = separateValues(read);

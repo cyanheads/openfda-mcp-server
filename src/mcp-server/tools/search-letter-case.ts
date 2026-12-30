@@ -15,8 +15,8 @@ import {
 import { codeLiteral } from '@/mcp-server/tools/format-utils.js';
 import {
   type ClauseNode,
+  groupRoles,
   type Operand,
-  occursOf,
   type ParsedSearch,
   parseSearch,
   type QueryNode,
@@ -283,29 +283,11 @@ function runAsStored(
 /** Unquoted words side by side in a `field:( … )` group that are one value, a hyphenated or slashed one among them. */
 export interface JoinedRun {
   readonly field: string;
-  /**
-   * Whether every match has to hold the value. Then a total of 0 gets the empty-result
-   * hint and any other shows that the value is stored, so nothing else need say how the
-   * words were read.
-   */
-  readonly isRequired: boolean;
+  /** Only an active value that a match need not hold warrants the list notice. */
+  readonly offerList: boolean;
   readonly span: SourceSpan;
   /** The words in their stored letter case where the catalog settles it. */
   readonly words: readonly string[];
-}
-
-/** The groups every match has to meet: alone in the group around them, or required there, up to the whole search. */
-function requiredGroups({ groups, root }: ParsedSearch): ReadonlySet<QueryNode> {
-  const required = new Set<QueryNode>([root]);
-  for (const group of groups) {
-    if (!required.has(group)) continue;
-    const occurs = occursOf(group.operands);
-    group.operands.forEach(({ node }, i) => {
-      const isMet = occurs[i] === 'must' || (occurs[i] === 'should' && group.operands.length === 1);
-      if (isMet && node.kind === 'group') required.add(node);
-    });
-  }
-  return required;
 }
 
 /**
@@ -328,24 +310,32 @@ export function findJoinedRuns(endpoint: string, search: string): JoinedRun[] {
   if (!search.includes('(') || !/[-/]/.test(search)) return [];
   const found: JoinedRun[] = [];
   const parsed = parseSearch(search);
-  const required = requiredGroups(parsed);
+  const roles = groupRoles(parsed);
   for (const group of parsed.groups) {
     const { field: path, operands } = group;
     if (path === undefined || operands.length < 2) continue;
-    if (!isWholeValue(endpoint, path) || joinedWordStandsAlone(endpoint, path)) continue;
+    if (!isWholeValue(endpoint, path)) continue;
     const field = caseSensitiveField(endpoint, path);
     for (const run of groupWordRuns(operands, [])) {
       const joined = run.filter((operand) => isJoinedTerm(search, operand)).length;
-      if (joined === 0 || joined === run.length) continue;
+      if (joined === 0) continue;
       const span = runSpan(run);
       if (/[+-]/.test(search[span.start - 1] ?? '')) continue;
       const words = run.map((word) => search.slice(word.span.start, word.span.end));
+      const comma = words.some((word) => word.includes(','));
+      if (!comma && (joined === run.length || joinedWordStandsAlone(endpoint, path, words)))
+        continue;
       if (words.some((word) => /^\*+$/.test(word))) continue;
       const stored = field && runAsStored(field, path, words);
       if (!stored && run.some((operand) => operatorWord(search, operand))) continue;
-      const isRequired =
-        required.has(group) && run.length === operands.length && run[0]?.modifier === undefined;
-      found.push({ field: path, isRequired, span, words: stored ?? words });
+      const role = roles.get(group);
+      const offerList =
+        role !== undefined &&
+        (role.excluded ||
+          !role.held ||
+          run.length !== operands.length ||
+          run[0]?.modifier !== undefined);
+      found.push({ field: path, offerList, span, words: stored ?? words });
     }
   }
   return found;
