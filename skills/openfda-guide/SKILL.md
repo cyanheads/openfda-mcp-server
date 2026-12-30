@@ -4,7 +4,7 @@ description: Query discipline for the openfda_* tools — gates that stop false 
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.13"
+  version: "1.14"
 ---
 
 ## Scope
@@ -55,7 +55,8 @@ A zero or low count is not evidence until each of these has been ruled out. (Cou
 - openFDA cannot tie two clauses to the same array entry. `patient.drug.medicinalproduct:"aspirin" AND patient.drug.drugcharacterization:"1"` matches a report where aspirin was a concomitant and another drug the suspect. The same holds for every array of objects (listed in the reference). When a search or count does this, its notice names the array and gives a SQL condition that requires one entry: stage the search with `stage: true` and run that condition in `openfda_dataframe_query`.
 - `openfda_count_values` over an array field tallies every entry of every matching report. Counting `reactionmeddrapt.exact` on reports that match `LIVER INJURY` also returns their co-reported FATIGUE, PAIN, and NAUSEA, and counting drug names under a drug search lists the concomitant drugs too.
 - Report counts are not incidence. To compare two drugs, divide each drug's reaction count by that drug's total report count (`meta.total` from a search with `limit: 1`). Use the same name definition in both, and present the result as reporting proportions, not risk.
-- `openfda_drug_profile` searches its sections by different names. `adverse_events` uses the name as you typed it, in `medicinalproduct`, so item 2 applies. Recalls and shortage use `meta.fanOutKey`: the typed name when it is an ingredient, else the brand's ingredient (`Ozempic` becomes `SEMAGLUTIDE`) or its generic name. Recalls also match a whole brand name in `product_description`. A row can be another firm's product.
+- `openfda_drug_profile` searches `medicinalproduct` for the name you typed, so item 2 applies to `adverse_events`. Recalls use `meta.fanOutKey`, often the ingredient, and can also match a whole brand name in `product_description`. Ingredient matches can span brands and forms. For recalls naming a specific brand, use `openfda_search_recalls` with `category: "drug"` and a search such as `product_description:"Primatene Mist"`.
+- Read `meta.shortageKey` when present. Otherwise the shortage search uses `meta.fanOutKey`. For Primatene Mist the two searches differ because an injection shortage can match `EPINEPHRINE` while the label specifies `EPINEPHRINE INHALATION`. Even the full generic name can cover several products.
 - Before attributing a profile section to the drug, compare `identity.application_number` with `approval.applicationNumber`, and read `product` on a recall and `product` and `presentation` on the shortage, above all when `shortage.namesInput` is false. A notice that the name is only part of a longer brand means identity and label can be another drug's: `adrenaline` finds a hand gel, so profile `epinephrine`.
 - Don't compare a period that an `interval` count flags as partial with completed ones.
 

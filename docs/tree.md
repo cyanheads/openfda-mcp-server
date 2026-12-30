@@ -1,6 +1,6 @@
 # openfda-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 00:21:15
+Generated on: 2026-12-30 03:28:04
 
 ```text
 openfda-mcp-server/
@@ -313,6 +313,7 @@ openfda-mcp-server/
 │   │       ├── schema-utils.test.ts
 │   │       ├── search-array-ties.test.ts
 │   │       ├── search-barcodes.test.ts
+│   │       ├── search-boundaries.test.ts
 │   │       ├── search-clauses.test.ts
 │   │       ├── search-dates.test.ts
 │   │       ├── search-enrichment.test.ts
