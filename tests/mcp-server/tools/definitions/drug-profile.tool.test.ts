@@ -1019,6 +1019,9 @@ describe('openfda_drug_profile', () => {
 
     const events = calls.filter(([endpoint]) => endpoint === 'drug/event');
     expect(events).toHaveLength(3);
+    expect(drugProfileTool.output.shape.adverse_events.description).toContain(
+      'input term in patient.drug.medicinalproduct',
+    );
     for (const [, params] of events) {
       expect(params.search).toBe('patient.drug.medicinalproduct:"Glucophage"');
     }

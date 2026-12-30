@@ -389,6 +389,22 @@ export function soleIngredient(app: Record<string, unknown>): string | null {
   return ingredient;
 }
 
+/**
+ * A brand or its numbered presentation on a single-ingredient application.
+ * Compare the stored suffix with the integer part of the same product's strength
+ * (DURAGESIC-37 lists 37.5MCG/HR). Isotopes and pack sizes also end in digits.
+ */
+export function matchesStrengthBrand(term: string, app: Record<string, unknown>): boolean {
+  return productsOf(app).some(({ brand_name, active_ingredients }) => {
+    if (typeof brand_name !== 'string' || !Array.isArray(active_ingredients)) return false;
+    const suffix = /-([1-9]\d*)$/.exec(brand_name);
+    if (!suffix || suffix.index === 0) return false;
+    const strength = first(active_ingredients[0]?.strength);
+    if (!strength || /^\d+/.exec(strength)?.[0] !== suffix[1]) return false;
+    return isWholeBrand(term, [brand_name.slice(0, suffix.index), brand_name]);
+  });
+}
+
 /** Digits of an application or submission number, for tie-breaks; unnumbered sorts last. */
 function ordinal(number: string): number {
   const digits = number.replace(/\D/g, '');

@@ -238,8 +238,8 @@ describe('resolveFanOut', () => {
       'A.P.L.',
       'an inverted name',
     ],
-    // Nothing picked, as when the approval search failed.
-    ['Ozempic', OZEMPIC_LABEL, [], 'ORAL SEMAGLUTIDE', 'no application, a label'],
+    // The application search succeeded but found nothing.
+    ['Ozempic', OZEMPIC_LABEL, [], 'SEMAGLUTIDE', 'a label with one substance'],
     ['Toradol', undefined, [], 'Toradol', 'no application, no label'],
     // Found only inside a longer brand: another drug's label, whatever the application lists.
     [
@@ -376,7 +376,8 @@ describe('openfda_drug_profile recall and shortage searches', () => {
     expect(result.isError).toBeFalsy();
     const structured = result.structuredContent as {
       degraded: { section: string }[];
-      meta: { fanOutKey: string };
+      meta: { fanOutKey: string; shortageKey?: string };
+      approval: { applicationNumber: string } | null;
       notice?: string;
       recalls: { recall_number: string | null }[];
       recalls_total: number | null;
@@ -410,6 +411,157 @@ describe('openfda_drug_profile recall and shortage searches', () => {
   const QUINAPRIL_RECALL = recall('D-0002-2020', 'Quinapril Hydrochloride Tablets, 20 mg');
   const POINTER = 'for recalls naming it specifically, call openfda_search_recalls';
 
+  const tums = label('Tums Antacid Chewy Bites', 'CALCIUM CARBONATE 750 MG', 'M001', [
+    'CALCIUM CARBONATE',
+  ]);
+
+  it('keeps the full label generic for the fallback application search', async () => {
+    const result = await profile('Tums Antacid Chewy Bites', { labels: [tums] });
+    const approvals = mockQuery.mock.calls.filter(([endpoint]) => endpoint === 'drug/drugsfda');
+    expect(approvals).toHaveLength(2);
+    expect(approvals[1]?.[1].search).toBe(
+      'openfda.generic_name:"CALCIUM CARBONATE 750 MG" OR products.active_ingredients.name:"CALCIUM CARBONATE 750 MG"',
+    );
+    expect(result.shortageSearch).toBe(
+      'generic_name:"CALCIUM CARBONATE 750 MG" OR openfda.generic_name:"CALCIUM CARBONATE 750 MG"',
+    );
+  });
+
+  it.each([
+    ['Tums Antacid Chewy Bites®', tums, 'CALCIUM CARBONATE', 'CALCIUM CARBONATE 750 MG'],
+    [
+      'BAYER Aspirin Extra Strength Caplets',
+      label('BAYER Aspirin Extra Strength Caplets', 'BAYER ASPIRIN EXTRA STRENGTH', 'M013', [
+        'ASPIRIN',
+      ]),
+      'ASPIRIN',
+      'BAYER ASPIRIN EXTRA STRENGTH',
+    ],
+    [
+      'Cortizone 10 Bug Bite Relief',
+      label('Cortizone 10 Bug Bite Relief', '1% HYDROCORTISONE', 'M017', ['HYDROCORTISONE']),
+      'HYDROCORTISONE',
+      '1% HYDROCORTISONE',
+    ],
+  ] as const)(
+    'widens only recalls for %s after an empty application search',
+    async (drug, shown, ingredient, generic) => {
+      const result = await profile(drug, {
+        labels: [shown],
+        recalls: [recall('D-1', ingredient)],
+        shortages: [{ generic_name: ingredient }],
+      });
+      expect(result.meta).toMatchObject({ fanOutKey: ingredient, shortageKey: generic });
+      expect(result.numbers).toEqual(['D-1']);
+      expect(result.shortage).toBeNull();
+      expect(result.approval).toBeNull();
+      expect(result.notice).toContain('other forms');
+      expect(result.text).toContain(`shortage key: \`${generic}\``);
+      expect(result.text).toContain(`nor \`${generic}\` in openfda.generic_name`);
+    },
+  );
+
+  it.each([
+    ['Inside', 'Product Inside', 'HYDROCORTISONE 1%', ['HYDROCORTISONE'], 'Inside'],
+    ['Salt', 'Salt', 'LIDOCAINE PATCH', ['LIDOCAINE HCL'], 'LIDOCAINE PATCH'],
+    ['Mix', 'Mix', 'A AND B', ['A'], 'A AND B'],
+    ['Pair', 'Pair', 'A, B', ['A', 'B'], 'A, B'],
+    ['A', 'Product', 'A HYDRATE', ['A HYDRATE'], 'A'],
+  ] as const)('keeps the original key for %s', async (drug, brand, generic, substances, key) => {
+    const result = await profile(drug, {
+      labels: [label(brand, generic, 'M001', [...substances])],
+    });
+    expect(result.meta.fanOutKey).toBe(key);
+    expect(result.meta.shortageKey).toBeUndefined();
+  });
+
+  it.each([
+    ['Primatene Mist', 'EPINEPHRINE INHALATION', 'EPINEPHRINE'],
+    ['Lidoderm', 'LIDOCAINE PATCH 5%', 'LIDOCAINE'],
+  ])('keeps injection shortages off %s', async (drug, generic, ingredient) => {
+    const result = await profile(drug, {
+      labels: [label(drug, generic, 'NDA1')],
+      applications: [application('NDA1', [drug], ingredient)],
+      shortages: [{ generic_name: `${ingredient} Injection` }],
+    });
+    expect(result.shortage).toBeNull();
+    expect(result.degraded).toEqual([]);
+    expect(result.meta.shortageKey).toBe(generic);
+    expect(result.text).toContain(`No drug/shortages record matches \`${generic}\``);
+    expect(result.notice).toContain('other forms');
+  });
+
+  it('counts and describes shortages against the longer key even beyond the first page', async () => {
+    const result = await profile('Tums Antacid Chewy Bites', {
+      labels: [tums],
+      shortages: [
+        { generic_name: 'Calcium Carbonate Tablet' },
+        ...Array.from({ length: 101 }, () => ({
+          generic_name: 'Calcium Carbonate 750 MG and Vitamin D Tablet',
+          dosage_form: 'Tablet',
+          status: 'Current',
+        })),
+      ],
+    });
+    expect(result.shortage).toMatchObject({
+      total: 101,
+      statusCounts: [{ status: 'Current', count: 100 }],
+      namesInput: false,
+    });
+    expect(result.notice).toContain(
+      'None of the newest 100 matching shortage records is listed under `CALCIUM CARBONATE 750 MG` alone',
+    );
+    expect(result.text).toContain('the record above matched `CALCIUM CARBONATE 750 MG`');
+  });
+
+  const numbered = (brand_name: string, name: string, strength?: string) => ({
+    brand_name,
+    active_ingredients: [{ name, strength }],
+  });
+  const patches = {
+    application_number: 'NDA019813',
+    products: [
+      numbered('DURAGESIC-37', 'FENTANYL', '37.5MCG/HR'),
+      numbered('DURAGESIC-100', 'FENTANYL', '100MCG/HR **Federal Register determination'),
+    ],
+  };
+  it.each(['Duragesic', 'Duragesic®', 'Duragesic 37', 'DURAGESIC-100'])(
+    'recognizes the strengths of %s',
+    async (drug) => {
+      const result = await profile(drug, {
+        applications: [patches],
+        recalls: [
+          recall('D-0245-2025', 'Fentanyl Transdermal System CII'),
+          recall('D-2', 'Duragesic 37'),
+        ],
+        shortages: [{ generic_name: 'Fentanyl Citrate Injection' }],
+      });
+      expect(result.meta.fanOutKey).toBe('FENTANYL');
+      expect(result.approval?.applicationNumber).toBe('NDA019813');
+      expect(result.shortage).toBeNull();
+      expect(result.meta.shortageKey).toBe(drug.replaceAll('®', ''));
+      expect(result.numbers).toEqual(
+        drug === 'DURAGESIC-100' ? ['D-0245-2025'] : ['D-0245-2025', 'D-2'],
+      );
+      expect(result.text).toContain('D-0245-2025');
+      expect(result.notice).toContain('other forms');
+    },
+  );
+
+  it.each([
+    ['Sodium Fluoride F', 'SODIUM FLUORIDE F-18', 'SODIUM FLUORIDE F-18', '10-200mCi/ML'],
+    ['Catapres-TTS', 'CATAPRES-TTS-1', 'CLONIDINE', '0.1MG/24HR'],
+    ['Pack', 'PACK-28', 'ACTIVE', '1MG'],
+    ['Unknown', 'UNKNOWN-100', 'ACTIVE', undefined],
+    ['Other', 'OTHER-1', 'ACTIVE', '10MG'],
+  ])('does not treat %s as a strength family', async (drug, brand, ingredient, strength) => {
+    const result = await profile(drug, {
+      applications: [{ products: [numbered(brand, ingredient, strength)] }],
+    });
+    expect(result.meta.fanOutKey).toBe(drug);
+    expect(result.meta.shortageKey).toBeUndefined();
+  });
+
   it("finds a brand's recalls by its ingredient, on both surfaces", async () => {
     const result = await profile('Ozempic', {
       labels: [OZEMPIC_LABEL],
@@ -422,13 +574,14 @@ describe('openfda_drug_profile recall and shortage searches', () => {
     expect(result.recallSearch).toBe(
       'openfda.generic_name:"SEMAGLUTIDE" OR product_description:"SEMAGLUTIDE" OR product_description:"Ozempic"',
     );
-    // Shortages search the key alone.
+    // Keep the generic that selected this label even when a listed recall names the brand.
     expect(result.shortageSearch).toBe(
-      'generic_name:"SEMAGLUTIDE" OR openfda.generic_name:"SEMAGLUTIDE"',
+      'generic_name:"ORAL SEMAGLUTIDE" OR openfda.generic_name:"ORAL SEMAGLUTIDE"',
     );
     expect(result.recalls_total).toBe(2);
     expect(result.numbers).toEqual(['D-0140-2027', 'D-0617-2021']);
-    expect(result.shortage?.total).toBe(1);
+    expect(result.shortage).toBeNull();
+    expect(result.notice).toContain('ORAL SEMAGLUTIDE');
     expect(result.notice ?? '').not.toContain('Recalls were searched');
     expect(result.text).toContain('fan-out key: `SEMAGLUTIDE`');
     expect(result.text).toContain('## Recalls (2 of 2)');
@@ -584,7 +737,7 @@ describe('openfda_drug_profile recall and shortage searches', () => {
     });
     expect(recalls_total).toBe(0);
     expect(text).toContain(
-      'No drug/enforcement report matches the fan-out key in openfda.generic_name or product_description, or the input in product_description when it is a whole brand name of the resolved record or picked application.',
+      'No drug/enforcement report matches the fan-out key in openfda.generic_name or product_description, or the input in product_description when it is a whole brand name on the resolved record or picked application, or the base of a confirmed strength series.',
     );
   });
 });

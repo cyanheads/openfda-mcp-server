@@ -204,7 +204,7 @@ function shortageName(
   }
   if (!shortage || listedAs.length === 0) return;
   const window = shortage.total > CANDIDATE_LIMIT ? `newest ${CANDIDATE_LIMIT} ` : '';
-  return `None of the ${window}matching shortage records is listed under ${codeLiteral(fanOut.key)} alone; they are listed as ${listedAs.map(codeLiteral).join(', ')}.`;
+  return `None of the ${window}matching shortage records is listed under ${codeLiteral(fanOut.shortageKey)} alone; they are listed as ${listedAs.map(codeLiteral).join(', ')}.`;
 }
 
 function rankedPart({ approval }: Profile): string | undefined {
@@ -253,6 +253,9 @@ export function profileNotice(profile: Profile, trace: ProfileTrace): string | u
     shortageName(profile, trace),
     rankedPart(profile),
     talliedPart(profile),
+    trace.fanOut.key !== trace.fanOut.shortageKey
+      ? `Recalls under ${codeLiteral(trace.fanOut.key)} can include other forms. The shortage search used ${codeLiteral(trace.fanOut.shortageKey)}.`
+      : undefined,
     recallNames(profile, trace),
   ].filter((notice) => notice !== undefined);
   return notices.length > 0 ? notices.join(' ') : undefined;
