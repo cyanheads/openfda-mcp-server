@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/openfda-mcp-server",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "mcpName": "io.github.cyanheads/openfda-mcp-server",
   "description": "Search FDA adverse events, recalls, drug labels, approvals, shortages, NDCs, and device clearances via MCP. STDIO or Streamable HTTP.",
   "type": "module",

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "openfda-mcp-server",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "description": "Search FDA adverse events, recalls, drug labels, approvals, shortages, NDCs, and device clearances.",
   "author": {
     "name": "cyanheads",

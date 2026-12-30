@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.13.2](changelog/0.13.x/0.13.2.md) — 2026-12-29
+
+Drug profiles keep form and route details in shortage searches while finding recalls by ingredient. Searches preserve clause modifiers and group strengths and dosage forms correctly.
+
 ## [0.13.1](changelog/0.13.x/0.13.1.md) — 2026-12-28
 
 Keeps a hyphenated word with the rest of its value, finds a stored drug pair inside a longer list, finds more brand recalls in openfda_drug_profile, fails REMS and Purple Book cells that would mislead, and takes sections, fields, and include as one comma-separated string.
